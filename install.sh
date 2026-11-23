@@ -15,6 +15,10 @@ plugin_id=avillagran.ambient-selector
 selector=$data/omarchy-ambient/selector
 manifest=$selector/installed-sources
 backups=$data/omarchy-ambient-backup
+# What this script cannot prove is unchanged since it wrote it goes here, never away.
+saved=$data/omarchy-ambient-saved
+# One "id fingerprint" line for every scene it copied, as it copied it.
+sums=$selector/source-sums
 
 say() { printf '%s\n' "$*"; }
 
@@ -58,26 +62,86 @@ keep() {
   printf '%s\n' "$target" >>"$backups/index"
 }
 
+# Something there now is the user's: it stays, and what it replaced is saved.
 restore_kept() {
   local target n=0
   [[ -f $backups/index ]] || return 0
   while IFS= read -r target; do
     n=$((n + 1))
-    rm -rf "$target"
+    if [[ -e $target || -L $target ]]; then
+      [[ $(fingerprint "$target") == "$(fingerprint "$backups/$n")" ]] || save "$backups/$n" "$(basename "$target")" copy
+      continue
+    fi
     mkdir -p "$(dirname "$target")"
     cp -a "$backups/$n" "$target"
   done <"$backups/index"
   rm -rf "$backups"
 }
 
+# The names, types, modes, link targets and bytes of a file, link or tree.
+fingerprint() {
+  [[ -e $1 || -L $1 ]] || { echo none; return 0; }
+  {
+    find "$1" -printf '%y %m %P %l\n' | LC_ALL=C sort
+    if [[ -d $1 && ! -L $1 ]]; then
+      (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum)
+    elif [[ -f $1 && ! -L $1 ]]; then
+      sha256sum <"$1"
+    fi
+  } | sha256sum | cut -d' ' -f1
+}
+
+# Move (or copy) something to the saved folder under a name of its own, and say so.
+save() {
+  local from=$1 name=$2 how=${3:-move} to n=1
+  mkdir -p "$saved"
+  to=$saved/$name
+  while [[ -e $to || -L $to ]]; do n=$((n + 1)); to=$saved/$name.$n; done
+  if [[ $how == copy ]]; then cp -a "$from" "$to"; else mv "$from" "$to"; fi
+  say "Saved $name in $to"
+}
+
+recorded_sum() { [[ -f $sums ]] && awk -v id="$1" '$1 == id { print $2; exit }' "$sums"; }
+
+# A scene this script copied, and nobody has changed since.
+untouched() {
+  local recorded
+  recorded=$(recorded_sum "$1" || true)
+  [[ -n $recorded && $recorded == "$(fingerprint "$config/omarchy/ambient/sources/$1")" ]]
+}
+
+# The renderer link a scene finds in its data folder, unless that place is the user's.
+link_renderer() {
+  local dir=$data/omarchy-ambient/$1/bin link
+  link=$dir/omarchy-ttfx-layer
+  [[ -L $dir ]] && return 0
+  if [[ -e $link || -L $link ]] && [[ $(readlink "$link") != "$selector/"* ]]; then return 0; fi
+  mkdir -p "$dir"
+  ln -sfn "$selector/omarchy-ttfx-layer" "$link"
+}
+
 is_ours() { [[ -f $manifest ]] && grep -qxF "$1" "$manifest"; }
 
 forget_source() {
-  local id=$1 conf
-  rm -rf "${config:?}/omarchy/ambient/sources/$id" "${data:?}/omarchy-ambient/$id/bin"
+  local id=$1 conf dir link
+  dir=$config/omarchy/ambient/sources/$id
+  if [[ ! -e $dir && ! -L $dir ]] || untouched "$id"; then
+    rm -rf "$dir"
+  elif [[ -n $(recorded_sum "$id") ]]; then
+    # Edited since: a source of the user's now, as docs/creating-sources.md allows.
+    say "Kept your edited scene $dir"
+  else
+    # Copied by an older install.sh, which kept no fingerprint to compare with.
+    save "$dir" "$id"
+  fi
+  link=$data/omarchy-ambient/$id/bin/omarchy-ttfx-layer
+  if [[ ! -L $data/omarchy-ambient/$id/bin && $(readlink "$link" 2>/dev/null) == "$selector/"* ]]; then
+    rm -f "$link"
+  fi
+  rmdir "$data/omarchy-ambient/$id/bin" 2>/dev/null || true
   # Ours, unless the user has since edited it.
   conf=$config/omarchy/ambient/$id.conf
-  if [[ $(cat "$conf" 2>/dev/null) == on_battery=run ]]; then rm -f "$conf"; fi
+  if [[ ! -L $conf && $(cat "$conf" 2>/dev/null) == on_battery=run ]]; then rm -f "$conf"; fi
   rmdir "$data/omarchy-ambient/$id" 2>/dev/null || true
 }
 
@@ -90,12 +154,26 @@ shortcut_require='require("hypr.ambient-background-selector")'
 require_begin="-- >>> omarchy-ambient: Super+Ctrl+Space opens the Ambient selector"
 require_end="-- <<< omarchy-ambient"
 
+# Ours: a plain file that starts with the mark. A link is the user's, whatever it points at.
+our_shortcut() { [[ -f $shortcut && ! -L $shortcut && $(head -n1 "$shortcut") == "$shortcut_mark" ]]; }
+
 bind_shortcut() {
-  local lua=$1
+  local lua=$1 temp
   [[ -f $hyprland_lua ]] || { say "Bind Super+Ctrl+Space by hand to: omarchy-ambient-select current"; return 0; }
-  [[ $(head -n1 "$shortcut" 2>/dev/null) == "$shortcut_mark" ]] || keep "$shortcut"
-  # The file first: Hyprland reloads as soon as hyprland.lua changes.
-  { printf '%s\n' "$shortcut_mark"; cat "$lua"; } >"$shortcut"
+  if our_shortcut; then
+    # Edited since the last run: saved before it is replaced.
+    [[ $(fingerprint "$shortcut") == "$(cat "$selector/shortcut-sum" 2>/dev/null)" ]] ||
+      save "$shortcut" "$(basename "$shortcut")" copy
+  else
+    keep "$shortcut"
+  fi
+  # The file first: Hyprland reloads as soon as hyprland.lua changes. A new file
+  # renamed into place replaces a link instead of writing through it.
+  temp=$(mktemp "$shortcut.XXXXXX")
+  { printf '%s\n' "$shortcut_mark"; cat "$lua"; } >"$temp"
+  chmod 644 "$temp"
+  mv -fT "$temp" "$shortcut"
+  fingerprint "$shortcut" >"$selector/shortcut-sum"
   grep -qF "$shortcut_require" "$hyprland_lua" && return 0
   [[ -z $(tail -c1 "$hyprland_lua") ]] || printf '\n' >>"$hyprland_lua"
   printf '%s\n%s\n%s\n' "$require_begin" "$shortcut_require" "$require_end" >>"$hyprland_lua"
@@ -112,8 +190,12 @@ unbind_shortcut() {
     cat "$temp" >"$hyprland_lua"
     rm -f "$temp"
   fi
-  if [[ $(head -n1 "$shortcut" 2>/dev/null) == "$shortcut_mark" ]]; then
-    rm -f "$shortcut"
+  if our_shortcut; then
+    if [[ $(fingerprint "$shortcut") == "$(cat "$selector/shortcut-sum" 2>/dev/null)" ]]; then
+      rm -f "$shortcut"
+    else
+      save "$shortcut" "$(basename "$shortcut")"
+    fi
   fi
 }
 
@@ -135,7 +217,8 @@ uninstall() {
   # A screensaver choice of ours would point at a scene that is about to go.
   id=$(sed -n 's/^[[:space:]]*source[[:space:]]*=[[:space:]]*\([a-z0-9-]*\).*$/\1/p' \
     "$config/omarchy/ambient/screensaver.conf" 2>/dev/null || true)
-  if [[ -n $id ]] && is_ours "$id"; then
+  # A link is the user's, wherever it points.
+  if [[ -n $id && ! -L $config/omarchy/ambient/screensaver.conf ]] && is_ours "$id"; then
     rm -f "$config/omarchy/ambient/screensaver.conf"
   fi
   if [[ -f $manifest ]]; then
@@ -235,6 +318,8 @@ if $first; then
   keep "$config/omarchy/plugins/$plugin_id"
   keep "$cache/omarchy/ambient-selector"
   keep "$config/omarchy/ambient/screensaver.conf"
+  # Kept above; a link here would have the posters written into its target.
+  [[ ! -L $cache/omarchy/ambient-selector ]] || rm -f "$cache/omarchy/ambient-selector"
 fi
 
 mkdir -p "$bindir" "$selector" "$config/omarchy/ambient/sources" "$config/omarchy/plugins" \
@@ -260,24 +345,39 @@ for file in "$b"/selector/*; do
 done
 ln -sfn "$selector/omarchy-ttfx-layer" "$selector/ttfx-ambient-preview"
 command -v omarchy-ttfx-layer >/dev/null || ln -sfn "$selector/omarchy-ttfx-layer" "$bindir/omarchy-ttfx-layer"
-cp "$b"/posters/* "$cache/omarchy/ambient-selector/"
+cp --remove-destination "$b"/posters/* "$cache/omarchy/ambient-selector/"
 
 known=$(cat "$manifest" 2>/dev/null || true)
+old_sums=$(cat "$sums" 2>/dev/null || true)
+new_sums=$(mktemp "$selector/source-sums.XXXXXX")
 : >"$manifest"
 for dir in "$b"/sources/*/; do
   id=$(basename "$dir")
+  target=$config/omarchy/ambient/sources/$id
   if ! grep -qxF "$id" <<<"$known"; then
-    keep "$config/omarchy/ambient/sources/$id"
+    keep "$target"
     keep "$data/omarchy-ambient/$id/bin"
+    rm -rf "$target" "$data/omarchy-ambient/$id/bin"
+  elif [[ -e $target || -L $target ]] && ! untouched "$id"; then
+    if [[ -n $(recorded_sum "$id") ]]; then
+      # The user's edit replaces the release copy, as any source of theirs would.
+      say "Kept your edited scene $target; delete it to get this release's"
+      awk -v id="$id" '$1 == id' <<<"$old_sums" >>"$new_sums"
+      link_renderer "$id"
+      printf '%s\n' "$id" >>"$manifest"
+      continue
+    fi
+    # From an older install.sh, which kept no fingerprint: saved unless it is this very copy.
+    [[ $(fingerprint "$target") == "$(fingerprint "${dir%/}")" ]] || save "$target" "$id" copy
   fi
-  rm -rf "$config/omarchy/ambient/sources/$id" "$data/omarchy-ambient/$id/bin"
-  cp -r "$dir" "$config/omarchy/ambient/sources/$id"
-  mkdir -p "$data/omarchy-ambient/$id/bin"
-  ln -sfn "$selector/omarchy-ttfx-layer" "$data/omarchy-ambient/$id/bin/omarchy-ttfx-layer"
+  rm -rf "$target"
+  cp -r "$dir" "$target"
+  printf '%s %s\n' "$id" "$(fingerprint "$target")" >>"$new_sums"
+  link_renderer "$id"
   # Earlier installs wrote on_battery=run for every scene, when battery
   # paused them by default; Background > On Battery decides for all of them now.
   conf=$config/omarchy/ambient/$id.conf
-  if [[ $(cat "$conf" 2>/dev/null) == on_battery=run ]]; then rm -f "$conf"; fi
+  if [[ ! -L $conf && $(cat "$conf" 2>/dev/null) == on_battery=run ]]; then rm -f "$conf"; fi
   printf '%s\n' "$id" >>"$manifest"
 done
 
@@ -288,6 +388,7 @@ while read -r id; do
     "$bindir/omarchy-ambient" stop >/dev/null 2>&1 || true
   forget_source "$id"
 done <<<"$known"
+mv -f "$new_sums" "$sums"
 
 rm -rf "${config:?}/omarchy/plugins/$plugin_id"
 cp -r "$b/plugin" "$config/omarchy/plugins/$plugin_id"

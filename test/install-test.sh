@@ -174,4 +174,53 @@ assert "Background > Screensaver opens its selector" grep -qF "\"action\":\"$HOM
 assert "it uninstalls beside the menu" bash "$install_sh" --uninstall
 assert_eq "the menu is as it was" "$(sha256sum <"$menu")" "$before"
 
+# A shortcut that is a link: its target is never written through, and comes back as it was.
+rm -rf "$sources/demo" "$sources/other" "$data/demo" "$data/other"
+mkdir -p "$scratch/dotfiles"
+printf -- '-- my own bindings\n' >"$scratch/dotfiles/selector.lua"
+rm -f "$shortcut"
+ln -s "$scratch/dotfiles/selector.lua" "$shortcut"
+assert "it installs beside a linked shortcut" bash "$install_sh"
+assert_eq "the link's target is untouched" "$(cat "$scratch/dotfiles/selector.lua")" "-- my own bindings"
+assert "its own shortcut is a plain file" test -f "$shortcut" -a ! -L "$shortcut"
+assert "it uninstalls beside a linked shortcut" bash "$install_sh" --uninstall
+assert_eq "the link is back" "$(readlink "$shortcut")" "$scratch/dotfiles/selector.lua"
+assert_eq "and its target still holds the user's lines" "$(cat "$scratch/dotfiles/selector.lua")" "-- my own bindings"
+
+# A scene edited after the install is the user's: updates and removal keep it.
+rm -f "$shortcut"
+saved=$XDG_DATA_HOME/omarchy-ambient-saved
+assert "it installs for an edit" bash "$install_sh"
+printf 'name=Mine\n' >"$sources/demo/source.conf"
+printf '#!/bin/bash\necho my work\n' >"$sources/demo/run"
+printf 'mine\n' >"$data/demo/bin/notes"
+output=$(bash "$install_sh" 2>&1)
+assert_eq "an update keeps the edited scene" "$(cat "$sources/demo/source.conf")" "name=Mine"
+assert "and says so" grep -qF "Kept your edited scene $sources/demo" <<<"$output"
+assert_eq "an untouched scene is still updated" "$(cat "$sources/other/source.conf")" "name=Other"
+printf -- '-- my tweak\n' >>"$shortcut"
+output=$(bash "$install_sh" --uninstall 2>&1)
+assert_eq "removal keeps the edited scene" "$(cat "$sources/demo/run")" $'#!/bin/bash\necho my work'
+assert "and says so" grep -qF "Kept your edited scene $sources/demo" <<<"$output"
+assert "the untouched scene goes" test ! -e "$sources/other"
+assert_eq "a file the user put beside the renderer link stays" "$(cat "$data/demo/bin/notes")" "mine"
+assert "the renderer link goes" test ! -e "$data/demo/bin/omarchy-ttfx-layer" -a ! -L "$data/demo/bin/omarchy-ttfx-layer"
+assert "the edited shortcut leaves Hyprland" test ! -e "$shortcut"
+assert_eq "but is saved" "$(tail -n1 "$saved/ambient-background-selector.lua")" "-- my tweak"
+
+# An install by an older install.sh kept no fingerprints: nothing it cannot check is lost.
+rm -rf "$sources/demo" "$data/demo" "$saved"
+assert "it installs for an older install" bash "$install_sh"
+rm "$data/selector/source-sums" "$data/selector/shortcut-sum"
+printf 'name=Mine\n' >"$sources/demo/source.conf"
+assert "an update over an older install works" bash "$install_sh"
+assert_eq "the scene is this release's" "$(cat "$sources/demo/source.conf")" "name=Demo"
+assert_eq "the one it replaced is saved" "$(cat "$saved/demo/source.conf")" "name=Mine"
+assert "an untouched scene is not saved" test ! -e "$saved/other"
+rm "$data/selector/source-sums"
+output=$(bash "$install_sh" --uninstall 2>&1)
+assert "removal of an older install moves its scenes aside" test ! -e "$sources/demo"
+assert_eq "into the saved folder" "$(cat "$saved/demo.2/source.conf")" "name=Demo"
+assert "and says where" grep -qF "Saved demo in $saved/demo.2" <<<"$output"
+
 finish_tests
