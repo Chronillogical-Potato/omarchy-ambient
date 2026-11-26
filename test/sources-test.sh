@@ -19,7 +19,7 @@ assert_eq "sources are listed by order, then name, with their icon" "$("$AMBIENT
 make_source "$user" stars $'name=My Stars' 'exit 0'
 assert_eq "a user's source replaces a bundled one of the same name" "$("$AMBIENT" list | grep stars | cut -f1)" "My Stars"
 
-eval "$(sed -n '/^settings_lines() {/,/^}/p; /^setting() {/,/^}/p; /^missing_needs() {/,/^}/p; /^source_dir() {/,/^}/p' "$AMBIENT")"
+eval "$(sed -n '/^settings_lines() {/,/^}/p; /^setting() {/,/^}/p; /^web_source() {/,/^}/p; /^web_ready() {/,/^}/p; /^missing_needs() {/,/^}/p; /^source_dir() {/,/^}/p' "$AMBIENT")"
 CONFIG_DIR=$XDG_CONFIG_HOME/omarchy/ambient
 SOURCE_PATH=$OMARCHY_AMBIENT_PATH
 

@@ -383,13 +383,16 @@ Item {
   readonly property string fpsLabel: fpsLimit !== autoFps ? fpsLimit + " fps"
     : "auto" + (learnedFps > 0 ? " (" + learnedFps + " fps)" : "")
   property bool fpsCounter: false
+  // ASCII scenes and HTML scenes take the same resolution and frame rate
+  // limit: HTML ones draw at a lower scale where ASCII ones draw a coarser grid.
+  function tunable(item) { return !!item && (item.type === "audio" || item.type === "web") }
   function toggleFpsCounter() {
     root.fpsCounter=!root.fpsCounter
     Quickshell.execDetached([root.scriptPath("bin/select"),"--fps-counter"])
   }
   function stepResolution(delta) {
     const item=root.currentItems[root.selectedIndex]
-    if (!item || item.type !== "audio") return
+    if (!root.tunable(item)) return
     const next=Math.max(-root.maxResolutionSteps,Math.min(root.maxResolutionSteps,root.resolutionSteps+delta))
     if (next === root.resolutionSteps) return
     root.resolutionSteps=next
@@ -398,7 +401,7 @@ Item {
   }
   function stepFpsLimit(delta) {
     const item=root.currentItems[root.selectedIndex]
-    if (!item || item.type !== "audio") return
+    if (!root.tunable(item)) return
     // From auto the steps start at what auto reached; below the minimum is auto again.
     const from=root.fpsLimit === root.autoFps ? (root.learnedFps || root.minFps) : root.fpsLimit
     const wanted=from+delta
@@ -425,7 +428,7 @@ Item {
     root.fpsLimit=root.autoFps
     root.learnedFps=0
     root.learnedDensity=0
-    if (!item || item.type !== "audio") return
+    if (!root.tunable(item)) return
     resolutionRead.command=[root.scriptPath("bin/select"),"--tune-get",item.path]
     resolutionRead.running=true
   }
@@ -528,6 +531,45 @@ Item {
     }
     stdout: SplitParser {
       onRead: function(line) { root.fxLine(line) }
+    }
+  }
+
+  // ------------------------------------------------------------ HTML preview
+  // The selected HTML scene runs live in a box of its own over its slice:
+  // omarchy-ambient preview draws it there, cut to the slice's slant, at no
+  // more than 30 fps. It starts once the carousel settles on the scene, ends
+  // the moment the selection moves on or the carousel closes (it ends with
+  // its stdin, so not even a crashed shell leaves it behind), and the poster
+  // stays under it, so it fades in over the same picture.
+  property var selectedSlice: null
+  readonly property string webPreviewWanted: {
+    const item = root.currentItems[root.selectedIndex]
+    return root.opened && root.itemsLoaded && !root.collapsing && !!item && item.type === "web" ? item.path : ""
+  }
+  onWebPreviewWantedChanged: {
+    webPreview.running = false
+    if (root.webPreviewWanted) webPreviewDelay.restart(); else webPreviewDelay.stop()
+  }
+  Timer {
+    id: webPreviewDelay
+    // Past the slices' own movement, and past a quick run through the carousel.
+    interval: 400
+    onTriggered: {
+      const slice = root.selectedSlice
+      if (!root.webPreviewWanted || !slice || !panel.screen) return
+      const origin = slice.mapToItem(null, 0, 0)
+      webPreview.command = [root.scriptPath("bin/select"), "--preview-web", root.webPreviewWanted, panel.screen.name,
+        [Math.round(origin.x), Math.round(origin.y), Math.round(slice.width), Math.round(slice.height)].join(","),
+        String(root.skewOffset)]
+      webPreview.running = true
+    }
+  }
+  Process {
+    id: webPreview
+    stdinEnabled: true
+    stdout: SplitParser {
+      // A click on the live scene is a click on its slice.
+      onRead: function(line) { if (line === "click" && root.webPreviewWanted) root.applyCurrent() }
     }
   }
 
@@ -711,6 +753,8 @@ Item {
   // (user added/removed scenes while the panel is still open).
   readonly property string watchDir: {
     const cat = root.categories[root.categoryIndex].id
+    // A scene dropped into ~/Wallpapers/Web shows up while the carousel is open.
+    if (cat === "audio") return Quickshell.env("OMARCHY_AMBIENT_WEB_DIR") || home + "/Wallpapers/Web"
     if (cat === "animated") return home + "/Wallpapers/Animated"
     if (cat === "retro") return home + "/Wallpapers/Retro"
     if (cat === "amiga") return home + "/Wallpapers/Amiga"
@@ -921,6 +965,9 @@ Item {
                   readonly property var itemData: root.currentItems[index]
                   readonly property int relativeIndex: index - root.selectedIndex
                   readonly property bool selected: index === root.selectedIndex
+                  onSelectedChanged: if (selected) root.selectedSlice = slice
+                  Component.onCompleted: if (selected) root.selectedSlice = slice
+                  Component.onDestruction: if (root.selectedSlice === slice) root.selectedSlice = null
                   readonly property bool nearby: Math.abs(relativeIndex) <= 16
                   readonly property bool liveMedia: !!slice.itemData && slice.itemData.media !== ""
                   property bool sourceActivated: nearby
@@ -1209,6 +1256,16 @@ Item {
                           root.notePreviewPaint(Date.now() - paintBegan)
                         }
                       }
+                    }
+
+                    // An HTML scene without a poster shows a globe.
+                    Text {
+                      anchors.centerIn: parent
+                      visible: !!slice.itemData && slice.itemData.type === "web" && !slice.itemData.preview && !slice.itemData.media
+                      text: "󰖟"
+                      color: Util.alpha(root.foreground, 0.75)
+                      font.pixelSize: 26
+                      font.family: Style.font.display
                     }
 
                     // audio glyph on collapsed neighbor slices

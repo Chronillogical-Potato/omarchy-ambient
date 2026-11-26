@@ -76,6 +76,11 @@ install-core: $(LAYER) $(DISMISS)
 	install -Dm755 $(DISMISS) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-dismiss
 	mkdir -p $(DESTDIR)$(PREFIX)/share/omarchy-ambient
 	cp -r sources $(DESTDIR)$(PREFIX)/share/omarchy-ambient/
+	# The host of HTML scenes, the runtime it puts in front of them, and the
+	# Three.js they import.
+	install -Dm755 web/host.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/host.py
+	install -Dm644 web/runtime.js $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/runtime.js
+	install -Dm644 -t $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/lib/three web/lib/three/*
 	# What omarchy-bg-live installed. Not all of share/omarchy-bg-live: with
 	# PREFIX=~/.local that is where the sources keep their downloads too.
 	rm -rf $(DESTDIR)$(PREFIX)/bin/omarchy-bg-live $(DESTDIR)$(PREFIX)/lib/omarchy-bg-live $(DESTDIR)$(PREFIX)/share/omarchy-bg-live/sources

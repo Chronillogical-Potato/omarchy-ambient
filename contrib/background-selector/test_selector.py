@@ -1,9 +1,11 @@
-import importlib.util, tempfile, unittest
+import importlib.util, json, tempfile, unittest
 from unittest.mock import patch
 from pathlib import Path
 p=Path(__file__).with_name('background_selector.py');s=importlib.util.spec_from_file_location('ambient_background_selector',p);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
 # Scene files come only from what a test sets up, never from this machine.
 m.SOURCE_DIRS=[]
+m.CONFIG=Path('/nonexistent/omarchy-ambient-selector-test')
+m.WEB_DIR=Path('/nonexistent/omarchy-ambient-selector-test-web')
 class Routing(unittest.TestCase):
  def test_active_mode_routing_uses_actual_background_not_saved_screensaver(self):
   for status,category in [('none','theme'),('amiga 14651-Faster_Than_Hell','amiga'),('screensaver fx:matrix','background'),('ttfx fixed','background'),('matrix-reactive ','background'),('eye-reactive ','background'),('tunnel-reactive ','background'),('neon-city ','background'),('vector-highway ','background'),('circuit-run ','background'),('sunset-drive ','background'),('','theme')]:
@@ -114,4 +116,84 @@ class SystemInstall(unittest.TestCase):
   shipped=Path(__file__).resolve().parents[2]/'sources'
   for item in m.choices('screensaver'):
    with self.subTest(item=item['id']):self.assertTrue((shipped/item['source']/'source.conf').is_file())
+class WebScenes(unittest.TestCase):
+ def scene(self,root,name,conf,page=True,run=False,poster=False):
+  d=Path(root)/name;d.mkdir(parents=True);(d/'source.conf').write_text(conf)
+  if page:(d/'index.html').write_text('<!doctype html>')
+  if run:(d/'run').write_text('#!/bin/bash\n')
+  if poster:(d/'poster.jpg').write_bytes(b'jpg')
+  return d
+ def test_the_carousel_lists_html_scenes_after_the_ascii_ones(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(m,'CONFIG',Path(d)/'c'),patch.object(m,'SOURCE_DIRS',[Path(d)/'b']),patch.object(m,'TARGET',Path(d)/'target'):
+   self.scene(Path(d)/'b','glow','name=Glow\norder=41\n',poster=True)
+   self.scene(Path(d)/'b','drift','name=Drift\norder=40\n')
+   self.scene(Path(d)/'b','program','name=Program\n',run=True)
+   self.scene(Path(d)/'b','empty','name=Empty\n',page=False)
+   self.scene(Path(d)/'b','neon-city','name=Neon City\n')
+   items=m.choices('screensaver');catalog=json.loads(m.CATALOG.read_text())
+   self.assertEqual(items[:len(catalog)],catalog,'the ASCII scenes stay first, as they were')
+   web=items[len(catalog):]
+   self.assertEqual([i['id'] for i in web],['drift','glow'],'by order; programs, sources without a page and catalog scenes are not HTML scenes')
+   self.assertEqual(web[1]['poster'],str(Path(d)/'b'/'glow'/'poster.jpg'))
+   self.assertEqual(m.catalog_item('glow')['source'],'glow','Enter applies an HTML scene like any other')
+ def test_a_users_scene_replaces_a_bundled_one_and_placements_count(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(m,'CONFIG',Path(d)/'c'),patch.object(m,'SOURCE_DIRS',[Path(d)/'b']),patch.object(m,'TARGET',Path(d)/'target'):
+   self.scene(Path(d)/'b','glow','name=Glow\n')
+   self.scene(Path(d)/'c'/'sources','glow','name=My Glow\n',run=True)
+   self.scene(Path(d)/'b','still','name=Still\nplacements=background\n')
+   self.assertEqual([i['id'] for i in m.web_scenes([])],['still'],'the user\'s glow is a program now')
+   (Path(d)/'target').write_text('screensaver')
+   self.assertEqual(m.web_scenes([]),[],'a scene only for the background is not offered as the screensaver')
+ def test_the_preview_list_marks_html_scenes(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(m,'CONFIG',Path(d)/'c'),patch.object(m,'SOURCE_DIRS',[Path(d)/'b']),patch.object(m,'TARGET',Path(d)/'target'),patch('builtins.print') as out:
+   self.scene(Path(d)/'b','glow','name=Glow\n',poster=True)
+   m.main(['--preview-list'])
+   self.assertEqual(out.call_args.args[0],'\t'.join(['web','glow','Glow',str(Path(d)/'b'/'glow'/'poster.jpg'),'','glow']))
+ def test_an_html_scene_shows_the_rate_it_learned(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(m,'CONFIG',Path(d)/'c'),patch.object(m,'SOURCE_DIRS',[Path(d)/'b']),patch.object(m,'WEB_CACHE',Path(d)/'web'):
+   self.scene(Path(d)/'b','glow','name=Glow\nfps=30\n')
+   self.assertEqual(m.learned('glow'),[0,0])
+   (Path(d)/'web').mkdir();(Path(d)/'web'/'glow.json').write_text('{"resolution":"auto","fps":58,"level":-1}')
+   self.assertEqual(m.learned('glow'),[58,0])
+   self.assertEqual(m.fps_limit('glow'),30,'its own default limit holds')
+class WallpapersWeb(unittest.TestCase):
+ """~/Wallpapers/Web: a folder with an index.html, or a loose page, is a scene with no source.conf."""
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory();d=Path(self.tmp.name);self.web=d/'web'
+  self.patches=[patch.object(m,'CONFIG',d/'c'),patch.object(m,'SOURCE_DIRS',[d/'b']),patch.object(m,'TARGET',d/'target'),
+                patch.object(m,'WEB_DIR',self.web),patch.object(m,'WEB_POSTERS',d/'posters')]
+  for p in self.patches:p.start()
+  (self.web/'aurora').mkdir(parents=True)
+  (self.web/'aurora'/'index.html').write_text('<html><title> Aurora &amp; Sky </title>')
+  (self.web/'aurora'/'aurora.html').write_text('a file of the folder, not a loose page')
+  (self.web/'wave.html').write_text('<canvas></canvas>');(self.web/'wave.jpg').write_bytes(b'jpg')
+  (self.web/'my wave.html').write_text('a name omarchy-ambient cannot run')
+ def tearDown(self):
+  for p in self.patches:p.stop()
+  self.tmp.cleanup()
+ def test_folders_and_loose_pages_are_listed_with_their_titles(self):
+  web={i['id']:i for i in m.web_scenes([])}
+  self.assertEqual(sorted(web),['aurora','wave'],'a name with a space is left out; a folder\'s own <id>.html is not a scene')
+  self.assertEqual(web['aurora']['label'],'Aurora & Sky')
+  self.assertEqual(web['wave']['label'],'wave','a page without a <title> goes by its file name')
+  self.assertEqual(web['wave']['poster'],str(self.web/'wave.jpg'),'a loose page\'s poster sits beside it')
+  self.assertEqual(web['aurora']['poster'],'')
+ def test_a_preview_leaves_the_poster_a_scene_lacks(self):
+  (Path(self.tmp.name)/'posters').mkdir();(Path(self.tmp.name)/'posters'/'aurora.png').write_bytes(b'png')
+  self.assertEqual(m.poster_of('aurora'),Path(self.tmp.name)/'posters'/'aurora.png')
+ def test_they_default_to_30_fps_in_both_places(self):
+  self.assertEqual(m.fps_limit('aurora'),30)
+  (Path(self.tmp.name)/'target').write_text('screensaver')
+  self.assertEqual(sorted(i['id'] for i in m.web_scenes([])),['aurora','wave'])
+ def test_a_users_conf_still_tunes_them(self):
+  (Path(self.tmp.name)/'c').mkdir();(Path(self.tmp.name)/'c'/'wave.conf').write_text('fps=60\n')
+  self.assertEqual(m.fps_limit('wave'),60)
+  self.assertEqual(m.default_fps('wave'),30)
+ def test_a_bundled_scene_of_the_same_name_gives_way(self):
+  d=Path(self.tmp.name)/'b'/'wave';d.mkdir(parents=True);(d/'source.conf').write_text('name=Bundled\n');(d/'index.html').write_text('')
+  self.assertEqual(m.locate('wave'),(self.web,True))
+ def test_the_carousel_asks_omarchy_ambient_for_the_live_preview(self):
+  with patch('os.execvp') as execvp:
+   m.main(['--preview-web','aurora','DP-1','10,20,768,475','28'])
+  execvp.assert_called_once_with(m.AMBIENT,[m.AMBIENT,'preview','aurora','DP-1','10,20,768,475','28'])
 if __name__=='__main__':unittest.main()

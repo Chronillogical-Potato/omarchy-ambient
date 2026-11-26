@@ -11,6 +11,9 @@
 //   OMARCHY_AMBIENT_NAMESPACE  layer namespace, omarchy-ambient by default
 //   OMARCHY_AMBIENT_LAYER      bottom (default), background, top or overlay
 //   OMARCHY_AMBIENT_KEYBOARD   none (default), exclusive or on_demand
+//   OMARCHY_AMBIENT_RECT       x,y,width,height in logical pixels: a box at that
+//                              place on the output instead of all of it, as the
+//                              selector's live preview of an HTML scene is
 //
 // SDL 3 also exports every toplevel it creates through xdg-foreign, which a
 // layer surface cannot be, and the compositor then drops the connection. The
@@ -203,6 +206,27 @@ static struct geom_size_t no_preferred_size(struct layer_surface_t* surface) {
     return (struct geom_size_t){0};
 }
 
+// A box from OMARCHY_AMBIENT_RECT, read once; zero width when unset or malformed.
+static struct {
+    int x, y, width, height;
+} rect;
+
+static bool rect_from_env(void) {
+    const char* value = getenv("OMARCHY_AMBIENT_RECT");
+    char end;
+    if (!value || sscanf(value, "%d,%d,%d,%d%c", &rect.x, &rect.y, &rect.width, &rect.height, &end) != 4 ||
+        rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0) {
+        rect.width = 0;
+        return false;
+    }
+    return true;
+}
+
+static struct geom_size_t rect_size(struct layer_surface_t* surface) {
+    (void)surface;
+    return (struct geom_size_t){rect.width, rect.height};
+}
+
 static struct layer_surface_t* make_background(struct wl_surface* wl_surface) {
     // Only the program's first window becomes the background; any later one
     // (a dialog, a second window) stays an ordinary window.
@@ -216,7 +240,13 @@ static struct layer_surface_t* make_background(struct wl_surface* wl_surface) {
     self->get_preferred_size = no_preferred_size;
     layer_surface_set_name_space(self, env_or("OMARCHY_AMBIENT_NAMESPACE", "omarchy-ambient"));
     layer_surface_set_layer(self, layer_from_env());
-    layer_surface_set_anchor(self, (struct geom_edges_t){.left = true, .right = true, .top = true, .bottom = true});
+    if (rect_from_env()) {
+        self->get_preferred_size = rect_size;
+        layer_surface_set_anchor(self, (struct geom_edges_t){.left = true, .top = true});
+        layer_surface_set_margin(self, (struct geom_edges_t){.left = rect.x, .top = rect.y});
+    } else {
+        layer_surface_set_anchor(self, (struct geom_edges_t){.left = true, .right = true, .top = true, .bottom = true});
+    }
     layer_surface_set_exclusive_zone(self, -1);
     layer_surface_set_keyboard_mode(self, keyboard_from_env());
 

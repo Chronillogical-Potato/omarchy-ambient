@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Local Ambient selector: use the stock image picker and owned source choices."""
-import json, os, random, subprocess, sys
+import html, json, os, random, re, subprocess, sys
 from pathlib import Path
 H=Path.home()
 DATA=Path(os.environ.get('XDG_DATA_HOME') or H/'.local/share')/'omarchy-ambient'
@@ -11,6 +11,8 @@ CATALOG=Path(__file__).resolve().with_name('catalog.json')
 AMBIENT=os.environ.get('OMARCHY_AMBIENT_BIN') or 'omarchy-ambient'
 POSTERS=Path(os.environ.get('OMARCHY_AMBIENT_POSTERS') or CACHE)
 SOURCE_DIRS=[Path(d) for d in (os.environ.get('OMARCHY_AMBIENT_SOURCES') or f"{DATA}/sources:/usr/share/omarchy-ambient/sources").split(':') if d]
+# Where users keep their own HTML scenes, beside ~/Wallpapers/Videos and the rest.
+WEB_DIR=Path(os.environ.get('OMARCHY_AMBIENT_WEB_DIR') or H/'Wallpapers/Web')
 PLUGIN='avillagran.ambient-selector'
 # The carousel picks for the background or for the screensaver: same scenes, same engine.
 TARGET=CACHE/'target'
@@ -24,6 +26,11 @@ AUTO_FPS=0
 LAYER_CACHE=Path(os.environ.get('XDG_CACHE_HOME') or H/'.cache')/'omarchy-ttfx-layer'
 # Running scenes watch this file and draw their frame rate while it exists.
 FPS_COUNTER=LAYER_CACHE/'show-fps'
+# What HTML scenes learned, per source.
+WEB_CACHE=Path(os.environ.get('XDG_CACHE_HOME') or H/'.cache')/'omarchy-ambient/web'
+# Posters the live previews leave for HTML scenes that bring none.
+WEB_POSTERS=WEB_CACHE/'posters'
+SOURCE_ID=re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*$')
 
 def run(*args):
     subprocess.run([str(x) for x in args],check=True)
@@ -41,8 +48,102 @@ def capture(*args):
     p=subprocess.run([str(x) for x in args],text=True,stdout=subprocess.PIPE)
     return p.stdout.strip() if p.returncode==0 else ''
 
+def conf_lines(path):
+    """The key=value lines of a source.conf, the last of a key winning."""
+    values={}
+    try:lines=path.read_text().splitlines()
+    except OSError:return values
+    for line in lines:
+        line=line.strip()
+        if '=' in line and not line.startswith('#'):
+            key,value=line.split('=',1);values[key.strip()]=value.strip()
+    return values
+
+def source_roots():
+    return [CONFIG/'sources',WEB_DIR,*SOURCE_DIRS]
+
+# As omarchy-ambient finds sources: a directory with a source.conf, or an HTML
+# scene without one, a directory with an index.html or a loose <id>.html.
+def plain_scene(directory):
+    return not (directory/'source.conf').is_file() and not (directory/'run').exists() and (directory/'index.html').is_file()
+
+def loose_scene(source,root):
+    return root.name!=source and not (root/source).exists() and (root/f'{source}.html').is_file()
+
+def locate(source):
+    """The directory omarchy-ambient runs the source from, and whether it is a loose page; None when there is none."""
+    if not SOURCE_ID.match(source):return None
+    for root in source_roots():
+        if (root/source/'source.conf').is_file() or plain_scene(root/source):return root/source,False
+        if loose_scene(source,root):return root,True
+    return None
+
+def page_title(path):
+    try:text=path.read_text(errors='replace')[:65536]
+    except OSError:return ''
+    found=re.search(r'<title>\s*([^<]*?)\s*</title>',text,re.I)
+    return html.unescape(found.group(1)) if found else ''
+
+def scene_settings(source,user=True):
+    """The source's settings as omarchy-ambient reads them: an HTML scene's defaults
+    when it has no source.conf, its source.conf, then the user's conf."""
+    where=locate(source)
+    if where is None:return {}
+    directory,loose=where
+    values={}
+    page=f'{source}.html' if loose else 'index.html' if plain_scene(directory) else None
+    if page:values={'page':page,'name':page_title(directory/page) or source,'fps':'30','placements':'background screensaver'}
+    if not loose:values.update(conf_lines(directory/'source.conf'))
+    if user:values.update(conf_lines(CONFIG/f'{source}.conf'))
+    return values
+
+def is_web(source):
+    """An HTML scene, as omarchy-ambient tells one: a page and no run."""
+    where=locate(source)
+    if where is None:return False
+    directory,loose=where
+    if loose:return True
+    conf=scene_settings(source)
+    return not (directory/'run').exists() and (bool(conf.get('url')) or (directory/(conf.get('page') or 'index.html')).is_file())
+
+def source_ids():
+    seen=[]
+    for root in source_roots():
+        try:entries=sorted(root.iterdir())
+        except OSError:continue
+        for entry in entries:
+            if entry.is_dir() and ((entry/'source.conf').is_file() or plain_scene(entry)):source=entry.name
+            elif entry.suffix=='.html' and loose_scene(entry.stem,root):source=entry.stem
+            else:continue
+            if SOURCE_ID.match(source) and source not in seen:seen.append(source)
+    return seen
+
+def poster_of(source):
+    """The scene's own poster, or the one its live preview left."""
+    directory,loose=locate(source)
+    stem=source if loose else 'poster'
+    own=[directory/f'{stem}{ext}' for ext in ('.jpg','.png','.webp')]+[WEB_POSTERS/f'{source}.png']
+    return next((p for p in own if p.is_file()),'')
+
+def web_scenes(catalog):
+    """The HTML scenes: the user's first, then the bundled ones, as omarchy-ambient finds them."""
+    out=[];listed={i['source'] for i in catalog}
+    for source in source_ids():
+        if source in listed or not is_web(source):continue
+        conf=scene_settings(source)
+        if ('screensaver' if for_screensaver() else 'background') not in conf.get('placements','background').split():continue
+        directory,loose=locate(source)
+        media=next((directory/n for n in ('preview.webm','preview.mp4') if not loose and (directory/n).is_file()),'')
+        try:order=int(conf.get('order','50'))
+        except ValueError:order=50
+        out.append({'id':source,'label':conf.get('name') or source,'source':source,'choice':'','kind':'web',
+                    'poster':str(poster_of(source)),'media':str(media),'order':order})
+    return sorted(out,key=lambda i:(i['order'],i['label']))
+
 def choices(category):
-    if category=='screensaver':return json.loads(CATALOG.read_text())
+    if category=='screensaver':
+        catalog=json.loads(CATALOG.read_text())
+        return catalog+web_scenes(catalog)
     if category=='amiga':
         out=[]
         for p in sorted((DATA/'amiga/demos').glob('*/config.json')):
@@ -104,15 +205,13 @@ def parse_fps(value):
 
 def source_file(source,name):
     """A file of the source omarchy-ambient runs: the user's copy first, as it does."""
-    for root in [CONFIG/'sources',*SOURCE_DIRS]:
-        if (root/source/'source.conf').exists():return root/source/name
+    where=locate(source)
+    if where and not where[1]:return where[0]/name
     return CONFIG/'sources'/source/name
 
 def default_fps(source):
-    path=source_file(source,'source.conf')
-    lines=path.read_text().splitlines() if path.exists() else []
-    values=[l.split('=',1)[1].strip() for l in lines if l.strip().startswith('fps=')]
-    fps=parse_fps(values[-1]) if values else None
+    value=scene_settings(source,user=False).get('fps')
+    fps=parse_fps(value) if value is not None else None
     return MIN_FPS if fps is None else fps
 
 def fps_limit(source):
@@ -137,6 +236,11 @@ MAX_LEARNED_DENSITY=2
 
 def learned(source):
     """The limit and grid density the renderer settled on for this scene here, 0 when unknown."""
+    if is_web(source):
+        # An HTML scene learns its frame rate under auto; its scale it keeps to itself.
+        try:fps=int(json.loads((WEB_CACHE/f'{source}.json').read_text()).get('fps',0))
+        except (OSError,ValueError,TypeError,AttributeError):fps=0
+        return [max(0,fps),0]
     scene=scene_name(source)
     values=[]
     for kind in ('fps','density'):
@@ -199,7 +303,12 @@ def for_screensaver():
 def main(args):
     if args==['--preview-list']:
         for i in choices('screensaver'):
-            print('\t'.join(['audio',i['id'],i['label'],str(POSTERS/i.get('poster',i['id']+'.jpg')),'',i['id']]))
+            if i.get('kind')=='web':print('\t'.join(['web',i['id'],i['label'],i['poster'],i['media'],i['id']]))
+            else:print('\t'.join(['audio',i['id'],i['label'],str(POSTERS/i.get('poster',i['id']+'.jpg')),'',i['id']]))
+        return
+    if len(args) in (4,5) and args[0]=='--preview-web':
+        # The carousel's live preview of an HTML scene: <id> <output> <x,y,w,h> [skew].
+        os.execvp(AMBIENT,[AMBIENT,'preview',*args[1:]])
         return
     if args==['--preview-daemon']:
         daemon=Path(__file__).resolve().with_name('run-preview.py')

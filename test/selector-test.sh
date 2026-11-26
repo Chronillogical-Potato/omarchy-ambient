@@ -19,6 +19,9 @@ assert "the plugin manifest loads from its own version directory" \
 assert "the plugin calls the selector of this prefix" grep -qF "$prefix/bin/omarchy-ambient-select" "$plugin"/v*/bin/select
 assert "the selector command names the packaged files" grep -qF "OMARCHY_AMBIENT_SOURCES=$prefix/share/omarchy-ambient/sources" "$prefix/bin/omarchy-ambient-select"
 assert "the scenes ship as built-in sources" test -f "$prefix/share/omarchy-ambient/sources/neon-city/source.conf"
+assert "HTML scenes ship with their host, runtime and Three.js" test -x "$prefix/lib/omarchy-ambient/web/host.py" -a \
+  -f "$prefix/lib/omarchy-ambient/web/runtime.js" -a -f "$prefix/lib/omarchy-ambient/web/lib/three/three.core.js"
+assert "the bundled HTML scenes ship with their posters" test -f "$prefix/share/omarchy-ambient/sources/crystal-drift/poster.jpg"
 
 # The shell answers a rescan and enables plugins it can see.
 stub omarchy-shell 'echo "$*" >>"$HOME/shell.calls"'
@@ -69,5 +72,7 @@ assert "a scene runs the installed renderer over a stale link" \
   test "$(PATH=$scratch/renderer OMARCHY_AMBIENT_DATA=$scratch/scene-data /bin/bash "$scene" | cut -d ' ' -f 1)" == installed
 assert "a scene falls back to its link when no renderer is installed" \
   test "$(PATH=$scratch/empty OMARCHY_AMBIENT_DATA=$scratch/scene-data /bin/bash "$scene" | cut -d ' ' -f 1)" == stale
+
+assert "the selector's own tests pass" bash -c "python3 '$ROOT/contrib/background-selector/test_selector.py' >'$scratch/unit.log' 2>&1 || { cat '$scratch/unit.log'; false; }"
 
 finish_tests

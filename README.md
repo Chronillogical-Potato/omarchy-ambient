@@ -23,8 +23,35 @@ It comes with three:
 All three run as the background; Omarchy Effects and Amiga Demos also run as
 the screensaver.
 
-Anyone can add more: a terminal program, an emulator, a shader, a game. See
-[Creating a live background](docs/creating-sources.md).
+Anyone can add more: a terminal program, an emulator, a shader, a game, or a
+web page. See [Creating a live background](docs/creating-sources.md).
+
+## HTML and Three.js scenes
+
+A web page is a scene too: drop a folder with an `index.html`, or a single
+`.html` file, into `~/Wallpapers/Web`. omarchy-ambient draws it with
+WebKitGTK, which every Omarchy already has, and ships Three.js for it to
+import offline. HTML scenes sit in the carousel with the others, playing live
+in the selected slice, follow the theme's colors, and get the same care:
+
+- the frame rate limit holds `requestAnimationFrame` itself, and frames that
+  aren't due never wake the page; 20 fps on battery, switched the moment the
+  charger comes or goes;
+- the scale they draw at stays near 1440p on a 4K screen, and drops while a
+  scene can't keep up;
+- the page and every WebKit process freeze whenever the background can't be
+  seen.
+
+Two come with it, Crystal Drift and Signal Field. On a MacBook Pro M2 either
+costs at 30 fps about what an ASCII scene costs at 60.
+
+| | |
+|---|---|
+| ![Crystal Drift](sources/crystal-drift/poster.jpg) | ![Signal Field](sources/signal-field/poster.jpg) |
+| Crystal Drift | Signal Field |
+
+[Writing one](docs/creating-sources.md#html-and-threejs-scenes) takes a page;
+a `source.conf` beside it is optional.
 
 ## Try the ASCII scenes
 
@@ -220,7 +247,9 @@ posters. `omarchy-ambient selector enable` links that plugin into
 time it opens. `omarchy-ambient selector disable` takes it back.
 
 At run time it needs `bash`, `jq`, `socat`, `inotifywait` (inotify-tools),
-`python3` and Hyprland, and the Omarchy Effects source and the scenes need
+`python3` and Hyprland; HTML scenes need WebKitGTK 4.1 and PyGObject
+(`webkit2gtk-4.1`, `python-gobject`), which Omarchy installs for Aether. The
+Omarchy Effects source and the ASCII scenes need
 [omarchy-ttfx-layer](https://github.com/avillagran/omarchy-ttfx-layer) on the
 PATH. Each other source lists what else it needs, and offers to install it the
 first time it starts. `packaging/arch/PKGBUILD` builds the package for x86_64

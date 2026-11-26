@@ -1,0 +1,195 @@
+// The runtime omarchy-ambient puts in front of every HTML scene, before the
+// page's own scripts run. The host prepends `const config = {...}`.
+//
+// It keeps a scene within the same budget as the GPU scenes:
+//
+// - requestAnimationFrame runs at most at the frame rate limit (fps= in the
+//   source, the carousel's + and -, 20 fps on battery). Frames that are not
+//   due never wake the page: it sleeps on a timer until one vsync before the
+//   next one.
+// - devicePixelRatio is the scale the scene draws at. resolution=auto keeps
+//   a 4K screen to about the pixels of a 1440p one and lowers the scale while
+//   the scene can't hold its frame rate, raising it again when it has room;
+//   auto+N and auto-N set it by hand, in steps of a factor of the square root
+//   of 2. Canvas and WebGL scenes that size themselves by devicePixelRatio,
+//   as Three.js does, draw fewer pixels and the compositor scales them up.
+// - window.ambient tells the scene what it runs as and hands it the theme's
+//   colors. See docs/creating-sources.md.
+(() => {
+  'use strict'
+  const nativeRAF = window.requestAnimationFrame.bind(window)
+  const nativeDPR = window.devicePixelRatio || 1
+  const post = message => {
+    try { window.webkit.messageHandlers.ambient.postMessage(JSON.stringify(message)) } catch (_) {}
+  }
+
+  // ------------------------------------------------------------ frame rate
+  let cap = config.fps // 0: no limit, the display's own rate
+  let onBattery = config.onBattery
+  // The display's own rate, from the supervisor: a scene too heavy for it
+  // gets its frames late, so they can't tell it.
+  const vsync = 1000 / (config.refresh > 0 ? config.refresh : 60)
+  let last = -Infinity
+  let queue = new Map()
+  let nextId = 1
+  let pending = false
+  let timer = 0
+
+  const due = () => (cap > 0 ? last + 1000 / cap : 0)
+
+  function schedule() {
+    if (pending || queue.size === 0) return
+    pending = true
+    // Wake half a vsync early: the frame asked for then comes on the vsync
+    // it is due, without waking for the one before.
+    const wait = due() - performance.now() - vsync / 2
+    if (wait > 4) timer = setTimeout(() => { timer = 0; nativeRAF(flush) }, wait)
+    else nativeRAF(flush)
+  }
+
+  function flush(now) {
+    pending = false
+    if (cap > 0) {
+      const interval = 1000 / cap
+      // Not due before half a vsync ahead of its time; then keep the cadence,
+      // so a limit the display's rate doesn't divide still averages out.
+      if (now < last + interval - vsync / 2) { pending = true; nativeRAF(flush); return }
+      last = now - last > 2 * interval ? now : Math.max(last + interval, now - vsync)
+    } else last = now
+    const callbacks = queue
+    queue = new Map()
+    for (const callback of callbacks.values()) {
+      try { callback(now) } catch (error) { setTimeout(() => { throw error }) }
+    }
+    meter.frame(now)
+    schedule()
+  }
+
+  window.requestAnimationFrame = callback => {
+    const id = nextId++
+    queue.set(id, callback)
+    schedule()
+    return id
+  }
+  window.cancelAnimationFrame = id => { queue.delete(id) }
+
+  // ------------------------------------------------------------ resolution
+  const LOWEST = -4 // a quarter of the scale it may reach
+  // About the pixels of a 1440p screen: more than that costs power and shows
+  // little on a background.
+  const PIXEL_BUDGET = 2560 * 1440
+  const physical = () => Math.max(1, innerWidth * innerHeight * nativeDPR * nativeDPR)
+  const base = () => Math.min(1, Math.sqrt(PIXEL_BUDGET / physical()))
+  // auto+N and auto-N move the finest level the scene may reach; the meter
+  // works below it, down to four steps under, and starts where it last
+  // settled. A bare number fixes the level.
+  const ceiling = config.resolution.steps
+  const floor = ceiling + LOWEST
+  let level = config.resolution.auto ? Math.max(floor, Math.min(ceiling, ceiling + config.learnedLevel)) : ceiling
+  const factor = () => Math.min(1, base() * Math.pow(2, level / 2))
+  let ratio = nativeDPR * factor()
+  Object.defineProperty(window, 'devicePixelRatio', { get: () => ratio, configurable: true })
+
+  function rescale() {
+    const next = nativeDPR * factor()
+    if (Math.abs(next - ratio) < 1e-6) return
+    ratio = next
+    events.dispatchEvent(new CustomEvent('scale', { detail: ratio }))
+    window.dispatchEvent(new Event('resize'))
+  }
+
+  // ------------------------------------------------------------ the meter
+  // Counts the frames the scene asks for, two seconds at a time. Only spans
+  // when it kept asking count: a scene that rests isn't struggling.
+  const meter = {
+    frames: 0, since: 0, fps: 0, slow: 0, steady: 0, probeAfter: 30, sent: 0,
+    frame(now) {
+      if (!this.since) this.since = now
+      if (now - this.since > 4000) { this.frames = 0; this.since = now; return } // resumed after a pause
+      this.frames++
+      if (now - this.since >= 2000) {
+        this.fps = this.frames * 1000 / (now - this.since)
+        this.frames = 0
+        this.since = now
+        this.judge()
+      }
+    },
+    judge() {
+      const target = cap > 0 ? Math.min(cap, 1000 / vsync) : 1000 / vsync
+      if (config.resolution.auto) {
+        if (this.fps < target * 0.8) {
+          this.steady = 0
+          if (++this.slow >= 3 && level > floor) { level--; this.slow = 0; this.probeAfter = Math.min(this.probeAfter * 2, 300); this.learn() }
+        } else {
+          this.slow = 0
+          // Room to spare for a minute: try one step finer, waiting longer
+          // each time that step turned out too much.
+          if (this.fps >= target * 0.95 && level < ceiling && ++this.steady * 2 >= this.probeAfter) { level++; this.steady = 0; this.learn() }
+        }
+      }
+      if (cap === 0 && Math.abs(this.fps - this.sent) >= 2) { this.sent = Math.round(this.fps); post({ learned: { fps: this.sent } }) }
+      overlay.update()
+    },
+    learn() { rescale(); post({ learned: { level: level - ceiling } }) },
+  }
+
+  // ------------------------------------------------------------ fps counter
+  const overlay = {
+    node: null, shown: false,
+    show(on) {
+      this.shown = on
+      if (!on) { this.node?.remove(); this.node = null; return }
+      if (!this.node) {
+        this.node = document.createElement('div')
+        this.node.style.cssText = 'position:fixed;left:12px;top:10px;z-index:2147483647;pointer-events:none;' +
+          'font:12px/1.4 monospace;padding:2px 6px;border-radius:4px;' +
+          `color:${config.theme.foreground || '#fff'};background:${config.theme.background || '#000'}c0`
+        ;(document.body || document.documentElement).appendChild(this.node)
+      }
+      this.update()
+    },
+    update() {
+      if (!this.node) return
+      this.node.textContent = `${Math.round(meter.fps)} fps · limit ${cap > 0 ? cap : 'auto'}${onBattery && config.batteryMode === '20fps' ? ' on battery' : ''} · scale ${factor().toFixed(2)}`
+    },
+  }
+
+  // ------------------------------------------------------------ the API
+  const events = new EventTarget()
+  window.ambient = Object.freeze({
+    version: 1,
+    source: config.source,
+    placement: config.placement,
+    output: config.output,
+    settings: Object.freeze({ ...config.settings }),
+    theme: Object.freeze({ ...config.theme }),
+    get fps() { return cap },
+    get onBattery() { return onBattery },
+    get scale() { return factor() },
+    get measuredFps() { return meter.fps },
+    on(type, listener) { events.addEventListener(type, event => listener(event.detail)) },
+  })
+
+  // What the host says: the battery, the limit, the counter.
+  window.__ambientHost = message => {
+    if ('fps' in message && message.fps !== cap) {
+      cap = message.fps
+      if (timer) { clearTimeout(timer); timer = 0; pending = false; schedule() }
+      events.dispatchEvent(new CustomEvent('fps', { detail: cap }))
+    }
+    if ('onBattery' in message && message.onBattery !== onBattery) {
+      onBattery = message.onBattery
+      events.dispatchEvent(new CustomEvent('power', { detail: { onBattery } }))
+    }
+    if ('counter' in message) overlay.show(message.counter)
+    overlay.update()
+  }
+
+  // A background is not a page to use: nothing to select, scroll or follow.
+  addEventListener('DOMContentLoaded', () => {
+    if (config.counter) overlay.show(true)
+    post({ ready: true })
+  })
+  addEventListener('error', event => post({ error: String(event.message || event.error) }))
+  addEventListener('unhandledrejection', event => post({ error: String(event.reason) }))
+})()

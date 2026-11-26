@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # omarchy:summary=Run a live program (screensaver, Amiga demo, game...) as the background or the screensaver
-# omarchy:args=list [background|screensaver] | start <source> [choice] | stop | status | run <source> [choice] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|off | --available] | selector [enable | disable] | install | remove | installed | check <source-dir> | layer <command...>
+# omarchy:args=list [background|screensaver] | start <source> [choice] | stop | status | run <source> [choice] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|off | --available] | selector [enable | disable] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]
 # omarchy:examples=omarchy-ambient start screensaver
 
 # A live background is a program drawing behind the windows instead of a still
@@ -24,15 +24,19 @@ if [[ -d $root/sources ]]; then
   builtin_sources=$root/sources
   layer_lib=$root/build/omarchy-ambient-layer.so
   dismiss_helper=$root/build/omarchy-ambient-dismiss
+  web_host=$root/web/host.py
 else
   builtin_sources=$root/share/omarchy-ambient/sources
   layer_lib=$root/lib/omarchy-ambient/omarchy-ambient-layer.so
   dismiss_helper=$root/lib/omarchy-ambient/omarchy-ambient-dismiss
+  web_host=$root/lib/omarchy-ambient/web/host.py
 fi
 dismiss_helper=${OMARCHY_AMBIENT_DISMISS:-$dismiss_helper}
 
 CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/ambient
-SOURCE_PATH=${OMARCHY_AMBIENT_PATH:-$CONFIG_DIR/sources:$builtin_sources}
+# Where users keep their own HTML scenes, beside ~/Wallpapers/Videos and the rest.
+WEB_DIR=${OMARCHY_AMBIENT_WEB_DIR:-$HOME/Wallpapers/Web}
+SOURCE_PATH=${OMARCHY_AMBIENT_PATH:-$CONFIG_DIR/sources:$WEB_DIR:$builtin_sources}
 DATA_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-ambient
 STATE_DIR=$HOME/.local/state/omarchy
 LIVE_FILE=$STATE_DIR/ambient
@@ -65,30 +69,70 @@ fail() {
 }
 
 # The first directory on the path that has the source wins, so a user's own
-# source replaces a bundled one with the same name.
+# source replaces a bundled one with the same name. A source is a directory
+# with a source.conf, or an HTML scene without one: a directory with an
+# index.html, or a loose <id>.html, whose source directory is the one it is in.
 source_dir() {
   local dir dirs
+  [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
   IFS=: read -ra dirs <<<"$SOURCE_PATH"
   for dir in "${dirs[@]}"; do
-    [[ -f $dir/$1/source.conf ]] && echo "$dir/$1" && return
+    [[ -f $dir/$1/source.conf ]] || plain_scene "$1" "$dir/$1" && echo "$dir/$1" && return
+    loose_scene "$1" "$dir" && echo "$dir" && return
   done
   return 1
 }
 
+plain_scene() {
+  [[ ! -f $2/source.conf && ! -e $2/run && -f $2/index.html ]]
+}
+
+# A directory named for the scene is never a loose page's: its own
+# <id>.html is one of its files.
+loose_scene() {
+  [[ ${2##*/} != "$1" && ! -e $2/$1 && -f $2/$1.html ]]
+}
+
 source_ids() {
-  local dir dirs conf
+  local dir dirs conf id
   IFS=: read -ra dirs <<<"$SOURCE_PATH"
   for dir in "${dirs[@]}"; do
-    for conf in "$dir"/*/source.conf; do
-      [[ -f $conf ]] && basename "${conf%/source.conf}"
+    for conf in "$dir"/*/source.conf "$dir"/*/index.html "$dir"/*.html; do
+      [[ -f $conf ]] || continue
+      case $conf in
+        */source.conf) id=$(basename "${conf%/source.conf}") ;;
+        */index.html) id=$(basename "${conf%/index.html}") && plain_scene "$id" "${conf%/index.html}" || continue ;;
+        *) id=$(basename "${conf%.html}") && loose_scene "$id" "$dir" || continue ;;
+      esac
+      [[ $id =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && echo "$id"
     done
   done | awk '!seen[$0]++'
+}
+
+# What an HTML scene without a source.conf is: its page, the name in the
+# page's <title>, 30 fps, and both places.
+scene_defaults() {
+  local page title
+  if loose_scene "$1" "$2"; then
+    page=$1.html
+  elif plain_scene "$1" "$2"; then
+    page=index.html
+  else
+    return
+  fi
+  title=$(sed -n 's/.*<title>[[:space:]]*\([^<]*[^<[:space:]]\)[[:space:]]*<\/title>.*/\1/Ip' "$2/$page" 2>/dev/null | head -n 1 |
+    sed "s/&lt;/</g; s/&gt;/>/g; s/&quot;/\"/g; s/&#39;/'/g; s/&amp;/\\&/g")
+  printf 'page=%s\nname=%s\nfps=30\nplacements=background screensaver\n' "$page" "${title:-$1}"
 }
 
 # key=value lines from the source's source.conf, then the user's
 # ~/.config/omarchy/ambient/<source>.conf, so a later line overrides.
 settings_lines() {
-  cat "$2/source.conf" "$CONFIG_DIR/$1.conf" 2>/dev/null |
+  {
+    scene_defaults "$1" "$2"
+    loose_scene "$1" "$2" || cat "$2/source.conf" 2>/dev/null
+    cat "$CONFIG_DIR/$1.conf" 2>/dev/null
+  } |
     sed -n 's/^[[:space:]]*\([a-z][a-z0-9_]*\)[[:space:]]*=[[:space:]]*\(.*\)$/\1=\2/p' |
     sed 's/[[:space:]]*$//'
 }
@@ -99,9 +143,25 @@ setting() {
   echo "${value:-$4}"
 }
 
+# An HTML scene: a source with a page (index.html, or another named by page=,
+# or a url=) and no run of its own. omarchy-ambient web draws it.
+web_source() {
+  [[ ! -e $2/run ]] || return 1
+  [[ -n $(setting "$1" "$2" url) || -f $2/$(setting "$1" "$2" page index.html) ]]
+}
+
+# WebKitGTK 4.1 and PyGObject draw HTML scenes; every Omarchy has them, for Aether.
+web_ready() {
+  python3 -c "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('WebKit2', '4.1')" 2>/dev/null
+}
+
 # A need is a command, or alternatives joined by | when any one will do.
 missing_needs() {
   local need alternative met
+  if web_source "$1" "$2"; then
+    command -v python3 >/dev/null || echo python3
+    web_ready || echo webkit2gtk-4.1
+  fi
   for need in $(setting "$1" "$2" needs); do
     met=false
     for alternative in ${need//|/ }; do
@@ -148,6 +208,7 @@ prepare_source() {
   missing=$(missing_needs "$id" "$dir")
   if [[ -n $missing ]]; then
     packages=$(setting "$id" "$dir" packages)
+    if [[ -z $packages ]] && web_source "$id" "$dir"; then packages="webkit2gtk-4.1 python-gobject"; fi
     if (($# > 0)) && [[ -n $packages ]] && command -v omarchy-launch-floating-terminal-with-presentation >/dev/null; then
       omarchy-launch-floating-terminal-with-presentation \
         "omarchy-pkg-add $packages && $(printf '%q ' "$self" "$@")" >/dev/null 2>&1 &
@@ -257,8 +318,8 @@ power_note() {
       fi
       ;;
     20fps)
-      # Only the scenes slow down; other programs run as they are.
-      [[ -n $was ]] && grep -q omarchy-ttfx-layer "$dir/run" 2>/dev/null || return
+      # Only the scenes slow down, GPU and HTML ones; other programs run as they are.
+      [[ -n $was ]] && { web_source "$id" "$dir" || grep -q omarchy-ttfx-layer "$dir/run" 2>/dev/null; } || return
       if $battery; then
         note "On battery: live background at 20 fps" "$name slows down. Change it in Background › On Battery."
       else
@@ -339,19 +400,22 @@ targets() {
 }
 
 launch() {
-  local output=$1 width= height= scale= work
+  local output=$1 width= height= scale= refresh= work run
 
   if [[ $output != '*' ]]; then
-    read -r width height scale < <(hyprctl -j monitors | jq -r --arg output "$output" '.[] | select(.name == $output) | "\(.width) \(.height) \(.scale)"')
+    read -r width height scale refresh < <(hyprctl -j monitors | jq -r --arg output "$output" '.[] | select(.name == $output) | "\(.width) \(.height) \(.scale) \(.refreshRate // "")"')
     [[ -n $width ]] || return 1
   fi
 
   work=$runtime/${output/\*/all}
   mkdir -p "$work"
 
+  # An HTML scene has no run of its own.
+  run=("$dir/run")
+  web_source "$id" "$dir" && run=("$self" web)
   OMARCHY_AMBIENT_OUTPUT=${output#\*} OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
-    OMARCHY_AMBIENT_SCALE=$scale OMARCHY_AMBIENT_RUNTIME=$work OMARCHY_AMBIENT_CHOICE=$choice \
-    setsid "$dir/run" ${choice:+"$choice"} </dev/null 8>&- &
+    OMARCHY_AMBIENT_SCALE=$scale OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_RUNTIME=$work OMARCHY_AMBIENT_CHOICE=$choice \
+    setsid "${run[@]}" ${choice:+"$choice"} </dev/null 8>&- &
 
   program[$output]=$!
   started[$output]=$SECONDS
@@ -622,6 +686,8 @@ status_id() {
 
 check() {
   local dir=${1%/} id problems=() value file
+  # The guide checks a source from inside it, as "check .".
+  [[ -d $dir ]] && dir=$(cd "$dir" && pwd)
   id=$(basename "$dir")
 
   [[ $id =~ ^[a-z0-9][a-z0-9-]*$ ]] || problems+=("the directory name, $id, should be lowercase letters, digits and dashes")
@@ -631,8 +697,8 @@ check() {
     [[ $value =~ ^(each|focused|all)$ ]] || problems+=("outputs is $value, not each, focused or all")
     value=$(setting "$id" "$dir" pause stop)
     [[ $value =~ ^(stop|none)$ ]] || problems+=("pause is $value, not stop or none")
-    value=$(setting "$id" "$dir" on_battery pause)
-    [[ $value =~ ^(pause|run)$ ]] || problems+=("on_battery is $value, not pause or run")
+    value=$(setting "$id" "$dir" on_battery 20fps)
+    battery_mode_named "$value" >/dev/null || problems+=("on_battery is $value, not full, 20fps or off")
     for value in $(setting "$id" "$dir" placements background); do
       [[ $value =~ ^(background|screensaver)$ ]] || problems+=("placements has $value, not background or screensaver")
     done
@@ -640,10 +706,17 @@ check() {
     [[ $value =~ ^(dismiss|own)$ ]] || problems+=("input is $value, not dismiss or own")
     value=$(missing_needs "$id" "$dir")
     [[ -z $value ]] || problems+=("this computer lacks $(echo $value)")
-  else
+  elif ! plain_scene "$id" "$dir"; then
     problems+=("there is no source.conf")
   fi
-  [[ -x $dir/run ]] || problems+=("run is missing or not executable")
+  if web_source "$id" "$dir"; then
+    value=$(setting "$id" "$dir" fps auto)
+    [[ $value == auto || ($value =~ ^[0-9]+$ && value -ge 1 && value -le 240) ]] || problems+=("fps is $value, not auto or 1 to 240")
+  elif [[ -n $(setting "$id" "$dir" page) && ! -e $dir/run ]]; then
+    problems+=("page names $(setting "$id" "$dir" page), which is not in the directory")
+  else
+    [[ -x $dir/run ]] || problems+=("run is missing or not executable")
+  fi
   for file in pick prepare; do
     [[ ! -e $dir/$file || -x $dir/$file ]] || problems+=("$file is not executable")
   done
@@ -963,7 +1036,7 @@ selector_disable() {
   return 0
 }
 
-usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | stop | status | run <source> [choice] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|off | --available] | install | remove | installed | check <source-dir> | layer <command...>"
+usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | stop | status | run <source> [choice] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
 
 case $1 in
   list)
@@ -1045,6 +1118,32 @@ case $1 in
     shift
     [[ -r $layer_lib ]] || { echo "The layer library is not built; run make in $root" >&2; exit 1; }
     LD_PRELOAD="$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}" exec "$@"
+    ;;
+  # Draws the HTML scene of OMARCHY_AMBIENT_SOURCE_DIR, as run does for other
+  # sources. With --poster it saves a frame instead, for the selector.
+  web)
+    shift
+    [[ -r $web_host ]] || fail "The HTML scene host is not installed with this omarchy-ambient"
+    [[ -r $layer_lib ]] || fail "The layer library is not built; run make in $root"
+    LD_PRELOAD="$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}" OMARCHY_AMBIENT_LAYER_LIB=$layer_lib exec python3 "$web_host" "$@"
+    ;;
+  # The selector's live preview of an HTML scene: a box at x,y,width,height
+  # on the output, over the carousel, slanted by skew pixels like its slices.
+  # It ends when its stdin closes, so it never outlives the carousel.
+  preview)
+    [[ $# -ge 4 && $4 =~ ^[0-9]+,[0-9]+,[0-9]+,[0-9]+$ ]] || { echo "Usage: omarchy-ambient preview <source> <output> <x,y,width,height> [skew]" >&2; exit 1; }
+    id=$2
+    { dir=$(source_dir "$id") && web_source "$id" "$dir"; } || { echo "$id is not an HTML scene" >&2; exit 1; }
+    web_ready || { echo "HTML scenes need webkit2gtk-4.1 and python-gobject" >&2; exit 2; }
+    export_source_env "$id" "$dir"
+    IFS=, read -r _ _ width height <<<"$4"
+    refresh=$(hyprctl -j monitors 2>/dev/null | jq -r --arg output "$3" '.[] | select(.name == $output) | .refreshRate // ""')
+    # Browsing on battery shows the scene at the 20 fps it would run at,
+    # whatever the scene does on battery once chosen.
+    OMARCHY_AMBIENT_OUTPUT=$3 OMARCHY_AMBIENT_RECT=$4 OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
+      OMARCHY_AMBIENT_SCALE=1 OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_LAYER=overlay OMARCHY_AMBIENT_KEYBOARD=none \
+      OMARCHY_AMBIENT_NAMESPACE=omarchy-ambient-selector-web OMARCHY_AMBIENT_ON_BATTERY=20fps \
+      exec "$self" web --preview "${5:-0}"
     ;;
   supervise)
     supervise "$2" "$3"

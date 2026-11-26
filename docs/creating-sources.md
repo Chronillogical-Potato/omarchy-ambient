@@ -45,14 +45,16 @@ ends it.
 
 | File | Required | What it does |
 | - | - | - |
-| `source.conf` | yes | Name, icon and behavior; see below |
-| `run` | yes | Draws the background. Runs in the foreground until it is told to stop |
+| `source.conf` | yes, unless it is an HTML scene | Name, icon and behavior; see below |
+| `run` | yes, unless it is an HTML scene | Draws the background. Runs in the foreground until it is told to stop |
+| `index.html` | for an HTML scene | The page to draw; see [HTML and Three.js scenes](#html-and-threejs-scenes) |
 | `prepare` | no | Runs once before every start, before `pick`. Use it to download or build what `run` needs, and exit early when it is already there |
 | `pick` | no | Lets the user choose what to show (a demo, a level, a color). Prints the choice on stdout; printing nothing cancels |
 
 The directory name is the source's id: lowercase letters, digits and dashes.
 A source in `~/.config/omarchy/ambient/sources` replaces a bundled source with
-the same id.
+the same id. Sources are looked for there, then in `~/Wallpapers/Web` (see
+[Dropping in a page](#dropping-in-a-page)), then among the bundled ones.
 
 ## source.conf
 
@@ -93,6 +95,7 @@ environment:
 | `OMARCHY_AMBIENT_OUTPUT` | The monitor to cover, such as `eDP-1`. Empty when `outputs=all` |
 | `OMARCHY_AMBIENT_WIDTH`, `OMARCHY_AMBIENT_HEIGHT` | That monitor's size in pixels |
 | `OMARCHY_AMBIENT_SCALE` | Its scale factor |
+| `OMARCHY_AMBIENT_REFRESH` | Its refresh rate in Hz, such as `120.0` |
 | `OMARCHY_AMBIENT_CHOICE` | The choice again |
 | `OMARCHY_AMBIENT_SOURCE`, `OMARCHY_AMBIENT_SOURCE_DIR` | The id and the source's directory |
 | `OMARCHY_AMBIENT_DATA` | A directory that persists: `~/.local/share/omarchy-ambient/<id>`. Downloads go here |
@@ -161,6 +164,161 @@ doesn't. Some programs still won't cooperate. This is what has been tried:
 gtk4-layer-shell, or any wlr-layer-shell binding, using
 `OMARCHY_AMBIENT_OUTPUT` and the `bottom` layer.
 
+## HTML and Three.js scenes
+
+A directory with an `index.html` and no `run` is an HTML scene: omarchy-ambient draws the page itself, with WebKitGTK, which every
+Omarchy already has (Aether uses it). It shows up in the carousel next to the
+ASCII scenes, takes the same resolution and frame rate keys, and works as the
+background and as the screensaver.
+
+```sh
+mkdir -p ~/.config/omarchy/ambient/sources/orbit
+cd ~/.config/omarchy/ambient/sources/orbit
+
+cat > source.conf <<'CONF'
+name=Orbit
+icon=󰮊
+description=A torus knot turning over the theme's background
+placements=background screensaver
+fps=30
+CONF
+
+cat > index.html <<'PAGE'
+<!doctype html>
+<style>html, body { margin: 0; height: 100%; } canvas { display: block; width: 100vw; height: 100vh; }</style>
+<script type="importmap">{ "imports": { "three": "/_ambient/three/three.module.js" } }</script>
+<script type="module">
+import * as THREE from 'three'
+const theme = window.ambient?.theme ?? {}
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'low-power' })
+document.body.appendChild(renderer.domElement)
+const scene = new THREE.Scene()
+scene.background = new THREE.Color(theme.background || '#111')
+const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100)
+camera.position.z = 5
+const knot = new THREE.Mesh(new THREE.TorusKnotGeometry(1, 0.3, 160, 24), new THREE.MeshNormalMaterial())
+scene.add(knot)
+function fit() {
+  renderer.setPixelRatio(devicePixelRatio)
+  renderer.setSize(innerWidth, innerHeight)
+  camera.aspect = innerWidth / innerHeight
+  camera.updateProjectionMatrix()
+}
+addEventListener('resize', fit)
+fit()
+renderer.setAnimationLoop(now => {
+  knot.rotation.set(now / 3000, now / 2000, 0)
+  renderer.render(scene, camera)
+})
+</script>
+PAGE
+
+omarchy-ambient check .
+omarchy-ambient start orbit
+```
+
+### Dropping in a page
+
+`~/Wallpapers/Web` is for scenes that need no more than their page, beside
+`~/Wallpapers/Videos` and `~/Wallpapers/Images`. Either form is a scene there,
+with no `source.conf`:
+
+- a directory with an `index.html`, along with its scripts and textures:
+  `~/Wallpapers/Web/aurora/index.html` is the scene `aurora`;
+- a single page: `~/Wallpapers/Web/aurora.html` is the scene `aurora`, and it
+  may load the other files of `~/Wallpapers/Web`.
+
+The page's `<title>` names it, and it runs at 30 fps, as the background and
+as the screensaver. A `source.conf` in the directory overrides any of that,
+and the carousel's arrows tune it like any scene, in
+`~/.config/omarchy/ambient/<id>.conf`. Ids are letters, digits, dots, dashes
+and underscores; a page named otherwise is left out. A scene dropped into the
+folder shows up in the open carousel. `OMARCHY_AMBIENT_WEB_DIR` names another
+folder.
+
+The page loads from the directory as `ambient://scene/`, so modules,
+`fetch()`, textures and models load by relative path, without a server.
+Nothing outside the directory is served, links out of it included. Three.js
+0.187 comes with omarchy-ambient at `/_ambient/three/three.module.js`, so a
+scene works offline. `page=other.html` draws another page of the directory,
+and `url=https://…` a remote page instead, which gets nothing from the
+directory.
+
+### Keeping it light
+
+WebKit costs CPU time for every frame a page shows, more than the GPU scenes
+do, and nothing for a page that doesn't change. omarchy-ambient keeps HTML
+scenes to the same budget as the others:
+
+- **Frame rate.** `requestAnimationFrame` runs at most at `fps=` (the
+  carousel's + and −; `auto` follows the display's refresh rate), and at 20
+  fps on battery unless Style › Background › On Battery says Full. Unplugging
+  and plugging in take effect at once, without a restart. Frames that aren't
+  due never wake the page: it sleeps on a timer until half a vsync before the
+  next one. The bundled scenes start at 30 fps: on a MacBook Pro M2 that
+  costs about what an ASCII scene costs at 60.
+- **Resolution.** `devicePixelRatio` is the scale the scene draws at.
+  `resolution=auto` keeps a 4K screen to about the pixels of a 1440p one.
+  While the scene can't hold its frame rate it lowers the scale, a step of √2
+  at a time, and climbs back when it has room; it starts from where it
+  settled the next time. The carousel's arrows write `auto+N` or `auto-N`,
+  which moves the finest level it may reach; a bare number fixes the level.
+  A scene follows all this by sizing its canvas by `devicePixelRatio` and
+  calling `setPixelRatio` again on `resize`, as the example does.
+- **Unseen.** The page, its web process and its network process are frozen
+  with the rest whenever the background can't be seen, so they cost nothing
+  then.
+- **Small.** One garbage collector thread instead of one per core, no page
+  cache, no disk cache or cookies (the data store is ephemeral), sound muted,
+  and no permission ever granted.
+
+CSS animations, video and `setInterval` loops run outside
+`requestAnimationFrame`, so the frame rate limit can't hold them. Animate with
+`requestAnimationFrame`, as Three.js and canvas code do.
+
+### What the page gets
+
+`window.ambient`, before any script of the page runs:
+
+| Property | Value |
+| - | - |
+| `theme` | The current Omarchy theme's colors, as `colors.toml` names them: `background`, `foreground`, `accent`, `blue`, `magenta`… |
+| `settings` | Every other key of `source.conf` and the user's `<id>.conf`, as strings |
+| `placement` | `background` or `screensaver` |
+| `output` | The monitor, such as `eDP-1` |
+| `fps` | The frame rate limit now, 0 for none |
+| `onBattery` | Whether it runs on battery now |
+| `scale` | The factor of the screen's own scale the scene draws at |
+| `measuredFps` | The frame rate it reached over the last two seconds |
+| `on(event, listener)` | Calls the listener on `fps`, `power` (`{onBattery}`) and `scale` |
+
+The background gets the pointer wherever no window covers it, so
+`pointermove` works as on any page. Clicks never take it anywhere: links,
+forms and new windows are ignored, and there is no context menu.
+
+Errors of the page reach the log (`journalctl --user -u omarchy-ambient`),
+the first twenty of each run. `debug=1` in its settings writes its console
+there too and lets the WebKit inspector attach.
+
+### In the carousel
+
+The selected HTML scene runs live in its slice: `omarchy-ambient preview`
+draws it in a box over the slice, cut to its slant, at no more than 30 fps
+(20 on battery). It starts once the carousel rests on the scene for a moment
+and ends as soon as the selection moves on or the carousel closes.
+
+The other slices show the scene's poster: `poster.jpg` (or `.png`, `.webp`) in
+its directory, or `<id>.jpg` beside a loose `<id>.html`. A scene without one
+gets a poster from its first live preview, kept in
+`~/.cache/omarchy-ambient/web/posters` and taken again when the page changes.
+A `preview.webm` in the directory plays in the slices instead.
+`omarchy-ambient web --poster` saves a frame of the scene to make a poster of
+your own; run it from the scene's directory:
+
+```sh
+OMARCHY_AMBIENT_SOURCE_DIR=. omarchy-ambient web --poster poster.png 4   # four seconds in
+```
+
 ## Screensavers
 
 Add `screensaver` to `placements` and the source shows up in
@@ -203,6 +361,10 @@ The log shows each program starting, pausing, resuming, restarting and
 ending, per output.
 
 ## Examples
+
+- [`sources/crystal-drift`](../sources/crystal-drift) and
+  [`sources/signal-field`](../sources/signal-field): HTML scenes in Three.js,
+  in the theme's colors, following the cursor.
 
 - [`sources/screensaver`](../sources/screensaver): the Omarchy screensaver's
   ttfx effects, through kitty's panel or ghostty.

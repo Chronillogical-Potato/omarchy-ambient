@@ -17,6 +17,8 @@ optdepends=(
   'libpulse: scenes that react to what is playing'
   'kitty: the Terminal Effects source'
   'ghostty: the Terminal Effects source'
+  'webkit2gtk-4.1: HTML and Three.js scenes (every Omarchy has it, for Aether)'
+  'python-gobject: HTML and Three.js scenes'
 )
 source=("git+$url.git#tag=v$pkgver")
 sha256sums=('SKIP')
