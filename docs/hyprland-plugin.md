@@ -14,7 +14,7 @@ On a tiling desktop, windows usually cover the background edge to edge without b
 
 The plugin runs inside Hyprland, which knows the answer exactly. It subtracts the windows on the workspaces that are showing, and the bars above them, and reports how much of each output is left. When less than `min_visible` percent shows (5 by default), Ambient stops the scene. Its last frame stays on screen, so the strip in the gaps looks the same.
 
-While a scene runs, the plugin also saves Hyprland work. Without it, every frame of a background makes Hyprland damage the whole output and mark the blur behind translucent windows and bars stale. A 120 Hz scene behind a blurred window then makes Hyprland redraw and blur the whole output 120 times a second. The plugin limits each frame's damage to the parts no opaque window hides (`clip_damage`), and lets the blur be recomputed at most 30 times a second (`blur_fps`), and only when something on the output is blurred.
+While a scene runs, the plugin also saves Hyprland work. Without it, every frame of a background makes Hyprland damage the whole output and mark the blur behind translucent windows and bars stale. A 120 Hz scene behind a blurred window then makes Hyprland redraw and blur the whole output 120 times a second. The plugin limits each frame's damage to the parts no opaque window hides (`clip_damage`), and lets the blur be recomputed at most `blur_fps` times a second (15 by default). It recomputes the blur only when the part of the frame that changed lands near a window that reads Hyprland's precomputed blur. A change far from every blurred window, or one hidden under opaque windows, makes no recompute.
 
 ## How Ambient uses it
 
