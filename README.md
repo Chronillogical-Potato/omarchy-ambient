@@ -162,7 +162,11 @@ and:
 - pauses OWE while a live background runs, and resumes it afterwards;
 - freezes a monitor's program with SIGSTOP while the monitor is off or shows
   a fullscreen window and while the session is locked, so a background
-  nobody sees costs nothing;
+  nobody sees costs nothing. With the optional
+  [omarchy-hyprland-ambient](docs/hyprland-plugin.md) plugin it also
+  freezes one that windows cover edge to edge, as on a tiled desktop, and
+  Hyprland stops redrawing and re-blurring the parts of a running scene that
+  opaque windows hide;
 - on battery, does what Style > Background > On Battery says: Full, 20 FPS
   (the default; only the scenes slow down) or Turn Off, and sends a
   notification when unplugging or plugging in changes what you see;

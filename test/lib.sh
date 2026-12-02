@@ -32,11 +32,16 @@ stub systemd-run 'printf "%s\n" "$*" >>"$HOME/systemd-run.calls"; exit 1'
 stub omarchy 'exit 1'
 
 # hyprctl answers from monitors.json and workspaces.json in the scratch dir,
-# and logs anything else it is asked to hyprctl.log.
+# and logs anything else it is asked to hyprctl.log. "ambient" is the
+# omarchy-hyprland-ambient plugin: it answers from ambient.txt when a test
+# loaded it, and like Hyprland without the plugin otherwise.
 stub hyprctl '
 case "$*" in
   *--batch*) cat "'"$scratch"'/monitors.json" "'"$scratch"'/workspaces.json" ;;
   *monitors*) cat "'"$scratch"'/monitors.json" ;;
+  ambient) if [ -f "'"$scratch"'/ambient.txt" ]; then cat "'"$scratch"'/ambient.txt"; else echo "unknown request"; fi ;;
+  "version -j") cat "'"$scratch"'/version.json" 2>/dev/null ;;
+  "plugin load "*) echo "$*" >>"'"$scratch"'/hyprctl.log"; echo "eDP-1 visible 100.00" >"'"$scratch"'/ambient.txt"; echo ok ;;
   *) echo "$*" >>"'"$scratch"'/hyprctl.log" ;;
 esac'
 

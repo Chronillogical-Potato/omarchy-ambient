@@ -336,15 +336,47 @@ screensaver_running() {
   read -r pid 2>/dev/null <"$SCREENSAVER_LOCK" && [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
 }
 
+# omarchy-hyprland-ambient, when it is installed: a Hyprland plugin that
+# knows how much of each output the background really shows, windows, bars
+# and all (see docs/hyprland-plugin.md). It is optional; without it Ambient
+# asks hyprctl about fullscreen windows, the lock and outputs that are off.
+HYPRLAND_PLUGIN=${OMARCHY_AMBIENT_HYPRLAND_PLUGIN:-/usr/lib/omarchy-hyprland-ambient/ambient.so}
+
+# The plugin's view, one "OUTPUT STATE PERCENT" line per output, where STATE
+# is visible, covered, off or locked. Fails when the plugin is not loaded.
+compositor_view() {
+  local view
+  view=$(hyprctl ambient 2>/dev/null) && [[ $view =~ ^[^[:space:]]+\ (visible|covered|off|locked)\  ]] && printf '%s\n' "$view"
+}
+
+# Loads the plugin into this session if it is installed and was built for the
+# Hyprland that runs it: right after a Hyprland upgrade the session still runs
+# the old one until the next login. A plugin loads once per session.
+load_hyprland_plugin() {
+  local built running
+  compositor_view >/dev/null && return 0
+  read -r built 2>/dev/null <"${HYPRLAND_PLUGIN%/*}/hyprland-commit" || return 1
+  running=$(hyprctl version -j 2>/dev/null | jq -r '.commit // empty')
+  [[ -r $HYPRLAND_PLUGIN && -n $running && $built == "$running" ]] || return 1
+  hyprctl plugin load "$HYPRLAND_PLUGIN" &>/dev/null && compositor_view >/dev/null
+}
+
 # The outputs where a background can be seen: none while the session is
 # locked or the screensaver covers them, and none that is off or shows a
-# fullscreen window. One hyprctl call answers all of it.
+# fullscreen window, or, with the plugin, is covered by windows almost
+# edge to edge. One hyprctl call answers all of it.
 #
 # A screensaver is on top of everything, fullscreen windows included, and
 # only an output that is off hides it. It ends when the session locks, so it
 # hears about that as a "locked" line.
 visible_outputs() {
+  local view
   if [[ $placement == screensaver ]]; then
+    if view=$(compositor_view); then
+      awk '$2 == "locked" { locked = 1 } $2 != "off" { on[++n] = $1 }
+        END { if (locked) print "locked"; else for (i = 1; i <= n; i++) print on[i] }' <<<"$view"
+      return
+    fi
     hyprctl -j monitors | jq -r '
       if any(.[]; (.solitaryBlockedBy // []) | index("LOCK")) then "locked"
       else .[] | select(.dpmsStatus != false) | .name
@@ -354,6 +386,11 @@ visible_outputs() {
 
   screensaver_running && return
   [[ $battery_mode == off ]] && on_battery && return
+
+  if view=$(compositor_view); then
+    awk '$2 == "visible" { print $1 }' <<<"$view"
+    return
+  fi
 
   hyprctl -j --batch "monitors; workspaces" | jq -rs '
     .[0] as $monitors | .[1] as $workspaces
@@ -543,7 +580,7 @@ await_dismiss_helper() {
 }
 
 supervise() {
-  id=$1 choice=$2 owe_paused=false cursor_hidden=false listener= power=
+  id=$1 choice=$2 owe_paused=false cursor_hidden=false listener= power= compositor=false
   declare -gA program=() started=() paused=() failures=()
 
   dir=$(source_dir "$id") || exit 1
@@ -583,6 +620,8 @@ supervise() {
     printf '%s %s\n' "$id" "$choice" >"$LIVE_FILE"
   fi
 
+  load_hyprland_plugin && compositor=true
+
   local output
   while read -r output; do
     launch "$output"
@@ -599,7 +638,10 @@ supervise() {
       hyprland\>\>ended) echo "Hyprland ended" && exit 0 ;;
       monitoradded\>\>*) [[ $outputs == each ]] && launch "${event#*>>}" ;;
       monitorremoved\>\>*) finish "${event#*>>}" ;;
-      fullscreen\>\>* | workspace\>\>* | focusedmon\>\>* | activespecial\>\>* | screensaver\>\>screensaver | tick) ;;
+      # The plugin follows windows and workspaces itself and says when
+      # that changes what shows; without it, these are the cue to look.
+      fullscreen\>\>* | workspace\>\>* | focusedmon\>\>* | activespecial\>\>*) $compositor && continue ;;
+      ambient\>\>* | screensaver\>\>screensaver | tick) ;;
       *) continue ;;
     esac
     evaluate

@@ -19,6 +19,7 @@ optdepends=(
   'ghostty: the Terminal Effects source'
   'webkit2gtk-4.1: HTML and Three.js scenes (every Omarchy has it, for Aether)'
   'python-gobject: HTML and Three.js scenes'
+  'omarchy-hyprland-ambient: pausing backgrounds that windows cover, not only fullscreen ones'
 )
 source=("git+$url.git#tag=v$pkgver")
 sha256sums=('SKIP')

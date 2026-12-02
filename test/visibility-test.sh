@@ -5,7 +5,7 @@
 
 source "$(dirname "$0")/lib.sh"
 
-eval "$(sed -n '/^on_battery() {/,/^}/p; /^screensaver_running() {/,/^}/p; /^visible_outputs() {/,/^}/p' "$AMBIENT")"
+eval "$(sed -n '/^on_battery() {/,/^}/p; /^screensaver_running() {/,/^}/p; /^compositor_view() {/,/^}/p; /^load_hyprland_plugin() {/,/^}/p; /^visible_outputs() {/,/^}/p' "$AMBIENT")"
 POWER_SUPPLIES=$OMARCHY_AMBIENT_POWER_SUPPLIES
 SCREENSAVER_LOCK=$XDG_RUNTIME_DIR/screensaver
 battery_mode=off placement=background
@@ -61,5 +61,53 @@ monitors '[{"name":"eDP-1","dpmsStatus":false,"activeWorkspace":{"id":1}},{"name
 assert_eq "a screensaver is hidden on an output that is off" "$(visible)" "DP-1 "
 monitors '[{"name":"eDP-1","dpmsStatus":true,"activeWorkspace":{"id":1},"solitaryBlockedBy":["LOCK"]},{"name":"DP-1","dpmsStatus":true,"activeWorkspace":{"id":2}}]'
 assert_eq "a screensaver learns the session locked" "$(visible)" "locked "
+
+# With omarchy-hyprland-ambient loaded, the compositor answers for each
+# output, windows that cover it included.
+monitors "$two"
+workspaces '[{"id":1,"hasfullscreen":false},{"id":2,"hasfullscreen":false}]'
+plugin() { printf '%s\n' "$@" >"$scratch/ambient.txt"; }
+placement=background
+plugin "eDP-1 visible 37.50" "DP-1 covered 2.85"
+assert_eq "the plugin hides an output tiled edge to edge" "$(visible)" "eDP-1 "
+plugin "eDP-1 off 0.00" "DP-1 visible 100.00"
+assert_eq "and one that is off" "$(visible)" "DP-1 "
+plugin "eDP-1 locked 0.00" "DP-1 locked 0.00"
+assert_eq "and everything while locked" "$(visible)" ""
+plugin "eDP-1 visible 100.00" "DP-1 visible 100.00"
+echo $$ >"$SCREENSAVER_LOCK"
+assert_eq "a running screensaver still hides everything" "$(visible)" ""
+: >"$SCREENSAVER_LOCK"
+
+placement=screensaver
+plugin "eDP-1 covered 0.00" "DP-1 off 0.00"
+assert_eq "a screensaver ignores windows under it" "$(visible)" "eDP-1 "
+plugin "eDP-1 locked 0.00" "DP-1 locked 0.00"
+assert_eq "and learns the session locked from the plugin" "$(visible)" "locked "
+
+echo "unexpected" >"$scratch/ambient.txt"
+placement=background
+assert_eq "an answer that is not the plugin's falls back to hyprctl" "$(visible)" "eDP-1 DP-1 "
+rm "$scratch/ambient.txt"
+
+# Loading the plugin: only the build made for the running Hyprland, once.
+not() { ! "$@"; }
+loads() { local n
+  n=$(grep -c '^plugin load' "$scratch/hyprctl.log" 2>/dev/null)
+  echo "${n:-0}"; }
+HYPRLAND_PLUGIN=$scratch/plugin/ambient.so
+assert "nothing to load when the plugin is not installed" not load_hyprland_plugin
+mkdir -p "$scratch/plugin"
+: >"$HYPRLAND_PLUGIN"
+echo 11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947 >"$scratch/plugin/hyprland-commit"
+echo '{"commit":"efb50993780079460b0cbed1363e2166a2de1d9f"}' >"$scratch/version.json"
+assert "a build for another Hyprland is not loaded" not load_hyprland_plugin
+assert_eq "not even tried" "$(loads)" 0
+echo '{"commit":"11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947"}' >"$scratch/version.json"
+assert "the build for this Hyprland loads" load_hyprland_plugin
+assert_eq "once" "$(loads)" 1
+assert "and a loaded plugin" load_hyprland_plugin
+assert_eq "is not loaded again" "$(loads)" 1
+rm "$scratch/ambient.txt"
 
 finish_tests
