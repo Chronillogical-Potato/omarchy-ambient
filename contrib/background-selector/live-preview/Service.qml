@@ -5,6 +5,11 @@ Item {
  id: root
  readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, "")
  BackgroundSwitcher { id: switcher; pluginDir: root.pluginDir; ipcTarget: "avillagran.ambient-selector" }
+ // Restore the last live background on a new session once the shell has drawn
+ // its first frame. Idempotent: a no-op if a live background is already active
+ // or if the user stopped it / switched back to a static wallpaper.
+ Process { id: restoreProc; command: [root.pluginDir + "/bin/select", "--restore"] }
+ Timer { interval: 1500; running: true; repeat: false; onTriggered: restoreProc.running = true }
  IpcHandler {
   target: "avillagran.ambient-selector"
   function toggle(): void { switcher.toggle() }

@@ -214,13 +214,15 @@ uninstall() {
     fi
   fi
   plugin disable "$plugin_id" >/dev/null 2>&1 || true
-  # A screensaver choice of ours would point at a scene that is about to go.
-  id=$(sed -n 's/^[[:space:]]*source[[:space:]]*=[[:space:]]*\([a-z0-9-]*\).*$/\1/p' \
-    "$config/omarchy/ambient/screensaver.conf" 2>/dev/null || true)
-  # A link is the user's, wherever it points.
-  if [[ -n $id && ! -L $config/omarchy/ambient/screensaver.conf ]] && is_ours "$id"; then
-    rm -f "$config/omarchy/ambient/screensaver.conf"
-  fi
+  # A saved choice of ours would point at a scene that is about to go.
+  for conf in screensaver.conf background.conf; do
+    id=$(sed -n 's/^[[:space:]]*source[[:space:]]*=[[:space:]]*\([A-Za-z0-9][A-Za-z0-9._-]*\).*$/\1/p' \
+      "$config/omarchy/ambient/$conf" 2>/dev/null || true)
+    # A link is the user's, wherever it points.
+    if [[ -n $id && ! -L $config/omarchy/ambient/$conf ]] && is_ours "$id"; then
+      rm -f "$config/omarchy/ambient/$conf"
+    fi
+  done
   if [[ -f $manifest ]]; then
     while read -r id; do
       [[ $id =~ ^[a-z0-9-]+$ ]] || continue

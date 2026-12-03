@@ -47,6 +47,9 @@ RUN_DIR=${XDG_RUNTIME_DIR:-/run/user/$UID}/omarchy-ambient
 # background can tell it is covered.
 SCREENSAVER_LOCK=$RUN_DIR/screensaver
 SCREENSAVER_CONF=$CONFIG_DIR/screensaver.conf
+# The active live background to restore when a new session starts. Cleared by
+# stop or when an ordinary background takes over, kept across logout/reboot.
+BACKGROUND_CONF=$CONFIG_DIR/background.conf
 # What every live background does on battery, from Background > On Battery.
 BATTERY_CONF=$CONFIG_DIR/battery.conf
 # A note about the background carries Omarchy's logo: a scene's poster,
@@ -658,7 +661,7 @@ supervise() {
   local event
   while read -r event <&3; do
     case $event in
-      background\>\>background) exit 0 ;;
+      background\>\>background) clear_background; exit 0 ;;
       activity) echo "the user is back" && exit 0 ;;
       dismiss\>\>*) echo "the dismiss helper ended" && exit 1 ;;
       hyprland\>\>ended) echo "Hyprland ended" && exit 0 ;;
@@ -672,6 +675,47 @@ supervise() {
     esac
     evaluate
   done
+}
+
+# Persisted live background choice: saved by start, cleared by stop or an
+# ordinary background, kept when Hyprland ends so the next login restores it.
+background_selected() {
+  local id
+  id=$(sed -n 's/^[[:space:]]*source[[:space:]]*=[[:space:]]*\([A-Za-z0-9][A-Za-z0-9._-]*\).*$/\1/p' "$BACKGROUND_CONF" 2>/dev/null | tail -n 1)
+  [[ -n $id && $id != none ]] && source_dir "$id" >/dev/null 2>&1 && echo "$id"
+}
+
+background_choice() {
+  sed -n 's/^[[:space:]]*choice[[:space:]]*=[[:space:]]*\([A-Za-z0-9:._-]*\).*$/\1/p' "$BACKGROUND_CONF" 2>/dev/null | tail -n 1
+}
+
+save_background() {
+  local id=$1 choice=$2 temp
+  mkdir -p "$CONFIG_DIR"
+  temp=$(mktemp "$BACKGROUND_CONF.XXXXXX")
+  echo "source=$id" >"$temp"
+  [[ -z $choice ]] || echo "choice=$choice" >>"$temp"
+  mv -f "$temp" "$BACKGROUND_CONF"
+}
+
+clear_background() {
+  rm -f "$BACKGROUND_CONF"
+}
+
+start_unit() {
+  local id=$1 choice=$2
+  systemctl --user stop "$UNIT" 2>/dev/null
+  systemd-run --user --quiet --collect --unit="$UNIT" -p KillMode=mixed -p TimeoutStopSec=10 \
+    -E PATH="$PATH" -E WAYLAND_DISPLAY -E HYPRLAND_INSTANCE_SIGNATURE -E OMARCHY_PATH -E OMARCHY_AMBIENT_PATH \
+    "$self" supervise "$id" "$choice"
+}
+
+restore_background() {
+  local id choice
+  systemctl --user -q is-active "$UNIT" && return 0
+  id=$(background_selected) || return 0
+  choice=$(background_choice)
+  start_unit "$id" "$choice"
 }
 
 # The selected screensaver's id, or "text" for Omarchy's own.
@@ -1104,7 +1148,7 @@ selector_disable() {
   return 0
 }
 
-usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | stop | status | run <source> [choice] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
+usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | stop | restore | status | run <source> [choice] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
 
 case $1 in
   list)
@@ -1113,10 +1157,11 @@ case $1 in
   start)
     [[ -n $2 ]] || { echo "Usage: omarchy-ambient start <source> [choice]" >&2; exit 1; }
     choice=$(prepare_and_pick "$2" "$3") || exit 0
-    systemctl --user stop "$UNIT" 2>/dev/null
-    systemd-run --user --quiet --collect --unit="$UNIT" -p KillMode=mixed -p TimeoutStopSec=10 \
-      -E PATH="$PATH" -E WAYLAND_DISPLAY -E HYPRLAND_INSTANCE_SIGNATURE -E OMARCHY_PATH -E OMARCHY_AMBIENT_PATH \
-      "$self" supervise "$2" "$choice"
+    save_background "$2" "$choice"
+    start_unit "$2" "$choice"
+    ;;
+  restore)
+    restore_background
     ;;
   run)
     [[ -n $2 ]] || { echo "Usage: omarchy-ambient run <source> [choice]" >&2; exit 1; }
@@ -1125,6 +1170,7 @@ case $1 in
     supervise "$2" "$choice"
     ;;
   stop)
+    clear_background
     systemctl --user stop "$UNIT" 2>/dev/null
     ;;
   status)

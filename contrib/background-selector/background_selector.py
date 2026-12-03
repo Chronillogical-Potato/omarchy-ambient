@@ -310,6 +310,9 @@ def main(args):
         # The carousel's live preview of an HTML scene: <id> <output> <x,y,w,h> [skew].
         os.execvp(AMBIENT,[AMBIENT,'preview',*args[1:]])
         return
+    if args==['--restore']:
+        os.execvp(AMBIENT,[AMBIENT,'restore'])
+        return
     if args==['--preview-daemon']:
         daemon=Path(__file__).resolve().with_name('run-preview.py')
         os.execv(sys.executable,[sys.executable,str(daemon)])

@@ -111,4 +111,52 @@ echo "background>>background" >&9
 assert "supervisor exits cleanly" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
 rm -f "$scratch/ambient.txt"
 
+# Persistence across reboots / Hyprland restarts: start saves background.conf,
+# Hyprland ending preserves it so restore brings it back on the next session,
+# while stop or an ordinary static background clears it.
+bg_conf=$XDG_CONFIG_HOME/omarchy/ambient/background.conf
+: >"$HOME/systemd-run.calls"
+stub systemctl 'exit 1'
+stub systemd-run 'printf "%s\n" "$*" >>"$HOME/systemd-run.calls"; exit 0'
+"$AMBIENT" start fake mychoice
+assert_eq "start saves the chosen background" "$(cat "$bg_conf")" $'source=fake\nchoice=mychoice'
+assert "and starts its unit" grep -q 'supervise fake mychoice' "$HOME/systemd-run.calls"
+
+# Hyprland ending keeps background.conf intact.
+: >"$scratch/log"
+stub socat 'sleep 1'
+"$AMBIENT" run fake mychoice >"$scratch/log" 2>&1 9>&- &
+supervisor=$!
+assert "supervisor ends with Hyprland" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
+assert "Hyprland ending preserves background.conf" test -f "$bg_conf"
+
+# restore relaunches when the unit is inactive, and is a no-op when active.
+: >"$HOME/systemd-run.calls"
+"$AMBIENT" restore
+assert "restore starts the saved background on a new session" grep -q 'supervise fake mychoice' "$HOME/systemd-run.calls"
+: >"$HOME/systemd-run.calls"
+stub systemctl '[[ $* == *is-active* ]]'
+"$AMBIENT" restore
+assert "restore is a no-op when the unit is already active" test ! -s "$HOME/systemd-run.calls"
+
+# Switching back to a static wallpaper clears background.conf.
+stub systemctl 'exit 1'
+stub socat "exec cat '$events'"
+exec 9<>"$events"
+"$AMBIENT" run fake mychoice >"$scratch/log" 2>&1 &
+supervisor=$!
+assert "supervisor starts before static switch" eventually logged "started fake mychoice on eDP-1"
+echo "background>>background" >&9
+assert "static background ends supervisor" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
+assert "static background clears background.conf" test ! -e "$bg_conf"
+
+# Explicit stop also clears background.conf.
+"$AMBIENT" start fake mychoice
+assert "start saves again" test -f "$bg_conf"
+"$AMBIENT" stop
+assert "stop clears background.conf" test ! -e "$bg_conf"
+: >"$HOME/systemd-run.calls"
+"$AMBIENT" restore
+assert "restore does nothing after stop" test ! -s "$HOME/systemd-run.calls"
+
 finish_tests
