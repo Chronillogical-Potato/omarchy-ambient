@@ -171,7 +171,8 @@ and:
   (the default; only the scenes slow down) or Turn Off, and sends a
   notification when unplugging or plugging in changes what you see;
 - restarts a program that dies, and gives up on one that keeps dying;
-- ends when you set an ordinary background or a theme.
+- remembers the active live background in `~/.config/omarchy/ambient/background.conf` and restores it automatically on the next login (`omarchy-ambient restore`);
+- ends and clears the saved choice when you run `omarchy-ambient stop` or set an ordinary background or theme.
 
 ### Performance & optimization
 
@@ -196,6 +197,7 @@ omarchy-ambient list                    # the sources, as menu rows
 omarchy-ambient start screensaver       # start one, in the background
 omarchy-ambient start amiga             # pick a demo first
 omarchy-ambient status                  # what is running, or "none"
+omarchy-ambient restore                 # restart the last saved live background (idempotent)
 omarchy-ambient stop
 ```
 
