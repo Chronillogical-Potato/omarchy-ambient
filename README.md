@@ -173,6 +173,22 @@ and:
 - restarts a program that dies, and gives up on one that keeps dying;
 - ends when you set an ordinary background or a theme.
 
+### Performance & optimization
+
+Measured live on Apple M2 (`3456×2234@120Hz`, scale 2, `event-horizon --fps 120 --resolution auto+4`, `936×279` grid) and NVIDIA RTX 3070 Ti (`omarchy-ttfx-layer 0.5.0` + optional [`omarchy-hyprland-ambient`](docs/hyprland-plugin.md)):
+
+| Stage | GPU Busy (M2 AGX) | GPU Power | Renderer CPU | `fill` / `damage` | Draw Calls / Frame |
+|---|---|---|---|---|---|
+| `0.4.2` baseline (no plugin) | 48–58 % | 7.37 W | 86–90 % | 1,044 / 1,216 µs | 188 (1.57 M verts) |
+| Wave 1 (3-vert TBDR + occlusion + plugin v1) | 41.1 % | 6.46 W | 55.8 % | 176 / 42 µs | 1–4 (3 verts each) |
+| Wave 2 (**GLES 3.0 Event Horizon** + spatial blur + TBDR) | **30.7 %** (−47 %) | **4.50 W** (−2.9 W) | **12.2 %** (7.4× less) | **86 / 79 µs** | 4 visible strips |
+| Covered (`visible < 5 %` with plugin) | idle | idle | **0.0 %** (`SIGSTOP`) | — | 0 |
+
+Works across **Apple Silicon (Asahi AGX)**, **NVIDIA** (`dlopen` NVML), **Intel** (RC6), and **AMD/ATI** (`gpu_busy_percent`):
+- **Event Horizon GPU shader**: traces the accretion disk, gravitational lensing, Doppler beaming and photon ring on the GPU once per visible cell (`8.39 ms → 0.19 ms` CPU at `936×279`, 99.94 % pixel match / 57.7 dB PSNR), falling back automatically to CPU when needed.
+- **Partial occlusion & interaction-aware FPS**: skips CPU/GPU work behind solid windows, rests at 30 fps while the cursor is over an application window (waking immediately on bare desktop), and counts large floating windows even without the plugin.
+- **Compositor damage & spatial blur** (with `omarchy-hyprland-ambient`): clips background damage to visible strips and only recomputes precomputed blur when background changes actually intersect a surface that reads it.
+
 ## Usage
 
 ```sh
