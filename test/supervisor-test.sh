@@ -88,4 +88,27 @@ assert "and says why" logged "Hyprland ended"
 assert "the status file is gone" test ! -e "$HOME/.local/state/omarchy/ambient"
 assert "no program is left behind" bash -c "! grep -qszx 'OMARCHY_AMBIENT_SOURCE=fake' /proc/[0-9]*/environ"
 
+# Starting on an output the compositor plugin reports as covered must let the
+# background map and paint a first frame before SIGSTOP freezes it, while an
+# output that is off still pauses at once.
+: >"$scratch/log"
+: >"$scratch/runs"
+stub socat "exec cat '$events'"
+monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"focused":true,"dpmsStatus":true,"activeWorkspace":{"id":1}},{"name":"DP-1","width":3840,"height":2160,"scale":1.5,"focused":false,"dpmsStatus":false,"activeWorkspace":{"id":2}}]'
+printf '%s\n' "eDP-1 covered 1.50" "DP-1 off 0.00" >"$scratch/ambient.txt"
+exec 9<>"$events"
+OMARCHY_AMBIENT_STARTUP_GRACE=2 "$AMBIENT" run fake mychoice >"$scratch/log" 2>&1 &
+supervisor=$!
+assert "a covered output starts its program" eventually logged "started fake mychoice on eDP-1"
+assert "an off output pauses at once" eventually logged "paused on DP-1"
+assert "a covered output stays running long enough to paint its first frame" bash -c "! grep -qx 'paused on eDP-1' '$scratch/log'"
+assert_eq "its process is still running" "$(state_of eDP-1)" "S"
+sleep 2.2
+echo tick >&9
+assert "and pauses once the startup grace passes" eventually logged "paused on eDP-1"
+assert_eq "its process is now stopped" "$(state_of eDP-1)" "T"
+echo "background>>background" >&9
+assert "supervisor exits cleanly" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
+rm -f "$scratch/ambient.txt"
+
 finish_tests

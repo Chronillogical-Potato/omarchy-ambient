@@ -426,6 +426,27 @@ events() {
   wait
 }
 
+# A freshly launched background on a covered output needs a moment to map its
+# layer surface and paint a first frame before SIGSTOP freezes it; otherwise
+# the old wallpaper stays in the gaps and the compositor plugin never sees the
+# surface to send ambient>> events when windows later move away.
+STARTUP_GRACE=${OMARCHY_AMBIENT_STARTUP_GRACE:-3}
+
+starting_covered() {
+  local output=$1 view
+  [[ $placement == background ]] || return 1
+  ${seen[$output]:-false} && return 1
+  ((SECONDS - started[$output] < STARTUP_GRACE)) || return 1
+  screensaver_running && return 1
+  [[ $battery_mode == off ]] && on_battery && return 1
+  view=$(compositor_view) || return 1
+  if [[ $output == '*' ]]; then
+    awk '$2 == "locked" { exit 1 } $2 == "covered" { found = 1 } END { exit !found }' <<<"$view"
+  else
+    awk -v out="$output" '$2 == "locked" { exit 1 } $1 == out && $2 == "covered" { found = 1 } END { exit !found }' <<<"$view"
+  fi
+}
+
 # The outputs to cover: each monitor, the focused one, or a single program
 # that covers every output itself (shown as *).
 targets() {
@@ -457,6 +478,7 @@ launch() {
   program[$output]=$!
   started[$output]=$SECONDS
   paused[$output]=false
+  seen[$output]=false
   echo "started $id ${choice:+$choice }on $output"
 }
 
@@ -488,7 +510,7 @@ end_groups() {
 finish() {
   [[ -n ${program[$1]} ]] || return
   end_groups "${program[$1]}"
-  unset "program[$1]" "started[$1]" "paused[$1]" "failures[$1]"
+  unset "program[$1]" "started[$1]" "paused[$1]" "seen[$1]" "failures[$1]"
   rm -rf "${runtime:?}/${1/\*/all}"
   echo "ended on $1"
 }
@@ -538,9 +560,13 @@ evaluate() {
   for output in "${!program[@]}"; do
     pid=${program[$output]}
     if [[ $visible == *" $output "* || ($output == '*' && $visible != "  ") ]]; then
+      seen[$output]=true
       ${paused[$output]} && kill -CONT -- -"$pid" && paused[$output]=false && echo "resumed on $output"
     else
-      ${paused[$output]} || { kill -STOP -- -"$pid" && paused[$output]=true && echo "paused on $output"; }
+      if ! ${paused[$output]}; then
+        starting_covered "$output" && continue
+        kill -STOP -- -"$pid" && paused[$output]=true && seen[$output]=true && echo "paused on $output"
+      fi
     fi
   done
 }
@@ -581,7 +607,7 @@ await_dismiss_helper() {
 
 supervise() {
   id=$1 choice=$2 owe_paused=false cursor_hidden=false listener= power= compositor=false
-  declare -gA program=() started=() paused=() failures=()
+  declare -gA program=() started=() paused=() seen=() failures=()
 
   dir=$(source_dir "$id") || exit 1
   outputs=$(setting "$id" "$dir" outputs each)

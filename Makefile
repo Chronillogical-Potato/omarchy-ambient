@@ -2,7 +2,7 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 # The selector plugin loads from a directory named after it: the shell caches
 # QML by path, so a new release must not reuse the old one.
-VERSION ?= 0.7.0
+VERSION ?= 0.7.1
 
 BUILD := build
 VENDOR := vendor/gtk4-layer-shell
