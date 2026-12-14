@@ -1,0 +1,1190 @@
+#ifndef OMARCHY_AMBIENT_SVG_LAYERS_H
+#define OMARCHY_AMBIENT_SVG_LAYERS_H
+
+#include "theme.h"
+
+#include <cairo.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <libgen.h>
+#include <librsvg/rsvg.h>
+#include <libxml/parser.h>
+#include <libxml/tree.h>
+#include <limits.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define OM_MAX_AUTO_LAYERS 12
+#define OM_AUTO_BUCKET_COUNT 8
+#define OM_MAX_LAYERS 32
+#define OM_MAX_SVG_BYTES (32u * 1024u * 1024u)
+#define OM_MEMFD_MAGIC 0x4F4D5356u // "OMSV"
+#define OM_MEMFD_VERSION 1u
+
+enum {
+    OM_ANCHOR_BOTTOM = 0,
+    OM_ANCHOR_TOP    = 1,
+    OM_ANCHOR_LEFT   = 2,
+    OM_ANCHOR_RIGHT  = 3,
+    OM_ANCHOR_CENTER = 4
+};
+
+enum {
+    OM_SHADER_NONE         = 0,
+    OM_SHADER_WATER_RIPPLE = 1
+};
+
+enum {
+    OM_BLEND_NORMAL = 0,
+    OM_BLEND_ADD    = 1
+};
+
+typedef struct {
+    char id[128];
+    float depth;
+    bool has_depth;
+    bool has_any_data;
+    float scroll_x;
+    float scroll_y;
+    float sway_amp;
+    float sway_hz;
+    float sway_phase;
+    int anchor;
+    float spin;
+    float pulse_amp;
+    float pulse_hz;
+    int pulse_band; // 0 = none, 1 = bass, 2 = treble (accepted cleanly in v1)
+    int shader;
+    int blend;
+    bool pin_zero;
+} OmLayerSpec;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    float bg_r;
+    float bg_g;
+    float bg_b;
+    uint32_t is_light;
+    uint32_t canvas_w;
+    uint32_t canvas_h;
+    float overscan;
+    uint32_t num_layers;
+    uint32_t has_anim;
+    uint32_t has_parallax;
+} OmMemfdHeader;
+
+typedef struct {
+    float rect_x;
+    float rect_y;
+    float rect_w;
+    float rect_h;
+    uint32_t tex_w;
+    uint32_t tex_h;
+    float depth;
+    float scroll_x;
+    float scroll_y;
+    float sway_amp;
+    float sway_hz;
+    float sway_phase;
+    int32_t anchor;
+    float spin;
+    float pulse_amp;
+    float pulse_hz;
+    int32_t shader;
+    int32_t blend;
+    uint32_t data_bytes;
+} OmMemfdLayer;
+
+static inline bool om_write_all(int fd, const void* buf, size_t len) {
+    const uint8_t* p = (const uint8_t*)buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static inline char* om_read_file_all(const char* path, size_t* out_len) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz <= 0 || (unsigned long)sz > OM_MAX_SVG_BYTES) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (rd != (size_t)sz) { free(buf); return NULL; }
+    buf[sz] = '\0';
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+static inline bool om_is_non_layer_tag(const char* name) {
+    if (!name) return true;
+    static const char* const skip[] = {
+        "defs", "style", "title", "desc", "metadata", "namedview",
+        "clipPath", "mask", "linearGradient", "radialGradient",
+        "pattern", "filter", "symbol", "script", "font", "font-face",
+        "animate", "animateTransform", "animateMotion", "set", "mpath",
+        "view", "cursor", "color-profile", NULL
+    };
+    for (int i = 0; skip[i]; i++) {
+        if (strcmp(name, skip[i]) == 0) return true;
+    }
+    return false;
+}
+
+static inline bool om_strcasestr_contains(const char* hay, const char* needle) {
+    if (!hay || !needle || !*needle) return false;
+    size_t nlen = strlen(needle);
+    for (const char* p = hay; *p; p++) {
+        if (strncasecmp(p, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static inline bool om_style_decl_matches(const char* style, const char* prop, const char* val) {
+    if (!style || !*style) return false;
+    size_t plen = strlen(prop);
+    size_t vlen = strlen(val);
+    const char* p = style;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ';')) p++;
+        if (!*p) break;
+        const char* colon = strchr(p, ':');
+        const char* semi = strchr(p, ';');
+        if (!colon || (semi && semi < colon)) {
+            if (!semi) break;
+            p = semi + 1;
+            continue;
+        }
+        const char* pend = colon;
+        while (pend > p && isspace((unsigned char)pend[-1])) pend--;
+        if ((size_t)(pend - p) == plen && strncasecmp(p, prop, plen) == 0) {
+            const char* v = colon + 1;
+            while (*v && isspace((unsigned char)*v)) v++;
+            const char* vend = semi ? semi : (v + strlen(v));
+            while (vend > v && isspace((unsigned char)vend[-1])) vend--;
+            // Strip !important
+            if (vend - v >= 10 && strncasecmp(vend - 10, "!important", 10) == 0) {
+                vend -= 10;
+                while (vend > v && isspace((unsigned char)vend[-1])) vend--;
+            }
+            if ((size_t)(vend - v) == vlen && strncasecmp(v, val, vlen) == 0) {
+                return true;
+            }
+        }
+        if (!semi) break;
+        p = semi + 1;
+    }
+    return false;
+}
+
+static inline bool om_style_opacity_zero(const char* style) {
+    if (!style || !*style) return false;
+    const char* p = style;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ';')) p++;
+        if (!*p) break;
+        const char* colon = strchr(p, ':');
+        const char* semi = strchr(p, ';');
+        if (!colon || (semi && semi < colon)) {
+            if (!semi) break;
+            p = semi + 1;
+            continue;
+        }
+        const char* pend = colon;
+        while (pend > p && isspace((unsigned char)pend[-1])) pend--;
+        if ((size_t)(pend - p) == 7 && strncasecmp(p, "opacity", 7) == 0) {
+            const char* v = colon + 1;
+            char* endp = NULL;
+            double op = strtod(v, &endp);
+            if (endp && endp != v && op <= 0.0) return true;
+        }
+        if (!semi) break;
+        p = semi + 1;
+    }
+    return false;
+}
+
+static inline bool om_node_is_hidden(xmlNodePtr node) {
+    if (!node || node->type != XML_ELEMENT_NODE) return true;
+    xmlChar* disp = xmlGetNoNsProp(node, BAD_CAST "display");
+    if (disp) {
+        bool hidden = strcasecmp((const char*)disp, "none") == 0;
+        xmlFree(disp);
+        if (hidden) return true;
+    }
+    xmlChar* vis = xmlGetNoNsProp(node, BAD_CAST "visibility");
+    if (vis) {
+        bool hidden = strcasecmp((const char*)vis, "hidden") == 0 ||
+                      strcasecmp((const char*)vis, "collapse") == 0;
+        xmlFree(vis);
+        if (hidden) return true;
+    }
+    xmlChar* op = xmlGetNoNsProp(node, BAD_CAST "opacity");
+    if (op) {
+        char* endp = NULL;
+        double v = strtod((const char*)op, &endp);
+        bool hidden = (endp && endp != (const char*)op && v <= 0.0);
+        xmlFree(op);
+        if (hidden) return true;
+    }
+    xmlChar* style = xmlGetNoNsProp(node, BAD_CAST "style");
+    if (style) {
+        bool hidden = om_style_decl_matches((const char*)style, "display", "none") ||
+                      om_style_decl_matches((const char*)style, "visibility", "hidden") ||
+                      om_style_opacity_zero((const char*)style);
+        xmlFree(style);
+        if (hidden) return true;
+    }
+    return false;
+}
+
+static inline bool om_node_is_renderable(xmlNodePtr node) {
+    if (!node || node->type != XML_ELEMENT_NODE) return false;
+    if (om_is_non_layer_tag((const char*)node->name)) return false;
+    if (om_node_is_hidden(node)) return false;
+    return true;
+}
+
+static inline bool om_node_has_data_attrs(xmlNodePtr node) {
+    for (xmlAttrPtr a = node->properties; a; a = a->next) {
+        if (a->name && strncmp((const char*)a->name, "data-", 5) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline void om_inherit_group_attrs(xmlNodePtr parent, xmlNodePtr child) {
+    xmlChar* p_tf = xmlGetNoNsProp(parent, BAD_CAST "transform");
+    if (p_tf && *p_tf) {
+        xmlChar* c_tf = xmlGetNoNsProp(child, BAD_CAST "transform");
+        if (c_tf && *c_tf) {
+            size_t len = strlen((const char*)p_tf) + strlen((const char*)c_tf) + 2;
+            char* merged = (char*)malloc(len);
+            if (merged) {
+                snprintf(merged, len, "%s %s", (const char*)p_tf, (const char*)c_tf);
+                xmlSetProp(child, BAD_CAST "transform", BAD_CAST merged);
+                free(merged);
+            }
+            xmlFree(c_tf);
+        } else {
+            if (c_tf) xmlFree(c_tf);
+            xmlSetProp(child, BAD_CAST "transform", p_tf);
+        }
+    }
+    if (p_tf) xmlFree(p_tf);
+
+    xmlChar* p_op = xmlGetNoNsProp(parent, BAD_CAST "opacity");
+    if (p_op && *p_op) {
+        double pv = strtod((const char*)p_op, NULL);
+        xmlChar* c_op = xmlGetNoNsProp(child, BAD_CAST "opacity");
+        double cv = (c_op && *c_op) ? strtod((const char*)c_op, NULL) : 1.0;
+        if (c_op) xmlFree(c_op);
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.4f", pv * cv);
+        xmlSetProp(child, BAD_CAST "opacity", BAD_CAST buf);
+    }
+    if (p_op) xmlFree(p_op);
+
+    xmlChar* p_st = xmlGetNoNsProp(parent, BAD_CAST "style");
+    if (p_st && *p_st) {
+        xmlChar* c_st = xmlGetNoNsProp(child, BAD_CAST "style");
+        if (c_st && *c_st) {
+            size_t len = strlen((const char*)p_st) + strlen((const char*)c_st) + 3;
+            char* merged = (char*)malloc(len);
+            if (merged) {
+                snprintf(merged, len, "%s;%s", (const char*)p_st, (const char*)c_st);
+                xmlSetProp(child, BAD_CAST "style", BAD_CAST merged);
+                free(merged);
+            }
+            xmlFree(c_st);
+        } else {
+            if (c_st) xmlFree(c_st);
+            xmlSetProp(child, BAD_CAST "style", p_st);
+        }
+    }
+    if (p_st) xmlFree(p_st);
+}
+
+// Unwrap Figma single-frame <g> wrapper (up to depth 4)
+static inline void om_unwrap_single_frame_groups(xmlNodePtr root) {
+    for (int iter = 0; iter < 4; iter++) {
+        xmlNodePtr only = NULL;
+        int render_count = 0;
+        for (xmlNodePtr c = root->children; c; c = c->next) {
+            if (om_node_is_renderable(c)) {
+                only = c;
+                render_count++;
+            }
+        }
+        if (render_count != 1 || !only || strcmp((const char*)only->name, "g") != 0) break;
+        if (om_node_has_data_attrs(only)) break;
+
+        int child_groups = 0;
+        for (xmlNodePtr gc = only->children; gc; gc = gc->next) {
+            if (om_node_is_renderable(gc) && strcmp((const char*)gc->name, "g") == 0) {
+                child_groups++;
+            }
+        }
+        if (child_groups < 2) break;
+
+        xmlNodePtr gc = only->children;
+        while (gc) {
+            xmlNodePtr next = gc->next;
+            if (gc->type == XML_ELEMENT_NODE) {
+                xmlUnlinkNode(gc);
+                if (om_node_is_renderable(gc)) {
+                    om_inherit_group_attrs(only, gc);
+                }
+                xmlAddPrevSibling(only, gc);
+            }
+            gc = next;
+        }
+        xmlUnlinkNode(only);
+        xmlFreeNode(only);
+    }
+}
+
+static inline bool om_id_exists_in_tree(xmlNodePtr node, const char* id, xmlNodePtr skip_node) {
+    for (xmlNodePtr cur = node; cur; cur = cur->next) {
+        if (cur->type == XML_ELEMENT_NODE && cur != skip_node) {
+            xmlChar* attr = xmlGetNoNsProp(cur, BAD_CAST "id");
+            if (attr) {
+                bool match = strcmp((const char*)attr, id) == 0;
+                xmlFree(attr);
+                if (match) return true;
+            }
+        }
+        if (cur->children && om_id_exists_in_tree(cur->children, id, skip_node)) return true;
+    }
+    return false;
+}
+
+static inline void om_assign_synthetic_id(xmlNodePtr root, xmlNodePtr g, int* counter, char* out, size_t out_sz) {
+    for (;;) {
+        snprintf(out, out_sz, "__om_layer_%d", (*counter)++);
+        if (!om_id_exists_in_tree(root, out, g)) {
+            xmlSetProp(g, BAD_CAST "id", BAD_CAST out);
+            return;
+        }
+    }
+}
+
+static inline void om_parse_layer_attrs(xmlNodePtr g, OmLayerSpec* spec, int idx) {
+    memset(spec, 0, sizeof(*spec));
+    spec->anchor = OM_ANCHOR_BOTTOM;
+    spec->sway_hz = 0.11f;
+    spec->sway_phase = (float)idx * 1.37f;
+    spec->pulse_hz = 0.22f;
+
+    xmlChar* id = xmlGetNoNsProp(g, BAD_CAST "id");
+    if (id) {
+        snprintf(spec->id, sizeof(spec->id), "%s", (const char*)id);
+        xmlFree(id);
+    }
+
+    // Check id and inkscape:label for sky/bg/background/backdrop auto-pin
+    if (idx == 0 ||
+        om_strcasestr_contains(spec->id, "sky") ||
+        om_strcasestr_contains(spec->id, "bg") ||
+        om_strcasestr_contains(spec->id, "background") ||
+        om_strcasestr_contains(spec->id, "backdrop")) {
+        spec->pin_zero = true;
+    }
+    for (xmlAttrPtr a = g->properties; a; a = a->next) {
+        if (a->name && strcmp((const char*)a->name, "label") == 0) {
+            xmlChar* lbl = xmlNodeListGetString(g->doc, a->children, 1);
+            if (lbl) {
+                if (om_strcasestr_contains((const char*)lbl, "sky") ||
+                    om_strcasestr_contains((const char*)lbl, "bg") ||
+                    om_strcasestr_contains((const char*)lbl, "background") ||
+                    om_strcasestr_contains((const char*)lbl, "backdrop")) {
+                    spec->pin_zero = true;
+                }
+                xmlFree(lbl);
+            }
+        }
+    }
+
+    xmlChar* val = NULL;
+    if ((val = xmlGetNoNsProp(g, BAD_CAST "data-depth")) != NULL) {
+        char* endp = NULL;
+        float d = strtof((const char*)val, &endp);
+        if (endp != (const char*)val) {
+            spec->depth = om_clampf(d, 0.0f, 1.0f);
+            spec->has_depth = true;
+            spec->has_any_data = true;
+        }
+        xmlFree(val);
+    }
+    if ((val = xmlGetNoNsProp(g, BAD_CAST "data-scroll-x")) != NULL) {
+        char* endp = NULL;
+        float v = strtof((const char*)val, &endp);
+        if (endp != (const char*)val) {
+            spec->scroll_x = om_clampf(v, -0.5f, 0.5f);
+            spec->has_any_data = true;
+        }
+        xmlFree(val);
+    }
+    if ((val = xmlGetNoNsProp(g, BAD_CAST "data-scroll-y")) != NULL) {
+        char* endp = NULL;
+        float v = strtof((const char*)val, &endp);
+        if (endp != (const char*)val) {
+            spec->scroll_y = om_clampf(v, -0.5f, 0.5f);
+            spec->has_any_data = true;
+        }
+        xmlFree(val);
+    }
+    if ((val = xmlGetNoNsProp(g, BAD_CAST "data-sway")) != NULL) {
+        float amp = 0.0f, hz = 0.11f;
+        int n = sscanf((const char*)val, "%f,%f", &amp, &hz);
+        if (n >= 1) {
+            spec->sway_amp = om_clampf(amp, -0.08f, 0.08f);
+            spec->sway_hz = (n >= 2) ? om_clampf(hz, 0.0f, 4.0f) : 0.11f;
+            spec->has_any_data = true;
+        }
+        xmlFree(val);
+    }
+    if ((val = xmlGetNoNsProp(g, BAD_CAST "data-anchor")) != NULL) {
+        if (strcasecmp((const char*)val, "top") == 0) spec->anchor = OM_ANCHOR_TOP;
+        else if (strcasecmp((const char*)val, "left") == 0) spec->anchor = OM_ANCHOR_LEFT;
+        else if (strcasecmp((const char*)val, "right") == 0) spec->anchor = OM_ANCHOR_RIGHT;
+        else if (strcasecmp((const char*)val, "center") == 0) spec->anchor = OM_ANCHOR_CENTER;
+        else spec->anchor = OM_ANCHOR_BOTTOM;
+        spec->has_any_data = true;
+        xmlFree(val);
+    }
+    if ((val = xmlGetNoNsProp(g, BAD_CAST "data-spin")) != NULL) {
+        char* endp = NULL;
+        float v = strtof((const char*)val, &endp);
+        if (endp != (const char*)val) {
+            spec->spin = om_clampf(v, -3.14159265f, 3.14159265f);
+            spec->has_any_data = true;
+        }
+        xmlFree(val);
+    }
+    if ((val = xmlGetNoNsProp(g, BAD_CAST "data-pulse")) != NULL) {
+        float amp = 0.0f, hz = 0.22f;
+        char band[32] = {0};
+        int n = sscanf((const char*)val, "%f,%f,%31s", &amp, &hz, band);
+        if (n >= 1) {
+            spec->pulse_amp = om_clampf(amp, 0.0f, 0.95f);
+            spec->pulse_hz = (n >= 2) ? om_clampf(hz, 0.0f, 4.0f) : 0.22f;
+            if (n == 3) {
+                if (strcasecmp(band, "bass") == 0) spec->pulse_band = 1;
+                else if (strcasecmp(band, "treble") == 0) spec->pulse_band = 2;
+            } else {
+                // Also handle "<amp>,bass" without hz
+                const char* comma = strchr((const char*)val, ',');
+                if (comma) {
+                    comma++;
+                    while (*comma && isspace((unsigned char)*comma)) comma++;
+                    if (strcasecmp(comma, "bass") == 0) spec->pulse_band = 1;
+                    else if (strcasecmp(comma, "treble") == 0) spec->pulse_band = 2;
+                }
+            }
+            spec->has_any_data = true;
+        }
+        xmlFree(val);
+    }
+    if ((val = xmlGetNoNsProp(g, BAD_CAST "data-shader")) != NULL) {
+        if (strcasecmp((const char*)val, "water_ripple") == 0) {
+            spec->shader = OM_SHADER_WATER_RIPPLE;
+        }
+        spec->has_any_data = true;
+        xmlFree(val);
+    }
+    if ((val = xmlGetNoNsProp(g, BAD_CAST "data-blend")) != NULL) {
+        if (strcasecmp((const char*)val, "add") == 0) {
+            spec->blend = OM_BLEND_ADD;
+        }
+        spec->has_any_data = true;
+        xmlFree(val);
+    }
+}
+
+static inline int om_extract_svg_layers(xmlDocPtr doc, OmLayerSpec* layers, int max_layers) {
+    xmlNodePtr root = xmlDocGetRootElement(doc);
+    if (!root || strcmp((const char*)root->name, "svg") != 0) return -1;
+
+    om_unwrap_single_frame_groups(root);
+
+    // Wrap contiguous bare root primitives into <g id="__om_layer_k">
+    int synth_counter = 0;
+    xmlNodePtr cur = root->children;
+    while (cur) {
+        xmlNodePtr next = cur->next;
+        if (om_node_is_renderable(cur) && strcmp((const char*)cur->name, "g") != 0) {
+            xmlNodePtr wrapper = xmlNewNode(root->ns, BAD_CAST "g");
+            xmlAddPrevSibling(cur, wrapper);
+            while (cur && om_node_is_renderable(cur) && strcmp((const char*)cur->name, "g") != 0) {
+                xmlNodePtr n2 = cur->next;
+                xmlUnlinkNode(cur);
+                xmlAddChild(wrapper, cur);
+                cur = n2;
+            }
+            continue;
+        }
+        cur = next;
+    }
+
+    // Collect top-level renderable <g> nodes
+    int raw_cap = 256;
+    xmlNodePtr* raw_nodes = (xmlNodePtr*)malloc((size_t)raw_cap * sizeof(xmlNodePtr));
+    if (!raw_nodes) return -1;
+    int raw_count = 0;
+    bool any_annotated = false;
+
+    for (xmlNodePtr c = root->children; c; c = c->next) {
+        if (om_node_is_renderable(c) && strcmp((const char*)c->name, "g") == 0) {
+            if (raw_count >= raw_cap) {
+                raw_cap *= 2;
+                xmlNodePtr* grown = (xmlNodePtr*)realloc(raw_nodes, (size_t)raw_cap * sizeof(xmlNodePtr));
+                if (!grown) { free(raw_nodes); return -1; }
+                raw_nodes = grown;
+            }
+            if (om_node_has_data_attrs(c)) any_annotated = true;
+            raw_nodes[raw_count++] = c;
+        }
+    }
+
+    // Cap MAX_AUTO_LAYERS = 12: bucket unannotated >12 into 8 groups; hard-cap >max_layers into max_layers
+    int target_buckets = 0;
+    if (!any_annotated && raw_count > OM_MAX_AUTO_LAYERS) {
+        target_buckets = OM_AUTO_BUCKET_COUNT;
+    } else if (raw_count > max_layers) {
+        target_buckets = max_layers;
+    }
+
+    if (target_buckets > 0) {
+        xmlNodePtr buckets[OM_MAX_LAYERS];
+        for (int b = 0; b < target_buckets; b++) {
+            buckets[b] = xmlNewNode(root->ns, BAD_CAST "g");
+            char bid[64];
+            om_assign_synthetic_id(root, buckets[b], &synth_counter, bid, sizeof(bid));
+            xmlAddChild(root, buckets[b]);
+        }
+        for (int i = 0; i < raw_count; i++) {
+            int b = (i * target_buckets) / raw_count;
+            if (b >= target_buckets) b = target_buckets - 1;
+            xmlUnlinkNode(raw_nodes[i]);
+            xmlAddChild(buckets[b], raw_nodes[i]);
+        }
+        raw_count = target_buckets;
+        for (int b = 0; b < target_buckets; b++) raw_nodes[b] = buckets[b];
+    }
+
+    // Ensure unique id on every top-level layer and parse data-* attrs
+    int count = raw_count < max_layers ? raw_count : max_layers;
+    for (int i = 0; i < count; i++) {
+        xmlNodePtr g = raw_nodes[i];
+        xmlChar* id = xmlGetNoNsProp(g, BAD_CAST "id");
+        bool need_id = (!id || !*id);
+        if (!need_id) {
+            // Check duplicate with earlier layer or invalid '#' character
+            if (strchr((const char*)id, '#') != NULL) {
+                need_id = true;
+            } else {
+                for (int j = 0; j < i; j++) {
+                    if (strcmp(layers[j].id, (const char*)id) == 0) {
+                        need_id = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (id) xmlFree(id);
+
+        if (need_id) {
+            char sid[64];
+            om_assign_synthetic_id(root, g, &synth_counter, sid, sizeof(sid));
+        }
+
+        om_parse_layer_attrs(g, &layers[i], i);
+    }
+    free(raw_nodes);
+
+    // Carbon's auto-ramp for any layer lacking explicit data-depth
+    if (count > 0) {
+        float s_n = fminf(1.0f, 0.30f + 0.233f * (float)(count - 1));
+        for (int i = 0; i < count; i++) {
+            if (!layers[i].has_depth) {
+                if (layers[i].pin_zero || count == 1) {
+                    layers[i].depth = 0.0f;
+                } else {
+                    float u = (float)i / (float)(count - 1);
+                    layers[i].depth = s_n * powf(u, 1.25f);
+                }
+            }
+        }
+    }
+
+    return count;
+}
+
+static inline void om_get_svg_intrinsic_size(RsvgHandle* handle, double* out_w, double* out_h) {
+    gdouble iw = 0.0, ih = 0.0;
+    if (rsvg_handle_get_intrinsic_size_in_pixels(handle, &iw, &ih) && iw > 0.0 && ih > 0.0) {
+        *out_w = iw;
+        *out_h = ih;
+        return;
+    }
+    gboolean has_w = FALSE, has_h = FALSE, has_vb = FALSE;
+    RsvgLength lw, lh;
+    RsvgRectangle vb;
+    rsvg_handle_get_intrinsic_dimensions(handle, &has_w, &lw, &has_h, &lh, &has_vb, &vb);
+    if (has_vb && vb.width > 0.0 && vb.height > 0.0) {
+        *out_w = vb.width;
+        *out_h = vb.height;
+        return;
+    }
+    if (has_w && has_h &&
+        lw.unit != RSVG_UNIT_PERCENT && lh.unit != RSVG_UNIT_PERCENT &&
+        lw.length > 0.0 && lh.length > 0.0) {
+        *out_w = lw.length;
+        *out_h = lh.length;
+        return;
+    }
+    *out_w = 1920.0;
+    *out_h = 1080.0;
+}
+
+static inline bool om_mkdir_p(const char* dir) {
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    for (char* p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return false;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return false;
+    return true;
+}
+
+static inline bool om_write_poster_from_handle(RsvgHandle* handle, const OmTheme* theme, const char* out_path) {
+    double iw = 1920.0, ih = 1080.0;
+    om_get_svg_intrinsic_size(handle, &iw, &ih);
+
+    int pw = 960;
+    int ph = (int)lrint((double)pw * (ih / iw));
+    if (ph < 180) ph = 180;
+    if (ph > 1440) ph = 1440;
+
+    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pw, ph);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surface);
+        return false;
+    }
+    cairo_t* cr = cairo_create(surface);
+    cairo_set_source_rgb(cr, theme->bg_deep.r, theme->bg_deep.g, theme->bg_deep.b);
+    cairo_paint(cr);
+
+    // P0 librsvg 2.63.4 fix: pass viewport {0,0,iw,ih} and apply cover-fit via Cairo CTM
+    double sx = (double)pw / iw;
+    double sy = (double)ph / ih;
+    double s = sx > sy ? sx : sy;
+    double tx = ((double)pw - iw * s) * 0.5;
+    double ty = ((double)ph - ih * s) * 0.5;
+    cairo_translate(cr, tx, ty);
+    cairo_scale(cr, s, s);
+
+    RsvgRectangle viewport = { 0.0, 0.0, iw, ih };
+    GError* err = NULL;
+    gboolean ok = rsvg_handle_render_document(handle, cr, &viewport, &err);
+    cairo_destroy(cr);
+    if (!ok) {
+        if (err) {
+            fprintf(stderr, "omarchy-ambient-svg: poster render failed: %s\n", err->message);
+            g_error_free(err);
+        }
+        cairo_surface_destroy(surface);
+        return false;
+    }
+
+    // Atomic temp file + rename
+    char dir_buf[PATH_MAX];
+    char base_buf[PATH_MAX];
+    snprintf(dir_buf, sizeof(dir_buf), "%s", out_path);
+    snprintf(base_buf, sizeof(base_buf), "%s", out_path);
+    const char* dir = dirname(dir_buf);
+    const char* base = basename(base_buf);
+    if (dir && *dir && strcmp(dir, ".") != 0) {
+        om_mkdir_p(dir);
+    }
+
+    char tmp_path[PATH_MAX];
+    int wn = snprintf(tmp_path, sizeof(tmp_path), "%s/.%s.%d.tmp", dir, base, (int)getpid());
+    if (wn <= 0 || (size_t)wn >= sizeof(tmp_path)) {
+        cairo_surface_destroy(surface);
+        return false;
+    }
+
+    cairo_status_t st = cairo_surface_write_to_png(surface, tmp_path);
+    cairo_surface_destroy(surface);
+    if (st != CAIRO_STATUS_SUCCESS) {
+        unlink(tmp_path);
+        fprintf(stderr, "omarchy-ambient-svg: failed writing PNG %s: %s\n",
+                out_path, cairo_status_to_string(st));
+        return false;
+    }
+    if (rename(tmp_path, out_path) != 0) {
+        unlink(tmp_path);
+        fprintf(stderr, "omarchy-ambient-svg: failed renaming %s -> %s: %s\n",
+                tmp_path, out_path, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+static inline RsvgHandle* om_load_rsvg_from_doc(xmlDocPtr doc, const OmTheme* theme, const char* scene_path) {
+    xmlChar* xml_mem = NULL;
+    int xml_len = 0;
+    xmlDocDumpMemory(doc, &xml_mem, &xml_len);
+    if (!xml_mem || xml_len <= 0) {
+        if (xml_mem) xmlFree(xml_mem);
+        return NULL;
+    }
+
+    size_t exp_len = 0;
+    char* expanded = om_theme_expand_vars(theme, (const char*)xml_mem, (size_t)xml_len, &exp_len);
+    xmlFree(xml_mem);
+    if (!expanded) return NULL;
+
+    char real_buf[PATH_MAX];
+    const char* resolved = realpath(scene_path, real_buf);
+    if (!resolved) resolved = scene_path;
+    GFile* base_file = g_file_new_for_path(resolved);
+    GInputStream* stream = g_memory_input_stream_new_from_data(expanded, (gssize)exp_len, NULL);
+
+    GError* err = NULL;
+    RsvgHandle* handle = rsvg_handle_new_from_stream_sync(
+        stream, base_file, RSVG_HANDLE_FLAGS_NONE, NULL, &err);
+    g_object_unref(stream);
+    g_object_unref(base_file);
+    free(expanded);
+    if (!handle) {
+        if (err) {
+            fprintf(stderr, "omarchy-ambient-svg: librsvg load error: %s\n", err->message);
+            g_error_free(err);
+        }
+        return NULL;
+    }
+
+    size_t css_len = 0;
+    char* css = om_theme_build_css(theme, &css_len);
+    if (css) {
+        GError* css_err = NULL;
+        if (!rsvg_handle_set_stylesheet(handle, (const guint8*)css, (gsize)css_len, &css_err)) {
+            if (css_err) {
+                fprintf(stderr, "omarchy-ambient-svg: stylesheet warning: %s\n", css_err->message);
+                g_error_free(css_err);
+            }
+        }
+        free(css);
+    }
+    return handle;
+}
+
+static inline int om_svg_check_file(const char* scene_path) {
+    xmlInitParser();
+    size_t raw_len = 0;
+    char* raw = om_read_file_all(scene_path, &raw_len);
+    if (!raw) {
+        fprintf(stderr, "omarchy-ambient-svg: cannot read %s\n", scene_path);
+        xmlCleanupParser();
+        return 1;
+    }
+
+    // Strict libxml2 flags: XML_PARSE_NONET | XML_PARSE_NO_XXE, NEVER XML_PARSE_NOENT
+    xmlDocPtr doc = xmlReadMemory(raw, (int)raw_len, scene_path, NULL,
+                                  XML_PARSE_NONET | XML_PARSE_NO_XXE);
+    free(raw);
+    if (!doc) {
+        fprintf(stderr, "omarchy-ambient-svg: invalid XML in %s\n", scene_path);
+        xmlCleanupParser();
+        return 1;
+    }
+
+    xmlNodePtr root = xmlDocGetRootElement(doc);
+    if (!root || strcmp((const char*)root->name, "svg") != 0) {
+        fprintf(stderr, "omarchy-ambient-svg: root element is not <svg> in %s\n", scene_path);
+        xmlFreeDoc(doc);
+        xmlCleanupParser();
+        return 1;
+    }
+
+    OmLayerSpec layers[OM_MAX_LAYERS];
+    int n_layers = om_extract_svg_layers(doc, layers, OM_MAX_LAYERS);
+    if (n_layers < 0) {
+        fprintf(stderr, "omarchy-ambient-svg: layer extraction failed for %s\n", scene_path);
+        xmlFreeDoc(doc);
+        xmlCleanupParser();
+        return 1;
+    }
+
+    OmTheme theme;
+    om_theme_load(&theme);
+
+    RsvgHandle* handle = om_load_rsvg_from_doc(doc, &theme, scene_path);
+    xmlFreeDoc(doc);
+    if (!handle) {
+        xmlCleanupParser();
+        return 1;
+    }
+
+    // Verify librsvg can resolve intrinsic size and render cleanly
+    double iw = 0, ih = 0;
+    om_get_svg_intrinsic_size(handle, &iw, &ih);
+    g_object_unref(handle);
+    xmlCleanupParser();
+
+    if (iw <= 0.0 || ih <= 0.0) {
+        fprintf(stderr, "omarchy-ambient-svg: invalid SVG dimensions in %s\n", scene_path);
+        return 1;
+    }
+    return 0;
+}
+
+static inline int om_svg_render_poster(const char* scene_path, const char* out_path) {
+    xmlInitParser();
+    size_t raw_len = 0;
+    char* raw = om_read_file_all(scene_path, &raw_len);
+    if (!raw) {
+        fprintf(stderr, "omarchy-ambient-svg: cannot read %s\n", scene_path);
+        xmlCleanupParser();
+        return 1;
+    }
+
+    xmlDocPtr doc = xmlReadMemory(raw, (int)raw_len, scene_path, NULL,
+                                  XML_PARSE_NONET | XML_PARSE_NO_XXE);
+    free(raw);
+    if (!doc) {
+        fprintf(stderr, "omarchy-ambient-svg: invalid XML in %s\n", scene_path);
+        xmlCleanupParser();
+        return 1;
+    }
+
+    xmlNodePtr root = xmlDocGetRootElement(doc);
+    if (!root || strcmp((const char*)root->name, "svg") != 0) {
+        fprintf(stderr, "omarchy-ambient-svg: root element is not <svg> in %s\n", scene_path);
+        xmlFreeDoc(doc);
+        xmlCleanupParser();
+        return 1;
+    }
+
+    OmTheme theme;
+    om_theme_load(&theme);
+
+    RsvgHandle* handle = om_load_rsvg_from_doc(doc, &theme, scene_path);
+    xmlFreeDoc(doc);
+    if (!handle) {
+        xmlCleanupParser();
+        return 1;
+    }
+
+    bool ok = om_write_poster_from_handle(handle, &theme, out_path);
+    g_object_unref(handle);
+    xmlCleanupParser();
+    return ok ? 0 : 1;
+}
+
+// Executed inside the short-lived pre-EGL forked child; writes all layers to memfd and _exit()s.
+static inline int om_rasterize_to_memfd_child(int memfd, const char* scene_path,
+                                              int phys_w, int phys_h,
+                                              bool on_battery, bool is_preview,
+                                              const char* auto_poster_path) {
+    xmlInitParser();
+    size_t raw_len = 0;
+    char* raw = om_read_file_all(scene_path, &raw_len);
+    if (!raw) {
+        fprintf(stderr, "omarchy-ambient-svg: cannot read %s\n", scene_path);
+        return 1;
+    }
+
+    xmlDocPtr doc = xmlReadMemory(raw, (int)raw_len, scene_path, NULL,
+                                  XML_PARSE_NONET | XML_PARSE_NO_XXE);
+    free(raw);
+    if (!doc) {
+        fprintf(stderr, "omarchy-ambient-svg: invalid XML in %s\n", scene_path);
+        return 1;
+    }
+
+    OmLayerSpec specs[OM_MAX_LAYERS];
+    int n_specs = om_extract_svg_layers(doc, specs, OM_MAX_LAYERS);
+    if (n_specs < 0) {
+        fprintf(stderr, "omarchy-ambient-svg: failed extracting layers from %s\n", scene_path);
+        xmlFreeDoc(doc);
+        return 1;
+    }
+
+    OmTheme theme;
+    om_theme_load(&theme);
+
+    RsvgHandle* handle = om_load_rsvg_from_doc(doc, &theme, scene_path);
+    xmlFreeDoc(doc);
+    if (!handle) return 1;
+
+    // Optional auto-poster write in preview mode (reusing already-parsed RsvgHandle!)
+    if (auto_poster_path && *auto_poster_path) {
+        om_write_poster_from_handle(handle, &theme, auto_poster_path);
+    }
+
+    bool has_anim = false;
+    bool has_parallax = false;
+    bool needs_overscan = false;
+    for (int i = 0; i < n_specs; i++) {
+        if (specs[i].depth > 0.0001f) {
+            has_parallax = true;
+            needs_overscan = true;
+        }
+        if (specs[i].scroll_x != 0.0f || specs[i].scroll_y != 0.0f ||
+            specs[i].sway_amp != 0.0f || specs[i].spin != 0.0f ||
+            specs[i].pulse_amp != 0.0f || specs[i].shader != OM_SHADER_NONE) {
+            has_anim = true;
+        }
+        if (specs[i].sway_amp != 0.0f || specs[i].spin != 0.0f) {
+            needs_overscan = true;
+        }
+    }
+
+    float overscan = 1.0f;
+    if (needs_overscan) {
+        overscan = is_preview ? 1.04f : 1.08f;
+    }
+
+    if (phys_w < 64) phys_w = 1280;
+    if (phys_h < 64) phys_h = 720;
+
+    // Cap pixel budget: 2560x1440 AC, 1920x1080 battery or preview
+    double max_px = (on_battery || is_preview) ? (1920.0 * 1080.0) : (2560.0 * 1440.0);
+    double cur_px = (double)phys_w * (double)phys_h;
+    double budget_scale = cur_px > max_px ? sqrt(max_px / cur_px) : 1.0;
+
+    int canvas_w = (int)lrint((double)phys_w * budget_scale * (double)overscan);
+    int canvas_h = (int)lrint((double)phys_h * budget_scale * (double)overscan);
+    if (canvas_w < 64) canvas_w = 64;
+    if (canvas_h < 64) canvas_h = 64;
+    if (canvas_w > 3840) canvas_w = 3840;
+    if (canvas_h > 2160) canvas_h = 2160;
+
+    double iw = 1920.0, ih = 1080.0;
+    om_get_svg_intrinsic_size(handle, &iw, &ih);
+
+    // Cover-fit (xMidYMid slice) into (canvas_w, canvas_h)
+    double sx = (double)canvas_w / iw;
+    double sy = (double)canvas_h / ih;
+    double scale = sx > sy ? sx : sy;
+    double tx = ((double)canvas_w - iw * scale) * 0.5;
+    double ty = ((double)canvas_h - ih * scale) * 0.5;
+
+    // Single reusable Cairo surface
+    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, canvas_w, canvas_h);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surface);
+        g_object_unref(handle);
+        return 1;
+    }
+    cairo_t* cr = cairo_create(surface);
+    int stride = cairo_image_surface_get_stride(surface);
+    const uint8_t* pixels = cairo_image_surface_get_data(surface);
+
+    OmMemfdHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = OM_MEMFD_MAGIC;
+    hdr.version = OM_MEMFD_VERSION;
+    hdr.bg_r = theme.bg_deep.r;
+    hdr.bg_g = theme.bg_deep.g;
+    hdr.bg_b = theme.bg_deep.b;
+    hdr.is_light = theme.is_light ? 1u : 0u;
+    hdr.canvas_w = (uint32_t)canvas_w;
+    hdr.canvas_h = (uint32_t)canvas_h;
+    hdr.overscan = overscan;
+    hdr.has_anim = has_anim ? 1u : 0u;
+    hdr.has_parallax = has_parallax ? 1u : 0u;
+
+    if (!om_write_all(memfd, &hdr, sizeof(hdr))) {
+        cairo_destroy(cr);
+        cairo_surface_destroy(surface);
+        g_object_unref(handle);
+        return 1;
+    }
+
+    uint32_t written_layers = 0;
+    RsvgRectangle viewport = { 0.0, 0.0, iw, ih };
+
+    for (int i = 0; i < n_specs; i++) {
+        char hash_id[136];
+        snprintf(hash_id, sizeof(hash_id), "#%.127s", specs[i].id);
+
+        cairo_save(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        cairo_translate(cr, tx, ty);
+        cairo_scale(cr, scale, scale);
+
+        GError* err = NULL;
+        gboolean ok = rsvg_handle_render_layer(handle, cr, hash_id, &viewport, &err);
+        cairo_restore(cr);
+        if (!ok) {
+            if (err) g_error_free(err);
+            continue;
+        }
+        cairo_surface_flush(surface);
+
+        // Scan alpha channel to find exact tight bounding box
+        int min_x = canvas_w, max_x = -1;
+        int min_y = canvas_h, max_y = -1;
+        for (int y = 0; y < canvas_h; y++) {
+            const uint32_t* row = (const uint32_t*)(pixels + (size_t)y * (size_t)stride);
+            int row_min = -1, row_max = -1;
+            for (int x = 0; x < canvas_w; x++) {
+                if ((row[x] & 0xff000000u) != 0) {
+                    if (row_min < 0) row_min = x;
+                    row_max = x;
+                }
+            }
+            if (row_min >= 0) {
+                if (min_y > y) min_y = y;
+                max_y = y;
+                if (row_min < min_x) min_x = row_min;
+                if (row_max > max_x) max_x = row_max;
+            }
+        }
+
+        // Skip completely empty / transparent layers (including .only-light/.only-dark)
+        if (max_x < min_x || max_y < min_y) continue;
+
+        // Pad by 2 px for clean GL_LINEAR filtering
+        min_x = min_x > 2 ? min_x - 2 : 0;
+        min_y = min_y > 2 ? min_y - 2 : 0;
+        max_x = max_x + 2 < canvas_w ? max_x + 2 : canvas_w - 1;
+        max_y = max_y + 2 < canvas_h ? max_y + 2 : canvas_h - 1;
+
+        // Preserve full span along scrolling axes so GL_REPEAT wraps seamlessly
+        if (specs[i].scroll_x != 0.0f) {
+            min_x = 0;
+            max_x = canvas_w - 1;
+        }
+        if (specs[i].scroll_y != 0.0f) {
+            min_y = 0;
+            max_y = canvas_h - 1;
+        }
+
+        uint32_t tw = (uint32_t)(max_x - min_x + 1);
+        uint32_t th = (uint32_t)(max_y - min_y + 1);
+        size_t row_bytes = (size_t)tw * 4u;
+
+        OmMemfdLayer lh;
+        memset(&lh, 0, sizeof(lh));
+        lh.rect_x = (float)min_x / (float)canvas_w;
+        lh.rect_y = (float)min_y / (float)canvas_h;
+        lh.rect_w = (float)tw / (float)canvas_w;
+        lh.rect_h = (float)th / (float)canvas_h;
+        lh.tex_w = tw;
+        lh.tex_h = th;
+        lh.depth = specs[i].depth;
+        lh.scroll_x = specs[i].scroll_x;
+        lh.scroll_y = specs[i].scroll_y;
+        lh.sway_amp = specs[i].sway_amp;
+        lh.sway_hz = specs[i].sway_hz;
+        lh.sway_phase = specs[i].sway_phase;
+        lh.anchor = specs[i].anchor;
+        lh.spin = specs[i].spin;
+        lh.pulse_amp = specs[i].pulse_amp;
+        lh.pulse_hz = specs[i].pulse_hz;
+        lh.shader = specs[i].shader;
+        lh.blend = specs[i].blend;
+        lh.data_bytes = (uint32_t)(row_bytes * (size_t)th);
+
+        if (!om_write_all(memfd, &lh, sizeof(lh))) {
+            cairo_destroy(cr);
+            cairo_surface_destroy(surface);
+            g_object_unref(handle);
+            return 1;
+        }
+        for (int y = min_y; y <= max_y; y++) {
+            const uint8_t* src_row = pixels + (size_t)y * (size_t)stride + (size_t)min_x * 4u;
+            if (!om_write_all(memfd, src_row, row_bytes)) {
+                cairo_destroy(cr);
+                cairo_surface_destroy(surface);
+                g_object_unref(handle);
+                return 1;
+            }
+        }
+        written_layers++;
+    }
+
+    // Fallback: if the SVG had no extractable top-level groups (e.g. only <use> or weird structure),
+    // render the full document as a single layer at depth 0.
+    if (written_layers == 0 && n_specs == 0) {
+        cairo_save(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        cairo_translate(cr, tx, ty);
+        cairo_scale(cr, scale, scale);
+        GError* err = NULL;
+        gboolean ok = rsvg_handle_render_document(handle, cr, &viewport, &err);
+        cairo_restore(cr);
+        if (err) g_error_free(err);
+        if (ok) {
+            cairo_surface_flush(surface);
+            OmMemfdLayer lh;
+            memset(&lh, 0, sizeof(lh));
+            lh.rect_x = 0.0f;
+            lh.rect_y = 0.0f;
+            lh.rect_w = 1.0f;
+            lh.rect_h = 1.0f;
+            lh.tex_w = (uint32_t)canvas_w;
+            lh.tex_h = (uint32_t)canvas_h;
+            lh.data_bytes = (uint32_t)((size_t)canvas_w * (size_t)canvas_h * 4u);
+            if (om_write_all(memfd, &lh, sizeof(lh))) {
+                for (int y = 0; y < canvas_h; y++) {
+                    if (!om_write_all(memfd, pixels + (size_t)y * (size_t)stride, (size_t)canvas_w * 4u)) {
+                        break;
+                    }
+                }
+                written_layers = 1;
+            }
+        }
+    }
+
+    hdr.num_layers = written_layers;
+    if (pwrite(memfd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
+        cairo_destroy(cr);
+        cairo_surface_destroy(surface);
+        g_object_unref(handle);
+        return 1;
+    }
+
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+    g_object_unref(handle);
+    return 0;
+}
+
+#endif

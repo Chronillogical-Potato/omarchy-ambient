@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SVG Scene</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    transform: translate3d(0, 0, 0) scale(1.06);
+    transform-origin: center center;
+    will-change: transform;
+  }
+  #frame {
+    border: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    background: transparent;
+    will-change: transform;
+  }
+</style>
+</head>
+<body>
+<div id="stage"><iframe id="frame" title="SVG Scene"></iframe></div>
+<script>
+(() => {
+  'use strict';
+
+  const OVERSCAN = 1.06;
+  const MAX_SHIFT = 0.025; // stays well inside the 1.06x overscan (3% margin per side)
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  const stage = document.getElementById('stage');
+  const frame = document.getElementById('frame');
+
+  function parseHex(hex) {
+    if (typeof hex !== 'string') return null;
+    const m = hex.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+    if (!m) return null;
+    let s = m[1];
+    if (s.length === 3) s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+    return [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)];
+  }
+
+  function mixHex(a, b, t) {
+    const ca = parseHex(a), cb = parseHex(b);
+    if (!ca || !cb) return a || b || '#000000';
+    const k = Math.max(0, Math.min(1, t));
+    const ch = i => Math.round(ca[i] + (cb[i] - ca[i]) * k).toString(16).padStart(2, '0');
+    return '#' + ch(0) + ch(1) + ch(2);
+  }
+
+  function isLightColor(hex) {
+    const c = parseHex(hex);
+    if (!c) return false;
+    return (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255 > 0.5;
+  }
+
+  function buildThemeCss(theme) {
+    if (!theme || typeof theme !== 'object') return '';
+    const keys = Object.keys(theme);
+    if (keys.length === 0) return '';
+
+    const vars = [];
+    for (const k of keys) {
+      if (!/^[a-z0-9_-]+$/i.test(k)) continue;
+      const v = String(theme[k] || '').trim();
+      if (!v || /[;{}]/.test(v)) continue;
+      vars.push(`--${k}:${v};--om-${k}:${v};`);
+    }
+
+    const bg = theme.background || '#1a1b26';
+    const fg = theme.foreground || '#c0caf5';
+    const accent = theme.accent || theme.color4 || '#7aa2f7';
+    const warm = theme.color3 || theme.color11 || '#ffcf86';
+    const warmStop = theme.color9 || theme.color3 || '#ff9e64';
+    const torii = theme.color1 || theme.color9 || '#f7768e';
+    const light = isLightColor(bg);
+
+    const bgDeep = light ? mixHex(bg, accent, 0.16) : mixHex(bg, '#000000', 0.42);
+    const bgMid = bg;
+    const ridgeFar = light ? mixHex(bg, fg, 0.22) : mixHex(bg, accent, 0.16);
+    const ridgeMid = light ? mixHex(bg, fg, 0.38) : mixHex(bg, accent, 0.08);
+    const ridgeNear = light ? mixHex(bg, fg, 0.56) : mixHex(bg, '#000000', 0.34);
+    const silhouetteFg = light ? mixHex(bg, fg, 0.78) : mixHex(bg, '#000000', 0.62);
+    const toriiTint = light ? mixHex(torii, fg, 0.25) : mixHex(torii, bg, 0.52);
+    const celestial = light ? mixHex(warm, '#ffffff', 0.28) : mixHex(fg, '#ffffff', 0.35);
+    const mist = light ? mixHex(bg, '#ffffff', 0.55) : mixHex(accent, fg, 0.25);
+
+    return [
+      `:root{${vars.join('')}}`,
+      `.fill-bg-deep{fill:${bgDeep}!important}`,
+      `.stop-bg-deep{stop-color:${bgDeep}!important}`,
+      `.fill-bg-mid{fill:${bgMid}!important}`,
+      `.stop-bg-mid{stop-color:${bgMid}!important}`,
+      `.fill-ridge-far{fill:${ridgeFar}!important}`,
+      `.stop-ridge-far{stop-color:${ridgeFar}!important}`,
+      `.fill-ridge-mid{fill:${ridgeMid}!important}`,
+      `.stop-ridge-mid{stop-color:${ridgeMid}!important}`,
+      `.fill-ridge-near{fill:${ridgeNear}!important}`,
+      `.fill-torii-tint{fill:${toriiTint}!important}`,
+      `.fill-silhouette-fg{fill:${silhouetteFg}!important}`,
+      `.stroke-rim-light{stroke:${accent}!important}`,
+      `.fill-celestial{fill:${celestial}!important}`,
+      `.stop-celestial{stop-color:${celestial}!important}`,
+      `.stroke-accent-soft{stroke:${accent}!important}`,
+      `.fill-accent-soft{fill:${accent}!important}`,
+      `.fill-lantern-warm{fill:${warm}!important}`,
+      `.stop-lantern-warm{stop-color:${warmStop}!important}`,
+      `.stop-mist{stop-color:${mist}!important}`,
+      `.only-dark{opacity:${light ? 0 : 1}!important}`,
+      `.only-light{opacity:${light ? 1 : 0}!important}`,
+    ].join('\n');
+  }
+
+  let svgDoc = null;
+  let svgRoot = null;
+  let targetX = 0, targetY = 0;
+  let curX = 0, curY = 0;
+  let elapsedSec = 0;
+  let lastNow = 0;
+  let running = false;
+
+  const theme = (window.ambient && window.ambient.theme) || {};
+  if (theme.background) {
+    document.documentElement.style.background = theme.background;
+    document.body.style.background = theme.background;
+  }
+
+  function onPointer(ev) {
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    targetX = Math.max(-1, Math.min(1, (ev.clientX / w) * 2 - 1));
+    targetY = Math.max(-1, Math.min(1, (ev.clientY / h) * 2 - 1));
+  }
+
+  window.addEventListener('pointermove', onPointer, { passive: true });
+
+  function stepAnimations(sec) {
+    if (svgRoot && typeof svgRoot.setCurrentTime === 'function') {
+      try { svgRoot.setCurrentTime(sec); } catch (_) {}
+    }
+    if (svgDoc && typeof svgDoc.getAnimations === 'function') {
+      const ms = sec * 1000;
+      const anims = svgDoc.getAnimations();
+      for (let i = 0; i < anims.length; i++) {
+        const anim = anims[i];
+        try {
+          if (anim.playState === 'running') anim.pause();
+          anim.currentTime = ms;
+        } catch (_) {}
+      }
+    }
+  }
+
+  function tick(now) {
+    if (!lastNow) lastNow = now;
+    // Clamp delta so resuming after pause / SIGSTOP does not jump timelines.
+    const dt = Math.max(0, Math.min((now - lastNow) / 1000, 0.1));
+    lastNow = now;
+    elapsedSec += dt;
+
+    stepAnimations(elapsedSec);
+
+    const alpha = Math.min(1, dt * 6);
+    curX += (targetX - curX) * alpha;
+    curY += (targetY - curY) * alpha;
+    const tx = -curX * window.innerWidth * MAX_SHIFT;
+    const ty = -curY * window.innerHeight * MAX_SHIFT;
+    stage.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${OVERSCAN})`;
+
+    window.requestAnimationFrame(tick);
+  }
+
+  frame.addEventListener('load', () => {
+    try {
+      svgDoc = frame.contentDocument;
+      svgRoot = svgDoc && svgDoc.documentElement;
+    } catch (_) {
+      svgDoc = null;
+      svgRoot = null;
+    }
+
+    if (svgRoot && svgRoot.tagName && svgRoot.tagName.toLowerCase() === 'svg') {
+      if (!svgRoot.getAttribute('preserveAspectRatio')) {
+        svgRoot.setAttribute('preserveAspectRatio', 'xMidYMid slice');
+      }
+      svgRoot.style.width = '100%';
+      svgRoot.style.height = '100%';
+      svgRoot.style.display = 'block';
+
+      const css = buildThemeCss(theme);
+      if (css) {
+        const existing = svgRoot.querySelector('style[data-omarchy-theme]');
+        if (existing) existing.remove();
+        const styleEl = svgDoc.createElementNS(SVG_NS, 'style');
+        styleEl.setAttribute('data-omarchy-theme', '1');
+        styleEl.textContent = css;
+        svgRoot.appendChild(styleEl);
+      }
+
+      // Pause autonomous SMIL & CSS/Web animations so runtime.js controls the clock.
+      if (typeof svgRoot.pauseAnimations === 'function') {
+        try { svgRoot.pauseAnimations(); } catch (_) {}
+      }
+      if (svgDoc && typeof svgDoc.getAnimations === 'function') {
+        for (const anim of svgDoc.getAnimations()) {
+          try { anim.pause(); } catch (_) {}
+        }
+      }
+      stepAnimations(elapsedSec);
+    }
+
+    // Forward pointer motion inside the iframe to drive parallax and wake runtime.js idle rest.
+    try {
+      if (frame.contentWindow) {
+        frame.contentWindow.addEventListener('pointermove', ev => {
+          onPointer(ev);
+          window.dispatchEvent(new Event('pointermove'));
+        }, { passive: true });
+      }
+    } catch (_) {}
+
+    if (!running) {
+      running = true;
+      window.requestAnimationFrame(tick);
+    }
+  });
+
+  const target = location.hash.slice(1).replace(/^\/+/, '');
+  if (target) {
+    frame.src = '/' + target;
+  }
+})();
+</script>
+</body>
+</html>

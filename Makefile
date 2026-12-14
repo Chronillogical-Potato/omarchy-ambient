@@ -2,7 +2,7 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 # The selector plugin loads from a directory named after it: the shell caches
 # QML by path, so a new release must not reuse the old one.
-VERSION ?= 0.7.2
+VERSION ?= 0.7.3
 
 BUILD := build
 VENDOR := vendor/gtk4-layer-shell
@@ -11,13 +11,20 @@ LAYER_XML := $(VENDOR)/protocol/wlr-layer-shell-unstable-v1.xml \
 	$(PROTOCOLS)/stable/xdg-shell/xdg-shell.xml \
 	$(PROTOCOLS)/staging/ext-session-lock/ext-session-lock-v1.xml
 DISMISS_XML := $(PROTOCOLS)/staging/ext-idle-notify/ext-idle-notify-v1.xml
-XML := $(LAYER_XML) $(DISMISS_XML)
+SVG_EXTRA_XML := $(PROTOCOLS)/staging/fractional-scale/fractional-scale-v1.xml \
+	$(PROTOCOLS)/stable/viewporter/viewporter.xml
+SVG_XML := $(VENDOR)/protocol/wlr-layer-shell-unstable-v1.xml \
+	$(PROTOCOLS)/stable/xdg-shell/xdg-shell.xml \
+	$(SVG_EXTRA_XML)
+XML := $(LAYER_XML) $(DISMISS_XML) $(SVG_EXTRA_XML)
 
 protocol_headers = $(patsubst %,$(BUILD)/%-client.h,$(basename $(notdir $(1))))
 protocol_glue = $(patsubst %,$(BUILD)/%.c,$(basename $(notdir $(1))))
 
 SOURCES := layer/omarchy-ambient-layer.c $(wildcard $(VENDOR)/src/*.c) $(call protocol_glue,$(LAYER_XML))
 DISMISS_SOURCES := dismiss/omarchy-ambient-dismiss.c $(call protocol_glue,$(DISMISS_XML))
+SVG_SOURCES := svg/omarchy-ambient-svg.c $(call protocol_glue,$(SVG_XML))
+SVG_DEPS := librsvg-2.0 cairo libxml-2.0 egl glesv2 wayland-client wayland-egl
 
 CFLAGS ?= -O2
 CFLAGS += -std=gnu11 -fPIC -Wall -I$(BUILD) -I$(VENDOR)/src $(shell pkg-config --cflags wayland-client)
@@ -25,6 +32,7 @@ LDLIBS := $(shell pkg-config --libs wayland-client)
 
 LAYER := $(BUILD)/omarchy-ambient-layer.so
 DISMISS := $(BUILD)/omarchy-ambient-dismiss
+SVG := $(BUILD)/omarchy-ambient-svg
 
 SELECTOR := contrib/background-selector
 NATIVE_SRC := $(SELECTOR)/live-preview/native/AmbientCells
@@ -34,7 +42,7 @@ QT_LIBEXEC ?= /usr/lib/qt6
 HAVE_QT := $(shell pkg-config --exists $(QT_MODULES) 2>/dev/null && [ -x $(QT_LIBEXEC)/moc ] && [ -x $(QT_LIBEXEC)/rcc ] && [ -x $(QT_LIBEXEC)/bin/qsb ] && echo yes)
 PLUGIN_DIR = $(DESTDIR)$(PREFIX)/share/omarchy-ambient/plugin
 
-all: $(LAYER) $(DISMISS) native
+all: $(LAYER) $(DISMISS) $(SVG) native
 
 $(BUILD):
 	mkdir -p $@
@@ -50,6 +58,9 @@ $(LAYER): $(SOURCES) $(call protocol_headers,$(LAYER_XML))
 
 $(DISMISS): $(DISMISS_SOURCES) $(call protocol_headers,$(DISMISS_XML))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(DISMISS_SOURCES) $(LDLIBS)
+
+$(SVG): $(SVG_SOURCES) svg/theme.h svg/layers.h $(call protocol_headers,$(SVG_XML))
+	$(CC) $(CFLAGS) -Wextra $(shell pkg-config --cflags $(SVG_DEPS)) $(LDFLAGS) -o $@ $(SVG_SOURCES) $(shell pkg-config --libs $(SVG_DEPS)) -lm
 
 # The GPU painter for the carousel previews. Without Qt's development files
 # and shader tools the carousel draws them with Canvas instead.
@@ -70,16 +81,20 @@ $(NATIVE): $(NATIVE_SRC)/cellpreview.cpp $(NATIVE_SRC)/cells.vert $(NATIVE_SRC)/
 
 install: install-core install-selector
 
-install-core: $(LAYER) $(DISMISS)
+install-core: $(LAYER) $(DISMISS) $(SVG)
 	install -Dm755 bin/omarchy-ambient $(DESTDIR)$(PREFIX)/bin/omarchy-ambient
 	install -Dm755 $(LAYER) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-layer.so
 	install -Dm755 $(DISMISS) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-dismiss
+	install -Dm755 $(SVG) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/svg/omarchy-ambient-svg
 	mkdir -p $(DESTDIR)$(PREFIX)/share/omarchy-ambient
 	cp -r sources $(DESTDIR)$(PREFIX)/share/omarchy-ambient/
 	# The host of HTML scenes, the runtime it puts in front of them, and the
 	# Three.js they import.
 	install -Dm755 web/host.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/host.py
 	install -Dm644 web/runtime.js $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/runtime.js
+	if [ -f web/svg-stage.html ]; then \
+		install -Dm644 web/svg-stage.html $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/svg-stage.html; \
+	fi
 	install -Dm644 -t $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/lib/three web/lib/three/*
 	# What omarchy-bg-live installed. Not all of share/omarchy-bg-live: with
 	# PREFIX=~/.local that is where the sources keep their downloads too.
@@ -108,6 +123,7 @@ install-selector: native | $(BUILD)
 	install -m755 $(SELECTOR)/live-preview/bin/list.sh $(PLUGIN_DIR)/v$(VERSION)/bin/list.sh
 	printf '%s\n' '#!/bin/bash' 'exec $(PREFIX)/bin/omarchy-ambient-select "$$@"' >$(PLUGIN_DIR)/v$(VERSION)/bin/select
 	chmod 755 $(PLUGIN_DIR)/v$(VERSION)/bin/select
+	ln -sfn $(PREFIX)/lib/omarchy-ambient/selector/ttfx-ambient-preview $(PLUGIN_DIR)/v$(VERSION)/bin/preview-daemon
 	if [ -f $(NATIVE) ]; then \
 		install -Dm755 $(NATIVE) $(PLUGIN_DIR)/v$(VERSION)/native/AmbientCells/libambientcells.so; \
 		install -m644 $(NATIVE_SRC)/qmldir $(PLUGIN_DIR)/v$(VERSION)/native/AmbientCells/qmldir; \

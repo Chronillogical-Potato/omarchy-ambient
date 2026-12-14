@@ -13,7 +13,7 @@ const palette = ['accent', 'blue', 'magenta', 'cyan', 'bright_blue', 'bright_mag
 if (palette.length === 0) palette.push('#7aa2f7', '#bb9af7', '#7dcfff', '#9ece6a')
 document.body.style.background = background.getStyle()
 
-const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'low-power' })
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'low-power' })
 document.body.appendChild(renderer.domElement)
 
 const scene = new THREE.Scene()
@@ -35,7 +35,7 @@ const COUNT = 90
 const random = (low, high) => low + Math.random() * (high - low)
 const crystals = new THREE.InstancedMesh(
   new THREE.OctahedronGeometry(1, 0),
-  new THREE.MeshStandardMaterial({ flatShading: true, metalness: 0.2, roughness: 0.28 }),
+  new THREE.MeshPhongMaterial({ flatShading: true, shininess: 60, specular: 0x555555 }),
   COUNT,
 )
 crystals.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
@@ -57,7 +57,7 @@ const starPositions = new Float32Array(STARS * 3)
 for (let i = 0; i < STARS; i++) starPositions.set([random(-40, 40), random(-25, 25), random(-45, -20)], i * 3)
 const stars = new THREE.Points(
   new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(starPositions, 3)),
-  new THREE.PointsMaterial({ color: first('foreground') || '#a9b1d6', size: 0.08, transparent: true, opacity: 0.6 }),
+  new THREE.PointsMaterial({ color: first('foreground') || '#a9b1d6', size: 0.08, transparent: true, opacity: 0.6, fog: false, depthWrite: false }),
 )
 scene.add(stars)
 

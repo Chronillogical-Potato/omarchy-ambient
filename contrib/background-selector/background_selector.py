@@ -63,12 +63,15 @@ def source_roots():
     return [CONFIG/'sources',WEB_DIR,*SOURCE_DIRS]
 
 # As omarchy-ambient finds sources: a directory with a source.conf, or an HTML
-# scene without one, a directory with an index.html or a loose <id>.html.
+# or SVG scene without one, a directory with an index.html/scene.svg or a loose
+# <id>.html/<id>.svg.
 def plain_scene(directory):
-    return not (directory/'source.conf').is_file() and not (directory/'run').exists() and (directory/'index.html').is_file()
+    return (not (directory/'source.conf').is_file() and not (directory/'run').exists()
+            and ((directory/'index.html').is_file() or (directory/'scene.svg').is_file()))
 
 def loose_scene(source,root):
-    return root.name!=source and not (root/source).exists() and (root/f'{source}.html').is_file()
+    return (root.name!=source and not (root/source).exists()
+            and ((root/f'{source}.html').is_file() or (root/f'{source}.svg').is_file()))
 
 def locate(source):
     """The directory omarchy-ambient runs the source from, and whether it is a loose page; None when there is none."""
@@ -85,26 +88,35 @@ def page_title(path):
     return html.unescape(found.group(1)) if found else ''
 
 def scene_settings(source,user=True):
-    """The source's settings as omarchy-ambient reads them: an HTML scene's defaults
-    when it has no source.conf, its source.conf, then the user's conf."""
+    """The source's settings as omarchy-ambient reads them: an HTML or SVG scene's
+    defaults when it has no source.conf, its source.conf, then the user's conf."""
     where=locate(source)
     if where is None:return {}
     directory,loose=where
     values={}
-    page=f'{source}.html' if loose else 'index.html' if plain_scene(directory) else None
+    if loose:
+        page=f'{source}.html' if (directory/f'{source}.html').is_file() else f'{source}.svg'
+    elif plain_scene(directory):
+        page='index.html' if (directory/'index.html').is_file() else 'scene.svg'
+    else:
+        page=None
     if page:values={'page':page,'name':page_title(directory/page) or source,'fps':'30','placements':'background screensaver'}
     if not loose:values.update(conf_lines(directory/'source.conf'))
     if user:values.update(conf_lines(CONFIG/f'{source}.conf'))
     return values
 
 def is_web(source):
-    """An HTML scene, as omarchy-ambient tells one: a page and no run."""
+    """An HTML or SVG scene, as omarchy-ambient tells one: a page and no run."""
     where=locate(source)
     if where is None:return False
     directory,loose=where
     if loose:return True
     conf=scene_settings(source)
-    return not (directory/'run').exists() and (bool(conf.get('url')) or (directory/(conf.get('page') or 'index.html')).is_file())
+    if (directory/'run').exists():return False
+    if conf.get('url'):return True
+    page=conf.get('page')
+    if page:return (directory/page).is_file()
+    return (directory/'index.html').is_file() or (directory/'scene.svg').is_file()
 
 def source_ids():
     seen=[]
@@ -113,7 +125,7 @@ def source_ids():
         except OSError:continue
         for entry in entries:
             if entry.is_dir() and ((entry/'source.conf').is_file() or plain_scene(entry)):source=entry.name
-            elif entry.suffix=='.html' and loose_scene(entry.stem,root):source=entry.stem
+            elif entry.suffix in ('.html','.svg') and loose_scene(entry.stem,root):source=entry.stem
             else:continue
             if SOURCE_ID.match(source) and source not in seen:seen.append(source)
     return seen
@@ -301,10 +313,21 @@ def for_screensaver():
     return TARGET.exists()
 
 def main(args):
-    if args==['--preview-list']:
+    if args in (['--preview-list'], ['--preview-list', '--tuning']):
+        with_tuning = '--tuning' in args
+        tuning_cache = {}
+        def tuning_fields(source):
+            if source not in tuning_cache:
+                lrn = learned(source)
+                tuning_cache[source] = [str(resolution_steps(source)), str(fps_limit(source)), str(lrn[0]), str(lrn[1])]
+            return tuning_cache[source]
         for i in choices('screensaver'):
-            if i.get('kind')=='web':print('\t'.join(['web',i['id'],i['label'],i['poster'],i['media'],i['id']]))
-            else:print('\t'.join(['audio',i['id'],i['label'],str(POSTERS/i.get('poster',i['id']+'.jpg')),'',i['id']]))
+            cols = (['web',i['id'],i['label'],i['poster'],i['media'],i['id']]
+                    if i.get('kind')=='web'
+                    else ['audio',i['id'],i['label'],str(POSTERS/i.get('poster',i['id']+'.jpg')),'',i['id']])
+            if with_tuning:
+                cols.extend(tuning_fields(i['source']))
+            print('\t'.join(cols))
         return
     if len(args) in (4,5) and args[0]=='--preview-web':
         # The carousel's live preview of an HTML scene: <id> <output> <x,y,w,h> [skew].

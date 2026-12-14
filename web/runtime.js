@@ -24,42 +24,75 @@
   }
 
   // ------------------------------------------------------------ frame rate
-  let cap = config.fps // 0: no limit, the display's own rate
+  let hostCap = config.fps // 0: no limit, the display's own rate
   let onBattery = config.onBattery
+  let powerSaver = !!config.powerSaver
+  let hostResting = !!config.resting
+  let idleResting = false
+  let paused = !!config.paused
+  const restFpsAC = config.restFps > 0 ? config.restFps : 0
+  const restFpsBattery = config.restBatteryFps > 0 ? config.restBatteryFps : 6
+  const IDLE_REST_MS = 8000
+  const isResting = () => hostResting || idleResting
+  const effectiveCap = () => {
+    let c = hostCap
+    if (idleResting && restFpsAC > 0) {
+      const rest = onBattery ? restFpsBattery : restFpsAC
+      c = c > 0 ? Math.min(c, rest) : rest
+    }
+    return c
+  }
+  let cap = effectiveCap()
   // The display's own rate, from the supervisor: a scene too heavy for it
   // gets its frames late, so they can't tell it.
   const vsync = 1000 / (config.refresh > 0 ? config.refresh : 60)
   let last = -Infinity
+  // Double-buffered callback maps avoid per-frame Map allocation and GC churn.
   let queue = new Map()
+  let spare = new Map()
   let nextId = 1
   let pending = false
   let timer = 0
+  let idleTimer = 0
 
   const due = () => (cap > 0 ? last + 1000 / cap : 0)
+  const wakeRaf = () => { timer = 0; nativeRAF(flush) }
 
   function schedule() {
-    if (pending || queue.size === 0) return
+    if (paused || pending || queue.size === 0) return
     pending = true
     // Wake half a vsync early: the frame asked for then comes on the vsync
     // it is due, without waking for the one before.
     const wait = due() - performance.now() - vsync / 2
-    if (wait > 4) timer = setTimeout(() => { timer = 0; nativeRAF(flush) }, wait)
+    if (wait > 1) timer = setTimeout(wakeRaf, wait)
     else nativeRAF(flush)
   }
 
   function flush(now) {
     pending = false
+    if (paused || queue.size === 0) return
     if (cap > 0) {
       const interval = 1000 / cap
-      // Not due before half a vsync ahead of its time; then keep the cadence,
-      // so a limit the display's rate doesn't divide still averages out.
-      if (now < last + interval - vsync / 2) { pending = true; nativeRAF(flush); return }
+      // Not due before half a vsync ahead of its time; sleep via timer when
+      // more than a frame remains instead of spinning on every vsync.
+      if (now < last + interval - vsync / 2) {
+        pending = true
+        const remaining = last + interval - now - vsync / 2
+        if (remaining > 1) timer = setTimeout(wakeRaf, remaining)
+        else nativeRAF(flush)
+        return
+      }
       last = now - last > 2 * interval ? now : Math.max(last + interval, now - vsync)
     } else last = now
     const callbacks = queue
-    queue = new Map()
-    for (const callback of callbacks.values()) {
-      try { callback(now) } catch (error) { setTimeout(() => { throw error }) }
+    queue = spare
+    spare = callbacks
+    try {
+      for (const callback of callbacks.values()) {
+        try { callback(now) } catch (error) { setTimeout(() => { throw error }) }
+      }
+    } finally {
+      callbacks.clear()
     }
     meter.frame(now)
     schedule()
@@ -71,15 +104,24 @@
     schedule()
     return id
   }
-  window.cancelAnimationFrame = id => { queue.delete(id) }
+  window.cancelAnimationFrame = id => {
+    queue.delete(id)
+    if (queue.size === 0 && timer) { clearTimeout(timer); timer = 0; pending = false }
+  }
 
   // ------------------------------------------------------------ resolution
   const LOWEST = -4 // a quarter of the scale it may reach
-  // About the pixels of a 1440p screen: more than that costs power and shows
-  // little on a background.
-  const PIXEL_BUDGET = 2560 * 1440
+  // About the pixels of a 1440p screen on AC, and 1080p on battery or
+  // power-saver: more than that costs power and shows little on a background.
+  const PIXEL_BUDGET_AC = 2560 * 1440
+  const PIXEL_BUDGET_LOW = 1920 * 1080
+  let hostPixelBudget = config.pixelBudget > 0 ? config.pixelBudget : 0
+  const pixelBudget = () => {
+    const powerCap = onBattery || powerSaver ? PIXEL_BUDGET_LOW : PIXEL_BUDGET_AC
+    return hostPixelBudget > 0 ? Math.min(hostPixelBudget, powerCap) : powerCap
+  }
   const physical = () => Math.max(1, innerWidth * innerHeight * nativeDPR * nativeDPR)
-  const base = () => Math.min(1, Math.sqrt(PIXEL_BUDGET / physical()))
+  const base = () => Math.min(1, Math.sqrt(pixelBudget() / physical()))
   // auto+N and auto-N move the finest level the scene may reach; the meter
   // works below it, down to four steps under, and starts where it last
   // settled. A bare number fixes the level.
@@ -115,6 +157,7 @@
       }
     },
     judge() {
+      const throttled = isResting() || powerSaver || onBattery
       const target = cap > 0 ? Math.min(cap, 1000 / vsync) : 1000 / vsync
       if (config.resolution.auto) {
         if (this.fps < target * 0.8) {
@@ -124,13 +167,16 @@
           this.slow = 0
           // Room to spare for a minute: try one step finer, waiting longer
           // each time that step turned out too much.
-          if (this.fps >= target * 0.95 && level < ceiling && ++this.steady * 2 >= this.probeAfter) { level++; this.steady = 0; this.learn() }
+          if (!throttled && this.fps >= target * 0.95 && level < ceiling && ++this.steady * 2 >= this.probeAfter) { level++; this.steady = 0; this.learn() }
         }
       }
-      if (cap === 0 && Math.abs(this.fps - this.sent) >= 2) { this.sent = Math.round(this.fps); post({ learned: { fps: this.sent } }) }
+      if (!throttled && cap === 0 && Math.abs(this.fps - this.sent) >= 2) { this.sent = Math.round(this.fps); post({ learned: { fps: this.sent } }) }
       overlay.update()
     },
-    learn() { rescale(); post({ learned: { level: level - ceiling } }) },
+    learn() {
+      rescale()
+      if (!(isResting() || powerSaver || onBattery)) post({ learned: { level: level - ceiling } })
+    },
   }
 
   // ------------------------------------------------------------ fps counter
@@ -170,19 +216,76 @@
     on(type, listener) { events.addEventListener(type, event => listener(event.detail)) },
   })
 
-  // What the host says: the battery, the limit, the counter.
+  function applyCap() {
+    const next = effectiveCap()
+    if (next === cap) return
+    cap = next
+    meter.frames = 0
+    meter.since = 0
+    if (timer) { clearTimeout(timer); timer = 0; pending = false }
+    schedule()
+    events.dispatchEvent(new CustomEvent('fps', { detail: cap }))
+    overlay.update()
+  }
+
+  function resetIdleTimer() {
+    if (config.placement !== 'background' || !(restFpsAC > 0)) return
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0 }
+    if (idleResting) {
+      idleResting = false
+      applyCap()
+    }
+    idleTimer = setTimeout(() => {
+      idleTimer = 0
+      if (!idleResting) {
+        idleResting = true
+        applyCap()
+      }
+    }, IDLE_REST_MS)
+  }
+
+  // What the host says: the battery, power profile, rest/pause state, budget, limit, counter.
   window.__ambientHost = message => {
-    if ('fps' in message && message.fps !== cap) {
-      cap = message.fps
-      if (timer) { clearTimeout(timer); timer = 0; pending = false; schedule() }
-      events.dispatchEvent(new CustomEvent('fps', { detail: cap }))
+    let budgetChanged = false
+    if ('resting' in message) {
+      hostResting = !!message.resting
+    }
+    if ('paused' in message && !!message.paused !== paused) {
+      paused = !!message.paused
+      meter.frames = 0
+      meter.since = 0
+      if (paused) {
+        if (timer) { clearTimeout(timer); timer = 0; pending = false }
+      } else {
+        schedule()
+      }
+    }
+    if ('fps' in message && message.fps !== hostCap) {
+      hostCap = message.fps
+      applyCap()
     }
     if ('onBattery' in message && message.onBattery !== onBattery) {
       onBattery = message.onBattery
+      budgetChanged = true
+      applyCap()
       events.dispatchEvent(new CustomEvent('power', { detail: { onBattery } }))
     }
+    if ('powerSaver' in message && !!message.powerSaver !== powerSaver) {
+      powerSaver = !!message.powerSaver
+      budgetChanged = true
+    }
+    if ('pixelBudget' in message && message.pixelBudget > 0 && message.pixelBudget !== hostPixelBudget) {
+      hostPixelBudget = message.pixelBudget
+      budgetChanged = true
+    }
+    if (budgetChanged) rescale()
     if ('counter' in message) overlay.show(message.counter)
     overlay.update()
+  }
+
+  if (config.placement === 'background' && restFpsAC > 0) {
+    addEventListener('pointermove', resetIdleTimer, { passive: true })
+    resetIdleTimer()
   }
 
   // A background is not a page to use: nothing to select, scroll or follow.

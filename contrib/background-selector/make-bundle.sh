@@ -19,11 +19,19 @@ b=$work/bundle
 mkdir -p "$b/selector" "$b/sources" "$out"
 make -s -C "$root" all
 make -s -C "$root" install-core DESTDIR="$b/ambient" PREFIX=
+# Ensure the native SVG renderer binary is present and validate any bundled scene.svg files.
+if [[ -x $root/build/omarchy-ambient-svg ]]; then
+  install -Dm755 "$root/build/omarchy-ambient-svg" "$b/ambient/lib/omarchy-ambient/svg/omarchy-ambient-svg"
+  strip "$b/ambient/lib/omarchy-ambient/svg/omarchy-ambient-svg" 2>/dev/null || true
+fi
 cp "$renderer" "$b/selector/omarchy-ttfx-layer"
 cp "$here/background_selector.py" "$here/catalog.json" "$here/run-preview.py" "$b/selector/"
 # The scenes the carousel offers; install.sh copies them beside the user's sources.
 for dir in "$root"/sources/*/; do
   case $(basename "$dir") in amiga | screensaver | ttfx) continue ;; esac
+  if [[ -f $dir/scene.svg && -x $root/build/omarchy-ambient-svg ]]; then
+    "$root/build/omarchy-ambient-svg" --check "$dir/scene.svg"
+  fi
   cp -r "$dir" "$b/sources/"
 done
 cp -r "$here/posters" "$b/"
@@ -34,7 +42,8 @@ mkdir -p "$b/plugin/v$version/bin"
 cp "$here"/live-preview/*.qml "$here"/live-preview/*.js "$here/live-preview/manifest.json" "$b/plugin/v$version/"
 cp "$here/live-preview/bin/list.sh" "$b/plugin/v$version/bin/"
 printf '%s\n' '#!/bin/bash' 'exec "$HOME/.local/bin/omarchy-ambient-select" "$@"' >"$b/plugin/v$version/bin/select"
-chmod 755 "$b/plugin/v$version/bin/select" "$b/plugin/v$version/bin/list.sh"
+printf '%s\n' '#!/bin/bash' 'exec "${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-ambient/selector/ttfx-ambient-preview" "$@"' >"$b/plugin/v$version/bin/preview-daemon"
+chmod 755 "$b/plugin/v$version/bin/select" "$b/plugin/v$version/bin/list.sh" "$b/plugin/v$version/bin/preview-daemon"
 # The native preview painter is optional: without it the carousel uses Canvas.
 if [[ -f $root/build/native/libambientcells.so ]]; then
   mkdir -p "$b/plugin/v$version/native/AmbientCells"

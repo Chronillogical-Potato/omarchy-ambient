@@ -42,7 +42,6 @@ Item {
   // initial open uses the blanking path.
   property bool silentListReload: false
   property int parallaxResolution: 2
-  property int audioResolution: 3
 
   // live ascii/audio effect previews — one daemon serves every visible slice
   property var fxCells: ({})
@@ -107,6 +106,10 @@ Item {
   // The daemon's output read natively: frames reach the native view without
   // a line parser and a JavaScript call each. Without the module, fxDaemon runs.
   property var fxStream: null
+  property bool useFallbackDaemon: false
+  readonly property var fxStreamCommand: useFallbackDaemon
+    ? [root.scriptPath("bin/select"), "--preview-daemon"]
+    : [root.scriptPath("bin/preview-daemon"), "--preview-daemon", "--ambient-preview"]
   readonly property bool fxRunning: fxStream ? fxStream.running : fxDaemon.running
   readonly property int fxProcessId: fxStream ? fxStream.processId : fxDaemon.processId
   function fxWrite(text) { if (fxStream) fxStream.write(text); else fxDaemon.write(text) }
@@ -118,10 +121,16 @@ Item {
     try {
       var stream = Qt.createQmlObject('import QtQuick; import "' + Qt.resolvedUrl("native/AmbientCells")
         + '" as Native; Native.PreviewStream {}', root, "ambient-stream")
-      stream.command = fxDaemon.command
+      stream.command = Qt.binding(function() { return root.fxStreamCommand })
       stream.sink = Qt.binding(function() { return root.nativeSink ? root.nativeSink.nativeView : null })
       stream.sinkEffect = Qt.binding(function() { return root.nativeSink ? root.nativeSink.fxName : "" })
       stream.runningChanged.connect(function() { root.fxStreamRunning(stream.running) })
+      stream.startFailed.connect(function() {
+        if (!root.useFallbackDaemon) {
+          root.useFallbackDaemon = true
+          stream.running = Qt.binding(function() { return root.fxWanted })
+        }
+      })
       stream.line.connect(root.fxLine)
       stream.frame.connect(root.fxFrame)
       root.fxStream = stream
@@ -129,6 +138,17 @@ Item {
     } catch (error) {
       root.fxStream = null
     }
+  }
+  Component.onDestruction: {
+    if (root.fxStream) {
+      root.fxStream.running = false
+      root.fxStream.sink = null
+    }
+    if (root.liveNative) {
+      root.liveNative.destroy()
+      root.liveNative = null
+    }
+    root.activePreviewCanvas = null
   }
   function sharedNativeView() {
     if (root.liveNative || root.nativePreviewUnavailable) return root.liveNative
@@ -148,8 +168,20 @@ Item {
     }
     return root.liveNative
   }
+  readonly property var _cellAlphaSet: ({
+    "matrix-reactive": true, "eye-reactive": true, "tunnel-reactive": true,
+    "neon-city": true, "vector-highway": true, "circuit-run": true, "sunset-drive": true,
+    "live-terminal": true, "data-globe": true, "aquarium": true, "jellyfish": true,
+    "cockpit": true, "sand-clock": true, "sand-clock-chladni": true, "sand-clock-dunes": true,
+    "sand-clock-galaxy": true, "sand-clock-ferrofluid": true, "sand-clock-excavation": true,
+    "sand-clock-zen": true, "sand-clock-foundry": true, "sand-clock-swarm": true,
+    "sand-clock-shore": true, "sand-clock-glass": true, "sand-clock-dust-devil": true,
+    "sand-clock-spectrum": true, "sand-clock-mandala": true, "event-horizon": true,
+    "supernova": true, "solar-system": true, "abyss": true, "load-canyon": true,
+    "neon-avenue": true, "packet-grid": true, "silicon": true
+  })
   function cellAlpha(name) {
-    return (name==="matrix-reactive"||name==="eye-reactive"||name==="tunnel-reactive"||["neon-city","vector-highway","circuit-run","sunset-drive","live-terminal","data-globe","aquarium","jellyfish","cockpit","sand-clock","sand-clock-chladni","sand-clock-dunes","sand-clock-galaxy","sand-clock-ferrofluid","sand-clock-excavation","sand-clock-zen","sand-clock-foundry","sand-clock-swarm","sand-clock-shore","sand-clock-glass","sand-clock-dust-devil","sand-clock-spectrum","sand-clock-mandala","event-horizon","supernova","solar-system","abyss","load-canyon","neon-avenue","packet-grid","silicon"].indexOf(name)>=0)?1:0.78+Math.min(1,root.fxVolume*3)*0.22
+    return root._cellAlphaSet[name] ? 1 : 0.78 + Math.min(1, root.fxVolume * 3) * 0.22
   }
   // What the open carousel really costs: this shell and the preview daemon, as
   // a share of one core. Where /proc can be read this picks the level; paint
@@ -169,12 +201,19 @@ Item {
   function samplePreviewCpu() {
     shellStat.reload()
     var ticks = statTicks(shellStat.text())
-    daemonChildren.reload()
-    var children = String(daemonChildren.text() || "").trim().split(" ").filter(function(pid) { return pid !== "" })
-    for (var i = 0; i < children.length; i++) {
-      daemonStat.path = "/proc/" + children[i] + "/stat"
+    if (root.fxProcessId > 0) {
+      daemonStat.path = "/proc/" + root.fxProcessId + "/stat"
       daemonStat.reload()
-      ticks += statTicks(daemonStat.text())
+      var selfTicks = statTicks(daemonStat.text())
+      if (!isNaN(selfTicks)) ticks += selfTicks
+      daemonChildren.reload()
+      var children = String(daemonChildren.text() || "").trim().split(" ").filter(function(pid) { return pid !== "" })
+      for (var i = 0; i < children.length; i++) {
+        daemonStat.path = "/proc/" + children[i] + "/stat"
+        daemonStat.reload()
+        var childTicks = statTicks(daemonStat.text())
+        if (!isNaN(childTicks)) ticks += childTicks
+      }
     }
     var now = Date.now(), last = root.previewCpuLast
     root.previewCpuLast = {at: now, ticks: ticks}
@@ -325,6 +364,14 @@ Item {
     root.categoryIndex = 0
     root.collapsing = false
     root.pendingCategory = -1
+    root.nativeSink = null
+    if (root.liveNative) {
+      root.liveNative.destroy()
+      root.liveNative = null
+    }
+    root.activePreviewCanvas = null
+    root.liveNativeRect = Qt.rect(0, 0, 0, 0)
+    root.tuningOverrides = ({})
   }
 
   function scriptPath(name) {
@@ -369,6 +416,7 @@ Item {
   property int resolutionSteps: 0
   property string resolutionItem: ""
   property bool resolutionChanged: false
+  property var tuningOverrides: ({})
   readonly property int minFps: 20
   readonly property int maxFps: 240
   readonly property int fpsStep: 10
@@ -397,6 +445,7 @@ Item {
     if (next === root.resolutionSteps) return
     root.resolutionSteps=next
     root.resolutionItem=item.path
+    root.tuningOverrides[item.path]={ resSteps: root.resolutionSteps, fpsLimit: root.fpsLimit }
     resolutionApplyTimer.restart()
   }
   function stepFpsLimit(delta) {
@@ -410,6 +459,7 @@ Item {
     if (next === root.fpsLimit) return
     root.fpsLimit=next
     root.resolutionItem=item.path
+    root.tuningOverrides[item.path]={ resSteps: root.resolutionSteps, fpsLimit: root.fpsLimit }
     resolutionApplyTimer.restart()
   }
   function sendTuning() {
@@ -429,6 +479,21 @@ Item {
     root.learnedFps=0
     root.learnedDensity=0
     if (!root.tunable(item)) return
+    const ov=root.tuningOverrides[item.path]
+    if (ov) {
+      root.resolutionSteps=ov.resSteps
+      root.fpsLimit=ov.fpsLimit
+      root.learnedFps=item.learnedFps || 0
+      root.learnedDensity=item.learnedDensity || 0
+      return
+    }
+    if (item.hasTuning) {
+      root.resolutionSteps=item.resSteps
+      root.fpsLimit=item.fpsLimit
+      root.learnedFps=item.learnedFps
+      root.learnedDensity=item.learnedDensity
+      return
+    }
     resolutionRead.command=[root.scriptPath("bin/select"),"--tune-get",item.path]
     resolutionRead.running=true
   }
@@ -440,6 +505,7 @@ Item {
     resolutionApplyTimer.stop()
     if (root.resolutionChanged) Quickshell.execDetached([root.scriptPath("bin/select"),"--tune-revert"])
     root.resolutionChanged=false
+    root.tuningOverrides=({})
     root.opened=false
   }
   function applyCurrent() {
@@ -683,18 +749,6 @@ Item {
   }
 
   Process {
-    id: readAudioResolutionProc
-    command: ["cat", root.home + "/.local/state/omarchy/audio-background/state.json"]
-    running: root.opened && root.audioActive()
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var m = /"resolution":\s*(\d+)/.exec(this.text)
-        if (m) root.audioResolution = Math.max(1, Math.min(8, parseInt(m[1]) || 3))
-      }
-    }
-  }
-
-  Process {
     id: readAmigaLoopProc
     command: ["cat", root.home + "/.local/state/omarchy/amiga/loop"]
     running: root.opened && root.amigaActive()
@@ -724,11 +778,20 @@ Item {
         const items = []
         for (const line of lines) {
           const parts = line.split("\t")
-          if (parts.length >= 4) items.push({
-            type: parts[0], path: parts[1], name: parts[2],
-            preview: parts[3], media: parts[4] || "",
-            applied: parts[5] || ""
-          })
+          if (parts.length >= 4) {
+            const hasTuning = parts.length >= 10
+            const parsedFps = hasTuning ? parseInt(parts[7]) : NaN
+            items.push({
+              type: parts[0], path: parts[1], name: parts[2],
+              preview: parts[3], media: parts[4] || "",
+              applied: parts[5] || "",
+              hasTuning: hasTuning,
+              resSteps: hasTuning ? (parseInt(parts[6]) || 0) : 0,
+              fpsLimit: hasTuning && !isNaN(parsedFps) ? parsedFps : root.autoFps,
+              learnedFps: hasTuning ? (parseInt(parts[8]) || 0) : 0,
+              learnedDensity: hasTuning ? (parseInt(parts[9]) || 0) : 0
+            })
+          }
         }
         root.currentItems = items
         root.itemsLoaded = true
@@ -765,10 +828,10 @@ Item {
 
   FolderListModel {
     id: dirWatcher
-    folder: "file://" + root.watchDir
+    folder: root.opened ? "file://" + root.watchDir : ""
     showDirs: true
     showFiles: true
-    onCountChanged: dirRefreshTimer.restart()
+    onCountChanged: if (root.opened) dirRefreshTimer.restart()
   }
 
   Timer {
@@ -968,10 +1031,10 @@ Item {
                   onSelectedChanged: if (selected) root.selectedSlice = slice
                   Component.onCompleted: if (selected) root.selectedSlice = slice
                   Component.onDestruction: if (root.selectedSlice === slice) root.selectedSlice = null
-                  readonly property bool nearby: Math.abs(relativeIndex) <= 16
+                  readonly property bool nearby: Math.abs(relativeIndex) <= 7
                   readonly property bool liveMedia: !!slice.itemData && slice.itemData.media !== ""
                   property bool sourceActivated: nearby
-                  onNearbyChanged: if (nearby) sourceActivated = true
+                  onNearbyChanged: sourceActivated = nearby
 
                   visible: nearby
                   x: selected ? catCarousel.previewX : (relativeIndex < 0
@@ -1035,225 +1098,245 @@ Item {
                         return root.fileUrl(slice.itemData.preview)
                       }
                       fillMode: Image.PreserveAspectCrop
-                      asynchronous: false
-                      cache: true
+                      asynchronous: !slice.selected
+                      cache: false
+                      sourceSize: Qt.size(root.expandedWidth, root.expandedHeight)
                       smooth: true
                     }
 
                     // live video / animated playback, slightly oversized so the
                     // skew mask clips it and the real stroke draws on top.
-                    // Only the slices that fit on screen play (expanded ± 3):
-                    // each live MediaPlayer spins up a GStreamer pipeline, and
-                    // 33 at once made the grid take many seconds to appear.
-                    // Off-screen slices keep their static poster.
-                    VideoOutput {
-                      id: liveOut
-                      visible: Math.abs(slice.relativeIndex) <= 3 && !!slice.itemData && slice.itemData.media !== "" && slice.itemData.type !== "audio"
+                    // Only the slices that fit on screen instantiate a
+                    // MediaPlayer/VideoOutput (expanded ± 3): off-screen and
+                    // audio slices allocate zero GStreamer pipelines.
+                    Loader {
+                      id: liveOutLoader
+                      active: Math.abs(slice.relativeIndex) <= 3 && slice.liveMedia && !!slice.itemData && slice.itemData.type !== "audio"
                       x: -8; y: -8
                       width: parent.width + 16
                       height: parent.height + 16
-                      // explicit skew mask on the video layer itself — some
-                      // graphics backends composite video ABOVE the parent's
-                      // masked layer, which would draw a rectangle over the
-                      // slice shape
-                      layer.enabled: slice.visible
-                      layer.smooth: false
-                      layer.effect: MultiEffect {
-                        maskEnabled: true
-                        maskSource: maskShape
-                        maskThresholdMin: 0.3
-                        maskSpreadAtMin: 0.3
-                      }
+                      sourceComponent: VideoOutput {
+                        id: liveOut
+                        anchors.fill: parent
+                        // explicit skew mask on the video layer itself — some
+                        // graphics backends composite video ABOVE the parent's
+                        // masked layer, which would draw a rectangle over the
+                        // slice shape
+                        layer.enabled: true
+                        layer.smooth: false
+                        layer.effect: MultiEffect {
+                          maskEnabled: true
+                          maskSource: maskShape
+                          maskThresholdMin: 0.3
+                          maskSpreadAtMin: 0.3
+                        }
 
-                      onVisibleChanged: if (!visible) slicePlayer.stop()
+                        Component.onDestruction: slicePlayer.stop()
 
-                      MediaPlayer {
-                        id: slicePlayer
-                        loops: MediaPlayer.Infinite
-                        videoOutput: liveOut
-                        // Previews are silent: do not create an audio device.
-                        // Even a zero-volume AudioOutput synchronously probes
-                        // PipeWire and can stall the whole shell if it hangs.
-                        activeAudioTrack: -1
-                        // Qt reselects track 0 as the source finishes loading.
-                        onMediaStatusChanged: if (mediaStatus === MediaPlayer.LoadedMedia) activeAudioTrack = -1
-                        source: (liveOut.visible && slice.itemData)
-                          ? root.fileUrl(slice.itemData.media) : ""
-                        onSourceChanged: if (source.toString() !== "") play()
+                        MediaPlayer {
+                          id: slicePlayer
+                          loops: MediaPlayer.Infinite
+                          videoOutput: liveOut
+                          // Previews are silent: do not create an audio device.
+                          // Even a zero-volume AudioOutput synchronously probes
+                          // PipeWire and can stall the whole shell if it hangs.
+                          activeAudioTrack: -1
+                          // Qt reselects track 0 as the source finishes loading.
+                          onMediaStatusChanged: if (mediaStatus === MediaPlayer.LoadedMedia) activeAudioTrack = -1
+                          source: slice.itemData ? root.fileUrl(slice.itemData.media) : ""
+                          onSourceChanged: if (source.toString() !== "") play()
+                          Component.onCompleted: if (source.toString() !== "") play()
+                        }
                       }
                     }
 
-                    // LIVE ascii/audio effect: real wrapper process per slice
-                    // (audio-reactive), streamed from the fxlive daemon and
-                    // drawn on a Canvas sized to the slice's own grid.
-                    Item {
-                      id: fxLive
-                      // only the expanded slice animates live — collapsed neighbors show the
-                      // static poster (last frame) below
-                      visible: !!slice.itemData && slice.itemData.type === "audio" && slice.selected
+                    // LIVE ascii/audio effect: instantiated ONLY on the
+                    // selected audio slice so unselected neighbors hold zero
+                    // fxTick handlers or fallback Canvas objects.
+                    Loader {
+                      id: fxLiveLoader
+                      active: slice.selected && !!slice.itemData && slice.itemData.type === "audio"
                       anchors.fill: parent
-
-                      // single shared grid — every slice for the same effect
-                      // consumes one session, so resizing per-slice would
-                      // desync the collapsed copies. A level names the columns
-                      // it aims for; the expanded slice's size gives the grid
-                      // that covers it in whole cells.
-                      readonly property var fxLevel: root.previewLevels[root.previewLevel]
-                      readonly property real fxDpr: Screen.devicePixelRatio
-                      readonly property var fxGrid: PreviewGrid.cover(root.expandedWidth, root.expandedHeight, fxLevel.cols, fxDpr)
-                      readonly property int fxCols: fxGrid.cols
-                      readonly property int fxRows: fxGrid.rows
-                      readonly property string fxSession: fxCols + "x" + fxRows + "@" + fxLevel.fps
-                      property bool subbed: false
-                      property string subbedFx: ""
-                      property string lastCells: ""
-                      property double lastFrameAt: 0
-                      property string fxName: (slice.itemData && slice.itemData.path) || ""
-
-                      onFxNameChanged: {
-                        if (subbed && subbedFx) { root.fxUnsub(subbedFx); subbed = false; subbedFx = "" }
-                        lastCells = ""
-                        fxSync()
-                      }
-                      onFxSessionChanged: {
-                        if (subbed && subbedFx) { root.fxUnsub(subbedFx); subbed = false; subbedFx = "" }
-                        lastCells = ""
-                        fxSync()
-                      }
-                      onVisibleChanged: {
-                        if (visible && nativeView) root.nativeSink = fxLive
-                        else if (!visible && root.nativeSink === fxLive) root.nativeSink = null
-                        root.fxVisCount += visible ? 1 : -1
-                        if (!visible) lastCells = ""
-                        fxSync()
-                      }
-
-                      property var nativeView: null
-                      function loadNativeView() {
-                        if (nativeView || root.nativePreviewUnavailable) return
-                        nativeView = root.sharedNativeView()
-                        if (nativeView && fxLive.visible) root.nativeSink = fxLive
-                      }
-                      function frameTaken() {
-                        lastFrameAt = Date.now()
-                        lastCells = "native"
-                        prepareNative()
-                      }
-                      function takeLine(line) {
-                        lastFrameAt = Date.now()
-                        lastCells = "native"
-                        prepareNative()
-                        nativeView.setFrameLine(line)
-                      }
-                      function prepareNative() {
-                        var origin = fxLive.mapToItem(null, 0, 0)
-                        var rect = Qt.rect(Math.round(origin.x), Math.round(origin.y), Math.round(width), Math.round(height))
-                        if (rect.x !== root.liveNativeRect.x || rect.y !== root.liveNativeRect.y
-                            || rect.width !== root.liveNativeRect.width || rect.height !== root.liveNativeRect.height)
-                          root.liveNativeRect = rect
-                        var dpr = fxCanvas.previewDpr
-                        var grid = PreviewGrid.metrics(rect.width, rect.height, fxCols, fxRows, dpr, rect.x, rect.y)
-                        root.activePreviewCanvas = nativeView
-                        if (root.pixelGrid.cw !== grid.pixelWidth || root.pixelGrid.ch !== grid.pixelHeight || root.pixelGrid.dpr !== dpr)
-                          root.pixelGrid = {cw:grid.pixelWidth,ch:grid.pixelHeight,dpr:dpr,cols:fxCols,rows:fxRows}
-                        nativeView.metrics = grid
-                        nativeView.cellOpacity = root.cellAlpha(fxName)
-                      }
-                      function showNative(cells) {
-                        prepareNative()
-                        nativeView.cells = cells
-                      }
-
-                      function fxSync() {
-                        if (visible) loadNativeView()
-                        if (visible && root.fxDaemonUp && fxName) {
-                          if (!subbed) {
-                            root.fxSub(fxName, fxCols, fxRows, fxLevel.fps, !!nativeView)
-                            subbed = true
-                            subbedFx = fxName
-                          }
-                        } else if (subbed && subbedFx) {
-                          root.fxUnsub(subbedFx)
-                          subbed = false
-                          subbedFx = ""
-                        }
-                      }
-
-                      Component.onCompleted: fxSync()
-                      Component.onDestruction: {
-                        if (root.nativeSink === fxLive) root.nativeSink = null
-                        if (subbed && subbedFx) root.fxUnsub(subbedFx)
-                      }
-
-                      Connections {
-                        target: root
-                        function onFxTickChanged() {
-                          // watchdog: a live slice that stopped receiving
-                          // frames lost its daemon session — re-subscribe
-                          if (fxLive.subbed && fxLive.visible && Date.now() - fxLive.lastFrameAt > 2000) {
-                            root.fxUnsub(fxLive.subbedFx)
-                            fxLive.subbed = false
-                            fxLive.subbedFx = ""
-                            fxLive.fxSync()
-                          } else {
-                            fxLive.fxSync()
-                          }
-                        }
-                        function onFxCellsChanged() {
-                          if (!fxLive.visible) return
-                          var d = root.fxCells[fxLive.fxName]
-                          if (d === fxLive.lastCells) return
-                          fxLive.lastCells = d || ""
-                          fxLive.lastFrameAt = Date.now()
-                          if (fxLive.nativeView) fxLive.showNative(fxLive.lastCells)
-                          else fxCanvas.requestPaint()
-                        }
-                      }
-
-                      Canvas {
-                        id: fxCanvas
-                        visible: !fxLive.nativeView
-                        smooth: false
-                        antialiasing: false
-                        property real previewDpr: Screen.devicePixelRatio
+                      sourceComponent: Item {
+                        id: fxLive
                         anchors.fill: parent
-                        onPaint: {
-                          root.paintWindow += 1
-                          var ctx = getContext("2d")
-                          ctx.reset()
-                          ctx.fillStyle = "#07070d"
-                          ctx.fillRect(0, 0, width, height)
-                          var data = fxLive.lastCells
-                          if (!data) return
-                          var paintBegan = Date.now()
-                          var cols = fxLive.fxCols, rows = fxLive.fxRows
-                          // draw the grid slightly smaller than the box (same
-                          // cell count, more breathing room around the band).
-                          // Keep it close to 1.0: glyph size derives from the
-                          // cell size, so aggressive scaling kills legibility.
-                          var origin=fxCanvas.mapToItem(null,0,0)
-                          var grid=PreviewGrid.metrics(width,height,cols,rows,previewDpr,origin.x,origin.y)
-                          var cw=grid.cw,chh=grid.ch,x0=grid.x,y0=grid.y
-                          root.activePreviewCanvas=fxCanvas
-                          if(root.pixelGrid.cw!==grid.pixelWidth || root.pixelGrid.ch!==grid.pixelHeight || root.pixelGrid.dpr!==previewDpr)
-                            root.pixelGrid={cw:grid.pixelWidth,ch:grid.pixelHeight,dpr:previewDpr,cols:cols,rows:rows}
-                          ctx.imageSmoothingEnabled=false
-                          ctx.font="bold "+grid.font+"px monospace"
-                          ctx.textBaseline = "alphabetic"
-                          ctx.globalAlpha=root.cellAlpha(fxLive.fxName)
-                          var cells = data.split(";"), style = ""
-                          for (var i = 0; i < cells.length; i++) {
-                            var p = cells[i].split(",")
-                            if (p.length < 4) continue
-                            if (p[3] !== style) ctx.fillStyle = style = p[3]
-                            // Bars are most of a neon scene: a rectangle costs far less than a glyph.
-                            if(p[2]==="█")ctx.fillRect(x0+parseInt(p[0])*cw,y0+parseInt(p[1])*chh,cw,chh)
-                            else if(p[2]==="▬")ctx.fillRect(x0+parseInt(p[0])*cw,y0+(parseInt(p[1])+0.36)*chh,cw,chh*0.28)
-                            else if(p[2]==="▌")ctx.fillRect(x0+parseInt(p[0])*cw,y0+parseInt(p[1])*chh,cw*0.5,chh)
-                            else if(p[2]==="▪")ctx.fillRect(x0+(parseInt(p[0])+0.3)*cw,y0+(parseInt(p[1])+0.38)*chh,cw*0.4,chh*0.24)
-                            else ctx.fillText(p[2], x0 + parseInt(p[0]) * cw, y0 + (parseInt(p[1]) + 0.82) * chh)
+
+                        // single shared grid — every slice for the same effect
+                        // consumes one session, so resizing per-slice would
+                        // desync the collapsed copies. A level names the columns
+                        // it aims for; the expanded slice's size gives the grid
+                        // that covers it in whole cells.
+                        readonly property var fxLevel: root.previewLevels[root.previewLevel]
+                        readonly property real fxDpr: Screen.devicePixelRatio
+                        readonly property var fxGrid: PreviewGrid.cover(root.expandedWidth, root.expandedHeight, fxLevel.cols, fxDpr)
+                        readonly property int fxCols: fxGrid.cols
+                        readonly property int fxRows: fxGrid.rows
+                        readonly property string fxSession: fxCols + "x" + fxRows + "@" + fxLevel.fps
+                        property bool subbed: false
+                        property string subbedFx: ""
+                        property string lastCells: ""
+                        property double lastFrameAt: 0
+                        property string fxName: (slice.itemData && slice.itemData.path) || ""
+
+                        onFxNameChanged: {
+                          if (subbed && subbedFx) { root.fxUnsub(subbedFx); subbed = false; subbedFx = "" }
+                          lastCells = ""
+                          fxSync()
+                        }
+                        onFxSessionChanged: {
+                          if (subbed && subbedFx) { root.fxUnsub(subbedFx); subbed = false; subbedFx = "" }
+                          lastCells = ""
+                          fxSync()
+                        }
+
+                        property var nativeView: null
+                        property string _nativeMetricsKey: ""
+                        function loadNativeView() {
+                          if (nativeView || root.nativePreviewUnavailable) return
+                          nativeView = root.sharedNativeView()
+                          _nativeMetricsKey = ""
+                          if (nativeView) root.nativeSink = fxLive
+                        }
+                        function frameTaken() {
+                          lastFrameAt = Date.now()
+                          lastCells = "native"
+                          prepareNative()
+                        }
+                        function takeLine(line) {
+                          lastFrameAt = Date.now()
+                          lastCells = "native"
+                          prepareNative()
+                          nativeView.setFrameLine(line)
+                        }
+                        function prepareNative() {
+                          var origin = fxLive.mapToItem(null, 0, 0)
+                          var rx = Math.round(origin.x), ry = Math.round(origin.y)
+                          var rw = Math.round(width), rh = Math.round(height)
+                          if (rx !== root.liveNativeRect.x || ry !== root.liveNativeRect.y
+                              || rw !== root.liveNativeRect.width || rh !== root.liveNativeRect.height)
+                            root.liveNativeRect = Qt.rect(rx, ry, rw, rh)
+                          var dpr = fxLive.fxDpr
+                          if (root.activePreviewCanvas !== nativeView)
+                            root.activePreviewCanvas = nativeView
+                          var key = rx + "," + ry + "," + rw + "," + rh + "," + fxCols + "," + fxRows + "," + dpr
+                          if (key !== _nativeMetricsKey) {
+                            _nativeMetricsKey = key
+                            var grid = PreviewGrid.metrics(rw, rh, fxCols, fxRows, dpr, rx, ry)
+                            if (root.pixelGrid.cw !== grid.pixelWidth || root.pixelGrid.ch !== grid.pixelHeight || root.pixelGrid.dpr !== dpr)
+                              root.pixelGrid = {cw:grid.pixelWidth,ch:grid.pixelHeight,dpr:dpr,cols:fxCols,rows:fxRows}
+                            nativeView.metrics = grid
                           }
-                          root.notePreviewPaint(Date.now() - paintBegan)
+                          var alpha = root.cellAlpha(fxName)
+                          if (nativeView.cellOpacity !== alpha)
+                            nativeView.cellOpacity = alpha
+                        }
+                        function showNative(cells) {
+                          prepareNative()
+                          nativeView.cells = cells
+                        }
+
+                        function fxSync() {
+                          loadNativeView()
+                          if (root.fxDaemonUp && fxName) {
+                            if (!subbed) {
+                              root.fxSub(fxName, fxCols, fxRows, fxLevel.fps, !!nativeView)
+                              subbed = true
+                              subbedFx = fxName
+                            }
+                          } else if (subbed && subbedFx) {
+                            root.fxUnsub(subbedFx)
+                            subbed = false
+                            subbedFx = ""
+                          }
+                        }
+
+                        Component.onCompleted: {
+                          root.fxVisCount += 1
+                          fxSync()
+                        }
+                        Component.onDestruction: {
+                          root.fxVisCount -= 1
+                          if (root.nativeSink === fxLive) root.nativeSink = null
+                          if (subbed && subbedFx) root.fxUnsub(subbedFx)
+                        }
+
+                        Connections {
+                          target: root
+                          function onFxDaemonUpChanged() {
+                            fxLive.fxSync()
+                          }
+                          function onFxTickChanged() {
+                            // watchdog: a live slice that stopped receiving
+                            // frames lost its daemon session — re-subscribe
+                            if (fxLive.subbed && Date.now() - fxLive.lastFrameAt > 2000) {
+                              root.fxUnsub(fxLive.subbedFx)
+                              fxLive.subbed = false
+                              fxLive.subbedFx = ""
+                              fxLive.fxSync()
+                            } else {
+                              fxLive.fxSync()
+                            }
+                          }
+                          function onFxCellsChanged() {
+                            var d = root.fxCells[fxLive.fxName]
+                            if (d === fxLive.lastCells) return
+                            fxLive.lastCells = d || ""
+                            fxLive.lastFrameAt = Date.now()
+                            if (fxLive.nativeView) fxLive.showNative(fxLive.lastCells)
+                            else if (fxCanvasLoader.item) fxCanvasLoader.item.requestPaint()
+                          }
+                        }
+
+                        Loader {
+                          id: fxCanvasLoader
+                          active: root.nativePreviewUnavailable
+                          anchors.fill: parent
+                          sourceComponent: Canvas {
+                            id: fxCanvas
+                            smooth: false
+                            antialiasing: false
+                            property real previewDpr: Screen.devicePixelRatio
+                            anchors.fill: parent
+                            Component.onCompleted: if (fxLive.lastCells) requestPaint()
+                            onPaint: {
+                              root.paintWindow += 1
+                              var ctx = getContext("2d")
+                              ctx.reset()
+                              ctx.fillStyle = "#07070d"
+                              ctx.fillRect(0, 0, width, height)
+                              var data = fxLive.lastCells
+                              if (!data) return
+                              var paintBegan = Date.now()
+                              var cols = fxLive.fxCols, rows = fxLive.fxRows
+                              // draw the grid slightly smaller than the box (same
+                              // cell count, more breathing room around the band).
+                              // Keep it close to 1.0: glyph size derives from the
+                              // cell size, so aggressive scaling kills legibility.
+                              var origin=fxCanvas.mapToItem(null,0,0)
+                              var grid=PreviewGrid.metrics(width,height,cols,rows,previewDpr,origin.x,origin.y)
+                              var cw=grid.cw,chh=grid.ch,x0=grid.x,y0=grid.y
+                              root.activePreviewCanvas=fxCanvas
+                              if(root.pixelGrid.cw!==grid.pixelWidth || root.pixelGrid.ch!==grid.pixelHeight || root.pixelGrid.dpr!==previewDpr)
+                                root.pixelGrid={cw:grid.pixelWidth,ch:grid.pixelHeight,dpr:previewDpr,cols:cols,rows:rows}
+                              ctx.imageSmoothingEnabled=false
+                              ctx.font="bold "+grid.font+"px monospace"
+                              ctx.textBaseline = "alphabetic"
+                              ctx.globalAlpha=root.cellAlpha(fxLive.fxName)
+                              var cells = data.split(";"), style = ""
+                              for (var i = 0; i < cells.length; i++) {
+                                var p = cells[i].split(",")
+                                if (p.length < 4) continue
+                                if (p[3] !== style) ctx.fillStyle = style = p[3]
+                                // Bars are most of a neon scene: a rectangle costs far less than a glyph.
+                                if(p[2]==="█")ctx.fillRect(x0+parseInt(p[0])*cw,y0+parseInt(p[1])*chh,cw,chh)
+                                else if(p[2]==="▬")ctx.fillRect(x0+parseInt(p[0])*cw,y0+(parseInt(p[1])+0.36)*chh,cw,chh*0.28)
+                                else if(p[2]==="▌")ctx.fillRect(x0+parseInt(p[0])*cw,y0+parseInt(p[1])*chh,cw*0.5,chh)
+                                else if(p[2]==="▪")ctx.fillRect(x0+(parseInt(p[0])+0.3)*cw,y0+(parseInt(p[1])+0.38)*chh,cw*0.4,chh*0.24)
+                                else ctx.fillText(p[2], x0 + parseInt(p[0]) * cw, y0 + (parseInt(p[1]) + 0.82) * chh)
+                              }
+                              root.notePreviewPaint(Date.now() - paintBegan)
+                            }
+                          }
                         }
                       }
                     }

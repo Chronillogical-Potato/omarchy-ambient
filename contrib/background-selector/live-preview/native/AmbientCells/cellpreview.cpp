@@ -25,6 +25,7 @@
 #include <QSGTexture>
 #include <QVariantMap>
 #include <QVector>
+#include <QVector4D>
 #include <QtQml/qqml.h>
 #include <algorithm>
 #include <array>
@@ -32,6 +33,8 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <signal.h>
+#include <unistd.h>
 #include <utility>
 
 // The daemon sends #rrggbb; anything else goes through QColor.
@@ -72,34 +75,39 @@ const QSGGeometry::AttributeSet& cellAttributes() {
     return set;
 }
 
-// Cells blend over what is below; the skew mask keeps the destination where
-// it is set, as QPainter's DestinationIn does.
+// Cells blend over what is below; the slanted clip runs analytically in the
+// fragment shader, eliminating the full-size mask texture and second pass.
 class CellMaterial : public QSGMaterial {
 public:
-    explicit CellMaterial(bool mask) : m_mask(mask) { setFlag(Blending); }
+    CellMaterial() { setFlag(Blending); }
     QSGMaterialType* type() const override {
-        static QSGMaterialType cells, masks;
-        return m_mask ? &masks : &cells;
+        static QSGMaterialType cells;
+        return &cells;
     }
     QSGMaterialShader* createShader(QSGRendererInterface::RenderMode) const override;
     int compare(const QSGMaterial* other) const override {
-        const auto theirs = static_cast<const CellMaterial*>(other)->texture;
-        return texture == theirs ? 0 : (std::less<QSGTexture*>{}(texture, theirs) ? -1 : 1);
+        const auto* theirs = static_cast<const CellMaterial*>(other);
+        if (texture != theirs->texture)
+            return std::less<QSGTexture*>{}(texture, theirs->texture) ? -1 : 1;
+        if (skewParams != theirs->skewParams) {
+            if (skewParams.x() != theirs->skewParams.x()) return skewParams.x() < theirs->skewParams.x() ? -1 : 1;
+            if (skewParams.y() != theirs->skewParams.y()) return skewParams.y() < theirs->skewParams.y() ? -1 : 1;
+            if (skewParams.z() != theirs->skewParams.z()) return skewParams.z() < theirs->skewParams.z() ? -1 : 1;
+            return skewParams.w() < theirs->skewParams.w() ? -1 : 1;
+        }
+        return 0;
     }
     QSGTexture* texture = nullptr;
-
-private:
-    bool m_mask;
+    QVector4D skewParams;
 };
 
 class CellShader : public QSGMaterialShader {
 public:
-    explicit CellShader(bool mask) {
+    CellShader() {
         setShaderFileName(VertexStage, QStringLiteral(":/ambientcells/cells.vert.qsb"));
         setShaderFileName(FragmentStage, QStringLiteral(":/ambientcells/cells.frag.qsb"));
-        if (mask) setFlag(UpdatesGraphicsPipelineState);
     }
-    bool updateUniformData(RenderState& state, QSGMaterial*, QSGMaterial*) override {
+    bool updateUniformData(RenderState& state, QSGMaterial* newMaterial, QSGMaterial* oldMaterial) override {
         QByteArray* buffer = state.uniformData();
         bool changed = false;
         if (state.isMatrixDirty()) {
@@ -112,6 +120,16 @@ public:
             std::memcpy(buffer->data() + 64, &opacity, 4);
             changed = true;
         }
+        const auto* next = static_cast<const CellMaterial*>(newMaterial);
+        const auto* prev = static_cast<const CellMaterial*>(oldMaterial);
+        if (!prev || next->skewParams != prev->skewParams) {
+            const float params[4] = {
+                next->skewParams.x(), next->skewParams.y(),
+                next->skewParams.z(), next->skewParams.w()
+            };
+            std::memcpy(buffer->data() + 80, params, 16);
+            changed = true;
+        }
         return changed;
     }
     void updateSampledImage(RenderState& state, int binding, QSGTexture** texture, QSGMaterial* material, QSGMaterial*) override {
@@ -121,42 +139,29 @@ public:
         own->commitTextureOperations(state.rhi(), state.resourceUpdateBatch());
         *texture = own;
     }
-    bool updateGraphicsPipelineState(RenderState&, GraphicsPipelineState* state, QSGMaterial*, QSGMaterial*) override {
-        state->blendEnable = true;
-        state->srcColor = GraphicsPipelineState::Zero;
-        state->dstColor = GraphicsPipelineState::SrcAlpha;
-        state->separateBlendFactors = false;
-        return true;
-    }
 };
 
-QSGMaterialShader* CellMaterial::createShader(QSGRendererInterface::RenderMode) const { return new CellShader(m_mask); }
+QSGMaterialShader* CellMaterial::createShader(QSGRendererInterface::RenderMode) const { return new CellShader; }
 
 class CellNode : public QSGNode {
 public:
     CellNode() {
-        cells = newGeometryNode(false);
+        cells = newGeometryNode();
         appendChildNode(cells);
-        mask = newGeometryNode(true);
     }
     ~CellNode() override {
-        if (!mask->parent()) delete mask;
         delete atlas;
-        delete maskTexture;
     }
     static void setTexture(QSGGeometryNode* node, QSGTexture* texture) {
         static_cast<CellMaterial*>(node->material())->texture = texture;
         node->markDirty(QSGNode::DirtyMaterial);
     }
     QSGGeometryNode* cells;
-    QSGGeometryNode* mask;
     QSGTexture* atlas = nullptr;
-    QSGTexture* maskTexture = nullptr;
     int atlasVersion = -1;
-    QImage maskImage;
 
 private:
-    static QSGGeometryNode* newGeometryNode(bool mask) {
+    static QSGGeometryNode* newGeometryNode() {
         auto node = new QSGGeometryNode;
         auto geometry = new QSGGeometry(cellAttributes(), 0, 0, QSGGeometry::UnsignedIntType);
         geometry->setDrawingMode(QSGGeometry::DrawTriangles);
@@ -164,7 +169,7 @@ private:
         geometry->setIndexDataPattern(QSGGeometry::StreamPattern);
         node->setGeometry(geometry);
         node->setFlag(QSGNode::OwnsGeometry);
-        node->setMaterial(new CellMaterial(mask));
+        node->setMaterial(new CellMaterial);
         node->setFlag(QSGNode::OwnsMaterial);
         return node;
     }
@@ -230,8 +235,6 @@ class CellPreview : public QQuickItem {
     struct Span { int from, to; };
     struct Line { qreal start, fraction; int sub; Span full, part, dot; };
     QVector<Line> m_columns, m_rows;
-    QImage m_mask;
-    qreal m_maskSkew = 0;
 
 public:
     explicit CellPreview(QQuickItem* parent = nullptr) : QQuickItem(parent) { setFlag(ItemHasContents); }
@@ -679,10 +682,12 @@ private:
     }
 
     void resetAtlas() {
-        m_atlas = QImage(AtlasWidth, 256, QImage::Format_RGBA8888_Premultiplied);
-        m_atlas.fill(Qt::transparent);
+        // 1 byte/pixel Grayscale8 cuts atlas RAM 4x; cells.frag reads .r which
+        // holds coverage identically on both native R8 and RGBA8-uploaded paths.
+        m_atlas = QImage(AtlasWidth, 256, QImage::Format_Grayscale8);
+        m_atlas.fill(0);
         for (int row = 0; row < 4; ++row)
-            std::fill_n(reinterpret_cast<quint32*>(m_atlas.scanLine(row)), 4, 0xffffffffu);
+            std::memset(m_atlas.scanLine(row), 0xff, 4);
         m_shelf = QPoint(5, 0);
         m_shelfHeight = 5;
         for (auto& glyph : m_coverage) glyph.atlas = QPoint(-1, -1);
@@ -698,16 +703,16 @@ private:
         if (m_shelf.y() + size.height() > m_atlas.height()) {
             if (m_atlas.height() * 2 > MaxAtlasHeight) return false;
             QImage taller(AtlasWidth, m_atlas.height() * 2, m_atlas.format());
-            taller.fill(Qt::transparent);
+            taller.fill(0);
             std::memcpy(taller.bits(), m_atlas.constBits(), m_atlas.sizeInBytes());
             m_atlas = taller;
         }
         glyph->atlas = m_shelf;
         for (int row = 0; row < glyph->mask.height(); ++row) {
             const uchar* mask = glyph->mask.constScanLine(row);
-            auto line = reinterpret_cast<quint32*>(m_atlas.scanLine(m_shelf.y() + row)) + m_shelf.x();
+            uchar* line = m_atlas.scanLine(m_shelf.y() + row) + m_shelf.x();
             for (int col = 0; col < glyph->mask.width(); ++col)
-                line[col] = mask[col] ? 0xffffffffu : 0u;
+                line[col] = mask[col] ? 0xffu : 0u;
         }
         m_shelf.rx() += size.width();
         m_shelfHeight = qMax(m_shelfHeight, size.height());
@@ -776,23 +781,17 @@ private:
         fill(node->cells->geometry(), m_vertices);
         node->cells->markDirty(QSGNode::DirtyGeometry);
 
-        const QImage mask = skewMask(dpr);
-        if (mask.isNull()) {
-            if (node->mask->parent()) node->removeChildNode(node->mask);
-        } else {
-            if (node->maskTexture == nullptr || node->maskImage.cacheKey() != mask.cacheKey()) {
-                QSGTexture* old = std::exchange(node->maskTexture, window()->createTextureFromImage(mask));
-                delete old;
-                node->maskTexture->setFiltering(QSGTexture::Nearest);
-                node->maskImage = mask;
-                CellNode::setTexture(node->mask, node->maskTexture);
-            }
-            const float w = float(mask.width() / dpr), h = float(mask.height() / dpr);
-            const QVector<CellVertex> quad = {{0, 0, 0, 0, 255, 255, 255, 255}, {w, 0, 1, 0, 255, 255, 255, 255},
-                                              {0, h, 0, 1, 255, 255, 255, 255}, {w, h, 1, 1, 255, 255, 255, 255}};
-            fill(node->mask->geometry(), quad, 1);
-            node->mask->markDirty(QSGNode::DirtyGeometry);
-            if (!node->mask->parent()) node->appendChildNode(node->mask);
+        const float w = float(width());
+        const float h = float(height());
+        const float k = float(qMin(std::abs(m_skew), width()));
+        const float signedSkew = m_skew < 0 ? -k : k;
+        const float slopeScale = h > 0.0f ? std::sqrt(1.0f + (k / h) * (k / h)) : 1.0f;
+        const float aaHalf = float(0.5 / qMax<qreal>(1.0, dpr)) * slopeScale;
+        const QVector4D skewParams(w, h, signedSkew, aaHalf);
+        auto* material = static_cast<CellMaterial*>(node->cells->material());
+        if (material->skewParams != skewParams) {
+            material->skewParams = skewParams;
+            node->cells->markDirty(QSGNode::DirtyMaterial);
         }
         return node;
     }
@@ -817,12 +816,10 @@ private:
         std::memset(static_cast<void*>(data + quads * 4), 0, (capacity - quads) * 4 * sizeof(CellVertex));
     }
 
-    // Transparent outside the slice's skewed edges; null when it has none.
-    QImage skewMask(qreal dpr) {
+    // Transparent outside the slice's skewed edges; used only by CPU render/save.
+    QImage skewMask(qreal dpr) const {
         if (m_skew == 0) return QImage();
         const QSize physical(qCeil(width() * dpr), qCeil(height() * dpr));
-        if (m_mask.size() == physical && m_mask.devicePixelRatio() == dpr && m_maskSkew == m_skew)
-            return m_mask;
         QImage mask(physical, QImage::Format_ARGB32_Premultiplied);
         mask.setDevicePixelRatio(dpr);
         mask.fill(Qt::transparent);
@@ -837,9 +834,7 @@ private:
             QPointF(width()-left, height()), QPointF(k-left, height())
         });
         painter.end();
-        m_maskSkew = m_skew;
-        m_mask = mask;
-        return m_mask;
+        return mask;
     }
 
     // The frame as an image, for save() and a scene graph without a GPU.
@@ -900,21 +895,38 @@ class PreviewStream : public QObject {
 public:
     explicit PreviewStream(QObject* parent = nullptr) : QObject(parent) {
         m_process.setProcessChannelMode(QProcess::ForwardedErrorChannel);
+        m_process.setChildProcessModifier([] { ::setsid(); });
         connect(&m_process, &QProcess::readyReadStandardOutput, this, &PreviewStream::readLines);
-        connect(&m_process, &QProcess::started, this, [this] { emit processIdChanged(); });
+        connect(&m_process, &QProcess::started, this, [this] {
+            m_childPid = m_process.processId();
+            emit processIdChanged();
+        });
         connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-            if (error == QProcess::FailedToStart && m_running) { m_running = false; emit runningChanged(); }
+            if (error == QProcess::FailedToStart && m_running) {
+                m_running = false;
+                m_restartPending = false;
+                m_childPid = 0;
+                emit runningChanged();
+                emit startFailed();
+            }
         });
         connect(&m_process, &QProcess::finished, this, [this] {
             m_buffer.clear();
+            m_childPid = 0;
             emit processIdChanged();
+            if (m_restartPending && m_running) {
+                m_restartPending = false;
+                if (!m_command.isEmpty()) m_process.start(m_command.first(), m_command.mid(1));
+                return;
+            }
             if (m_running) { m_running = false; emit runningChanged(); }
         });
     }
     ~PreviewStream() override {
-        if (m_process.state() == QProcess::NotRunning) return;
-        m_process.terminate();
-        if (!m_process.waitForFinished(500)) m_process.kill();
+        m_process.disconnect(this);
+        if (m_process.state() == QProcess::NotRunning && m_childPid <= 0) return;
+        m_process.closeWriteChannel();
+        terminateGroup(SIGTERM);
     }
 
     QStringList command() const { return m_command; }
@@ -927,22 +939,27 @@ public:
     void setRunning(bool value) {
         if (value == m_running) return;
         if (value) {
-            // Still ending from a stop a moment ago: let it go first, so its
-            // end is not taken for the new process's.
-            if (m_process.state() != QProcess::NotRunning && !m_process.waitForFinished(1000)) {
-                m_process.kill();
-                m_process.waitForFinished(500);
-            }
             m_running = true;
-            if (!m_command.isEmpty()) m_process.start(m_command.first(), m_command.mid(1));
+            if (m_process.state() != QProcess::NotRunning) {
+                // Still ending from a stop a moment ago: end its process group
+                // non-blockingly and launch as soon as finished() fires.
+                m_restartPending = true;
+                terminateGroup(SIGTERM);
+            } else {
+                m_restartPending = false;
+                if (!m_command.isEmpty()) m_process.start(m_command.first(), m_command.mid(1));
+            }
         } else {
             m_running = false;
-            // The daemon's wrapper owns its process group: give it the chance to end it.
-            if (m_process.state() != QProcess::NotRunning) m_process.terminate();
+            m_restartPending = false;
+            if (m_process.state() != QProcess::NotRunning) {
+                m_process.closeWriteChannel();
+                terminateGroup(SIGTERM);
+            }
         }
         emit runningChanged();
     }
-    int processId() const { return m_process.state() == QProcess::NotRunning ? 0 : int(m_process.processId()); }
+    int processId() const { return m_process.state() == QProcess::NotRunning ? 0 : int(m_childPid ? m_childPid : m_process.processId()); }
     QObject* sink() const { return m_sink; }
     void setSink(QObject* value) {
         if (value == m_sink) return;
@@ -972,8 +989,18 @@ signals:
     void line(const QString& text);
     // The sink took a frame; volume is the one the line carried.
     void frame(double volume);
+    void startFailed();
 
 private:
+    void terminateGroup(int sig) {
+        const qint64 pid = m_childPid ? m_childPid : m_process.processId();
+        if (pid > 0) {
+            ::kill(-pid_t(pid), sig);
+        } else if (m_process.state() != QProcess::NotRunning) {
+            if (sig == SIGKILL) m_process.kill();
+            else m_process.terminate();
+        }
+    }
     void readLines() {
         m_buffer += m_process.readAllStandardOutput();
         qsizetype from = 0;
@@ -1008,6 +1035,8 @@ private:
     QProcess m_process;
     QStringList m_command;
     bool m_running = false;
+    bool m_restartPending = false;
+    qint64 m_childPid = 0;
     QByteArray m_buffer;
     QPointer<CellPreview> m_sink;
     QString m_sinkEffect;

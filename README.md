@@ -42,13 +42,19 @@ in the selected slice, follow the theme's colors, and get the same care:
 - the page and every WebKit process freeze whenever the background can't be
   seen.
 
-Two come with it, Crystal Drift and Signal Field. On a MacBook Pro M2 either
-costs at 30 fps about what an ASCII scene costs at 60.
+Two come with it, Crystal Drift and Signal Field, running at up to 60 fps on AC (`fps=auto`) and resting at 10 fps while you work in application windows.
 
-| | |
-|---|---|
-| ![Crystal Drift](sources/crystal-drift/poster.jpg) | ![Signal Field](sources/signal-field/poster.jpg) |
-| Crystal Drift | Signal Field |
+| | | |
+|---|---|---|
+| ![Crystal Drift](sources/crystal-drift/poster.jpg) | ![Signal Field](sources/signal-field/poster.jpg) | ![Kyoto Nocturne](sources/kyoto-nocturne/poster.jpg) |
+| Crystal Drift *(Three.js)* | Signal Field *(Three.js)* | Kyoto Nocturne *(Native SVG Parallax)* |
+
+### Animated & 2.5D parallax SVG scenes
+
+Drop any layered `.svg` file (or a folder with `scene.svg`) into `~/Wallpapers/Web` — Inkscape and Figma artboards work out of the box. omarchy-ambient inspects it in ~1 ms and routes it automatically:
+
+- **Native GLES 3.0 parallax engine** (`omarchy-ambient-svg`, default for layered SVGs): rasterizes each top-level `<g>` group once inside a short-lived forked `memfd` worker (leaving zero `librsvg`/`cairo` heap in the renderer), adapts colors live from Omarchy's `colors.toml` via OKLab tokens for both dark and light themes, and composites at up to **120 Hz** with cursor gaze parallax, smooth critically damped **Hyprland workspace glide** (`Super+1..5`), seamless `data-scroll-x` mist/clouds, `data-sway` wind bend, `data-spin`, `data-pulse`, and `data-shader="water_ripple"`. On Apple M2 Pro Retina (`3456×2234@120Hz`), **Kyoto Nocturne** runs at **1.4 % CPU**, **34.9 MB PSS** (6.3× less RAM than WebKitGTK), and **0.415 W GPU**.
+- **Automatic WebKitGTK fallback**: SVGs containing `<script>`, SMIL `<animate>`, or CSS `@keyframes` route seamlessly to `web/svg-stage.html`, pausing and stepping animations on `runtime.js`'s capped clock so FPS limits, rest mode, battery mode, and occlusion pause still apply.
 
 [Writing one](docs/creating-sources.md#html-and-threejs-scenes) takes a page;
 a `source.conf` beside it is optional.
@@ -176,19 +182,31 @@ and:
 
 ### Performance & optimization
 
-Measured live on Apple M2 (`3456×2234@120Hz`, scale 2, `event-horizon --fps 120 --resolution auto+4`, `936×279` grid) and NVIDIA RTX 3070 Ti (`omarchy-ttfx-layer 0.5.0` + optional [`omarchy-hyprland-ambient`](docs/hyprland-plugin.md)):
+Measured live on Apple M2 Pro (`3456×2234@120Hz`, scale 2, Asahi AGX) and NVIDIA RTX 3070 Ti (`omarchy-ambient 0.7.3` + `omarchy-ttfx-layer 0.5.1` + optional [`omarchy-hyprland-ambient 0.1.2`](docs/hyprland-plugin.md)):
 
-| Stage | GPU Busy (M2 AGX) | GPU Power | Renderer CPU | `fill` / `damage` | Draw Calls / Frame |
-|---|---|---|---|---|---|
-| `0.4.2` baseline (no plugin) | 48–58 % | 7.37 W | 86–90 % | 1,044 / 1,216 µs | 188 (1.57 M verts) |
-| Wave 1 (3-vert TBDR + occlusion + plugin v1) | 41.1 % | 6.46 W | 55.8 % | 176 / 42 µs | 1–4 (3 verts each) |
-| Wave 2 (**GLES 3.0 Event Horizon** + spatial blur + TBDR) | **30.7 %** (−47 %) | **4.50 W** (−2.9 W) | **12.2 %** (7.4× less) | **86 / 79 µs** | 4 visible strips |
-| Covered (`visible < 5 %` with plugin) | idle | idle | **0.0 %** (`SIGSTOP`) | — | 0 |
+#### Working desktop & idle footprint (`cursor_over_window: true`, tiled windows)
+| Workload | Before (`0.7.2 / 0.5.0 / 0.1.1`) | Now (`0.7.3 / 0.5.1 / 0.1.2`) | Reduction |
+|---|---|---|---|
+| **Native GPU scene** (`sand-clock-glass`, `936×279`) | 44.9 % CPU · 77.9 MB PSS · 3.66 W GPU · Hyprland 10.1 % | **4.0 % CPU · 49.0 MB PSS · 0.71 W GPU · Hyprland 4.4 %** | **−91 % CPU · −37 % PSS · −81 % GPU W** |
+| **WebKitGTK Three.js** (`crystal-drift`) | 16.0 % CPU · 364.5 MB PSS · 1.65 W GPU | **8.5 % CPU · 220.6 MB PSS · 0.59 W GPU** | **−47 % CPU · −40 % PSS · −64 % GPU W** |
+| **Native SVG Parallax** (`kyoto-nocturne`, 120 Hz FULL) | — | **1.4 % CPU · 34.9 MB PSS · 0.415 W GPU** | **6.3× less RAM vs WebKitGTK** |
+| **Quickshell Selector** (closed) | 429.9 MB PSS | **389.5 MB PSS** *(Loader unloaded 400 ms after close)* | **−40.4 MB PSS** |
+| **Covered (`visible < 5 %` with plugin)** | 0.0 % (`SIGSTOP`) | **0.0 % (`SIGSTOP`, 0 Hz plugin timer wakeups)** | **0 wakes/s** |
 
-Works across **Apple Silicon (Asahi AGX)**, **NVIDIA** (`dlopen` NVML), **Intel** (RC6), and **AMD/ATI** (`gpu_busy_percent`):
-- **Event Horizon GPU shader**: traces the accretion disk, gravitational lensing, Doppler beaming and photon ring on the GPU once per visible cell (`8.39 ms → 0.19 ms` CPU at `936×279`, 99.94 % pixel match / 57.7 dB PSNR), falling back automatically to CPU when needed.
-- **Partial occlusion & interaction-aware FPS**: skips CPU/GPU work behind solid windows, rests at 30 fps while the cursor is over an application window (waking immediately on bare desktop), and counts large floating windows even without the plugin.
-- **Compositor damage & spatial blur** (with `omarchy-hyprland-ambient`): clips background damage to visible strips and only recomputes precomputed blur when background changes actually intersect a surface that reads it.
+#### FULL 120 Hz active CPU (`936×279` = 261,144 cells, `TTFX_BG_REST_FPS=0`, Apple M2 Pro)
+| Scene | Before (CPU rasterizer) | Now (GLES 3.0 Pass-1 + `CellPlane`) | Speedup | Visual parity (GPU test) |
+|---|---|---|---|---|
+| **`neon-avenue`** | 118.9 % CPU | **31.7 % CPU** *(110 fps)* | **3.8× less CPU** | 99.87 % cells (±2 LSB), 48.1 dB |
+| **`load-canyon`** | 84.0 % CPU | **25.2 % CPU** *(111 fps)* | **3.3× less CPU** | 99.95 % cells (±2 LSB), 56.7 dB |
+| **`abyss`** | 102.2 % CPU | **54.7 % CPU** *(118 fps)* | **1.9× less CPU** | 99.96 % cells (±2 LSB), 60.7 dB |
+| **`event-horizon`** | 86–90 % CPU *(0.4.2)* | **13.9 % CPU** *(115 fps)* | **6.3× less CPU** | 99.94 % pixels, 57.7 dB |
+| **`sand-clock-glass`** | 111.2 % CPU *(4.11 ms/f)* | **52.5 % settling / 0.065 ms settled** | **63.4× settled** | 100 % bit-exact (60 frames) |
+
+Works across **Apple Silicon (Asahi AGX)**, **NVIDIA** (`dlopen` NVML with Optimus D3cold guard), **Intel** (RC6), and **AMD/ATI** (`gpu_busy_percent`):
+- **GLES 3.0 GPU Pass-1 Cell-Mesh Engine**: offloads `event-horizon`, `load-canyon`, `neon-avenue`, and `abyss` into a portable pre-projected (`clip w = 1`, zero `noperspective`) hardware triangle + fragment pass writing directly into the `cols×rows` cell FBO with `DEPTH_COMPONENT24` invalidated for TBDR GPUs and automatic CPU fallback (`TTFX_BG_SCENE_CPU=1`).
+- **Zero-scatter `CellPlane` handoff & incremental sand shading**: dense scenes swap pre-packed RGBA planes + per-row `u64` digests in O(1) (`fill` `1,273 µs → 39 µs`), `DirectCell` is compacted 40 B → 16 B, and `sand-clock-glass` updates only dirty cells bit-identically.
+- **Native GLES 3.0 SVG Parallax Engine**: forked `memfd` rasterizer + OKLab dark/light theme tokens + `opaque_visible_rects` scissor culling + workspace glide spring (`0 %` CPU when occluded or settled).
+- **Compositor damage & rest-aware blur** (with `omarchy-hyprland-ambient`): clips background damage to visible strips, recomputes blur only where changes touch blur readers, throttles to `blur_fps_rest = 3` while working in windows, and disarms idle timers completely when covered/off/locked.
 
 ## Usage
 

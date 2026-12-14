@@ -10,7 +10,7 @@ const first = (...names) => names.map(name => theme[name]).find(Boolean)
 const background = new THREE.Color(first('background') || '#0b0d14')
 document.body.style.background = background.getStyle()
 
-const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'low-power' })
+const renderer = new THREE.WebGLRenderer({ antialias: false, depth: false, stencil: false, powerPreference: 'low-power' })
 document.body.appendChild(renderer.domElement)
 
 const scene = new THREE.Scene()
@@ -85,7 +85,6 @@ const field = new THREE.Points(
       void main() {
         vec2 c = gl_PointCoord - 0.5;
         float r = dot(c, c);
-        if (r > 0.25) discard;
         float far = smoothstep(6.0, 44.0, distance_);
         vec3 color = mix(low, high, smoothstep(-1.4, 1.9, height)) * (0.55 + 0.45 * smoothstep(-1.0, 2.0, height));
         float glow = smoothstep(0.25, 0.0, r);
@@ -106,11 +105,11 @@ const hit = new THREE.Vector3()
 const lean = new THREE.Vector2()
 const target = new THREE.Vector2()
 let stir = 0
+let pointerDirty = false
 addEventListener('pointermove', event => {
   screen.set(event.clientX / innerWidth * 2 - 1, -(event.clientY / innerHeight * 2 - 1))
   target.copy(screen)
-  ray.setFromCamera(screen, camera)
-  if (ray.ray.intersectPlane(ground, hit)) uniforms.pointer.value.set(hit.x, hit.z)
+  pointerDirty = true
   stir = 1
 })
 
@@ -140,5 +139,11 @@ renderer.setAnimationLoop(now => {
   lean.lerp(target, 1 - Math.exp(-dt * 1.2))
   camera.position.set(Math.sin(time * 0.05) * 2 + lean.x * 1.5, 5.2 + lean.y * 0.8, 11)
   camera.lookAt(0, -0.5, -10)
+  if (pointerDirty) {
+    pointerDirty = false
+    camera.updateMatrixWorld()
+    ray.setFromCamera(screen, camera)
+    if (ray.ray.intersectPlane(ground, hit)) uniforms.pointer.value.set(hit.x, hit.z)
+  }
   renderer.render(scene, camera)
 })

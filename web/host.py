@@ -21,7 +21,9 @@ import json
 import mimetypes
 import os
 import signal
+import socket
 import sys
+import time
 import tomllib
 import urllib.parse
 from pathlib import Path
@@ -36,13 +38,49 @@ if _layer and 'LD_PRELOAD' in os.environ:
     else:
         del os.environ['LD_PRELOAD']
 
+env = os.environ.get
+ROOT = Path(env('OMARCHY_AMBIENT_SOURCE_DIR') or '.').resolve()
+SETTINGS = {k[len('OMARCHY_AMBIENT_SETTING_'):].lower(): v
+            for k, v in os.environ.items() if k.startswith('OMARCHY_AMBIENT_SETTING_')}
+
+
+def _has_wasm(root):
+    try:
+        for _dirpath, _dirnames, filenames in os.walk(root):
+            if any(name.endswith('.wasm') for name in filenames):
+                return True
+    except OSError:
+        return True
+    return False
+
+
 # GTK 3 paints the window with GL every frame: mixing GL frames with its
 # shared-memory ones makes Mesa's explicit sync a protocol error on the layer.
 os.environ.setdefault('GDK_GL', 'always')
+# One Skia GPU painting thread avoids a second Mesa EGL/Skia context (~25-45 MB PSS);
+# one CPU painting thread avoids extra idle worker threads.
+os.environ.setdefault('WEBKIT_SKIA_GPU_PAINTING_THREADS', '1')
+os.environ.setdefault('WEBKIT_SKIA_CPU_PAINTING_THREADS', '1')
 # One garbage collector thread instead of one per core: a scene allocates
 # little, and waking every core for each collection costs more than it saves.
 # Halves the web process's CPU time on a 24-thread machine.
 os.environ.setdefault('JSC_numberOfGCMarkers', '1')
+# Ambient scenes run small loops: disabling upper JIT tiers and capping JSC RAM
+# trims JIT memory and startup CPU with negligible frame cost.
+os.environ.setdefault('JSC_useFTLJIT', '0')
+os.environ.setdefault('JSC_useDFGJIT', '0')
+os.environ.setdefault('JSC_useConcurrentJIT', '0')
+os.environ.setdefault('JSC_useDOMJIT', '0')
+os.environ.setdefault('JSC_useRegExpJIT', '0')
+os.environ.setdefault('JSC_forceRAMSize', '67108864')
+# Local scenes without WebAssembly don't need Wasm or libpas page hoarding;
+# remote URLs keep Gigacage/IsoHeap isolation.
+if not SETTINGS.get('url') and not _has_wasm(ROOT):
+    os.environ.setdefault('JSC_useWasm', '0')
+    os.environ.setdefault('Malloc', '1')
+    os.environ.setdefault('MALLOC_ARENA_MAX', '2')
+if SETTINGS.get('jit') == '0':
+    os.environ.setdefault('JSC_useJIT', '0')
 
 try:
     import gi
@@ -60,14 +98,10 @@ except (ImportError, ValueError) as error:
           file=sys.stderr)
     sys.exit(2)
 
-env = os.environ.get
 HOME = Path.home()
 HERE = Path(__file__).resolve().parent
 LIB = HERE / 'lib'
 SOURCE = env('OMARCHY_AMBIENT_SOURCE') or 'web'
-ROOT = Path(env('OMARCHY_AMBIENT_SOURCE_DIR') or '.').resolve()
-SETTINGS = {k[len('OMARCHY_AMBIENT_SETTING_'):].lower(): v
-            for k, v in os.environ.items() if k.startswith('OMARCHY_AMBIENT_SETTING_')}
 CACHE = Path(env('XDG_CACHE_HOME') or HOME / '.cache')
 LEARNED = CACHE / 'omarchy-ambient' / 'web' / f'{SOURCE}.json'
 # The carousel's F: running scenes show their frame rate while it exists.
@@ -75,14 +109,26 @@ COUNTER = CACHE / 'omarchy-ttfx-layer' / 'show-fps'
 THEME = HOME / '.local/state/omarchy/current/theme/colors.toml'
 POWER_SUPPLIES = Path(env('OMARCHY_AMBIENT_POWER_SUPPLIES') or '/sys/class/power_supply')
 BATTERY_MODE = env('OMARCHY_AMBIENT_ON_BATTERY') or '20fps'
+AUTO_AC_FPS = 60
 BATTERY_FPS = 20
+POWER_SAVER_FPS = 15
+POWER_SAVER_BATTERY_FPS = 10
+REST_AC_FPS = 10
+REST_BATTERY_FPS = 6
+PIXEL_BUDGET_HIGH = 2560 * 1440
+PIXEL_BUDGET_MID = 1920 * 1080
+PIXEL_BUDGET_LOW = 1280 * 720
+PIXEL_BUDGET_DOWN_HYSTERESIS_MS = 500
 PREVIEW_FPS = 30
+LEARNED_DEBOUNCE_SECONDS = 10
+LEARNED_FPS_DELTA = 5
 # Posters the previews leave, for the scenes that bring none.
 POSTERS = CACHE / 'omarchy-ambient' / 'web' / 'posters'
 POSTER_AFTER = 3
 MAX_ERRORS = 20
 
 for kind, extensions in {'text/javascript': ('.js', '.mjs'), 'application/wasm': ('.wasm',),
+                         'image/svg+xml': ('.svg',),
                          'model/gltf-binary': ('.glb',), 'model/gltf+json': ('.gltf',),
                          'image/ktx2': ('.ktx2',), 'text/plain': ('.glsl', '.vert', '.frag', '.wgsl')}.items():
     for extension in extensions:
@@ -177,8 +223,9 @@ def slice_clip(skew):
 
 def own_posters():
     """Where a scene keeps its poster: poster.jpg in its directory, or <id>.jpg
-    beside a loose <id>.html."""
-    stem = SOURCE if ROOT.name != SOURCE and (ROOT / f'{SOURCE}.html').is_file() else 'poster'
+    beside a loose <id>.html or <id>.svg."""
+    is_loose = ROOT.name != SOURCE and ((ROOT / f'{SOURCE}.html').is_file() or (ROOT / f'{SOURCE}.svg').is_file())
+    stem = SOURCE if is_loose else 'poster'
     return [ROOT / f'{stem}{ext}' for ext in ('.jpg', '.png', '.webp')]
 
 
@@ -210,17 +257,60 @@ class Scene:
         self.status = 0
         self.errors = 0
         self.preview = skew is not None
+        self.placement = env('OMARCHY_AMBIENT_PLACEMENT') or 'background'
+        self.output = env('OMARCHY_AMBIENT_OUTPUT') or ''
         self.fps = parse_fps(SETTINGS.get('fps'))
         if self.preview:
             self.fps = min(self.fps, PREVIEW_FPS) if self.fps else PREVIEW_FPS
         self.resolution_setting = (SETTINGS.get('resolution') or 'auto').strip()
         self.learned = read_learned(self.resolution_setting)
         self.learned['resolution'] = self.resolution_setting
+        self._learned_dirty = False
+        self._learned_timer = 0
+        self._learned_written = dict(self.learned)
+        self._learned_written_at = 0.0
         self.watch_battery = BATTERY_MODE == '20fps' and has_charger()
         self.battery = self.watch_battery and on_battery()
+        self.power_saver = False
+        self.power_profiles = None
+        self.cursor_over_window = False
+        self.occluded = False
+        self.visible_pct = 100.0
+        self._budget_down_timer = 0
+        self._hypr_sock = None
+        self._hypr_watch = 0
+        self._hypr_buf = b''
+        self._hypr_debounce = 0
+        self._hypr_query_inflight = False
+        self._hypr_query_pending = False
+        self._init_power_profiles()
+        self._active_pixel_budget = self._target_pixel_budget()
         self.theme = theme_colors()
 
-        context = WebKit2.WebContext.new_ephemeral()
+        def make_pressure(limit_mb):
+            pressure = WebKit2.MemoryPressureSettings.new()
+            pressure.set_memory_limit(limit_mb)
+            # strict threshold must be raised above 0.5 before setting conservative to 0.5.
+            pressure.set_strict_threshold(0.75)
+            pressure.set_conservative_threshold(0.5)
+            pressure.set_kill_threshold(0.0)
+            pressure.set_poll_interval(15.0)
+            return pressure
+
+        try:
+            WebKit2.WebsiteDataManager.set_memory_pressure_settings(make_pressure(48))
+        except (AttributeError, TypeError):
+            pass
+        try:
+            data_manager = WebKit2.WebsiteDataManager.new_ephemeral()
+            web_pressure = make_pressure(192)
+            context = WebKit2.WebContext(
+                website_data_manager=data_manager,
+                memory_pressure_settings=web_pressure,
+                process_swap_on_cross_site_navigation_enabled=False,
+            )
+        except (AttributeError, TypeError):
+            context = WebKit2.WebContext.new_ephemeral()
         context.set_cache_model(WebKit2.CacheModel.DOCUMENT_VIEWER)
         context.register_uri_scheme('ambient', self.serve)
         security = context.get_security_manager()
@@ -257,6 +347,10 @@ class Scene:
             enable_developer_extras=debug,
             enable_write_console_messages_to_stdout=debug,
             enable_page_cache=False,
+            enable_html5_database=False,
+            enable_html5_local_storage=False,
+            enable_webaudio=False,
+            enable_site_specific_quirks=False,
             enable_media_stream=False,
             enable_webrtc=False,
             enable_dns_prefetching=False,
@@ -311,14 +405,21 @@ class Scene:
         self.view.load_uri(self.start_uri)
 
     def config(self):
+        idle_rest = not self.preview and self.placement == 'background'
         return {
             'source': SOURCE,
-            'placement': env('OMARCHY_AMBIENT_PLACEMENT') or 'background',
-            'output': env('OMARCHY_AMBIENT_OUTPUT') or '',
+            'placement': self.placement,
+            'output': self.output,
             'settings': SETTINGS,
             'theme': self.theme,
             'fps': self.effective_fps(),
+            'resting': self.is_resting(),
+            'paused': self.is_occluded(),
+            'restFps': REST_AC_FPS if idle_rest else 0,
+            'restBatteryFps': REST_BATTERY_FPS if idle_rest else 0,
             'onBattery': self.battery,
+            'powerSaver': self.power_saver,
+            'pixelBudget': self.pixel_budget(),
             'batteryMode': BATTERY_MODE,
             'resolution': parse_resolution(self.resolution_setting),
             'learnedLevel': int(self.learned.get('level', 0)) if str(self.learned.get('level', 0)).lstrip('-').isdigit() else 0,
@@ -326,10 +427,68 @@ class Scene:
             'refresh': parse_refresh(env('OMARCHY_AMBIENT_REFRESH')),
         }
 
+    def is_resting(self):
+        return self.cursor_over_window
+
+    def is_occluded(self):
+        return self.occluded
+
+    def _target_pixel_budget(self):
+        if self.visible_pct > 50.0:
+            budget = PIXEL_BUDGET_HIGH
+        elif self.visible_pct > 20.0:
+            budget = PIXEL_BUDGET_MID
+        else:
+            budget = PIXEL_BUDGET_LOW
+        if self.battery or self.power_saver:
+            budget = min(budget, PIXEL_BUDGET_MID)
+        return budget
+
+    def pixel_budget(self):
+        return self._active_pixel_budget
+
+    def _sync_pixel_budget(self, immediate_down=False):
+        target = self._target_pixel_budget()
+        if target > self._active_pixel_budget or (immediate_down and target < self._active_pixel_budget):
+            if self._budget_down_timer:
+                GLib.source_remove(self._budget_down_timer)
+                self._budget_down_timer = 0
+            self._active_pixel_budget = target
+            return True
+        if target == self._active_pixel_budget:
+            if self._budget_down_timer:
+                GLib.source_remove(self._budget_down_timer)
+                self._budget_down_timer = 0
+            return False
+        if not self._budget_down_timer:
+            self._budget_down_timer = GLib.timeout_add(
+                PIXEL_BUDGET_DOWN_HYSTERESIS_MS, self._apply_budget_down)
+        return False
+
+    def _apply_budget_down(self):
+        self._budget_down_timer = 0
+        target = self._target_pixel_budget()
+        if target < self._active_pixel_budget:
+            self._active_pixel_budget = target
+            self.tell(pixelBudget=target)
+        return False
+
     def effective_fps(self):
+        cap = self.fps
+        if not cap and not self.preview:
+            cap = AUTO_AC_FPS
+
+        def limit(rate):
+            nonlocal cap
+            cap = min(cap, rate) if cap else rate
+
         if self.battery:
-            return min(self.fps, BATTERY_FPS) if self.fps else BATTERY_FPS
-        return self.fps
+            limit(BATTERY_FPS)
+        if self.power_saver:
+            limit(POWER_SAVER_BATTERY_FPS if self.battery else POWER_SAVER_FPS)
+        if self.cursor_over_window:
+            limit(REST_BATTERY_FPS if self.battery else REST_AC_FPS)
+        return cap
 
     def page_uri(self):
         url = SETTINGS.get('url', '').strip()
@@ -340,14 +499,27 @@ class Scene:
         page = self.page_name()
         if self.resolve(page) is None:
             self.fail(f'{ROOT / page} is not a page in {ROOT}')
-        return 'ambient://scene/' + urllib.parse.quote(page)
+        quoted = urllib.parse.quote(page)
+        if page.lower().endswith('.svg'):
+            return 'ambient://scene/_ambient/svg-stage.html#' + quoted
+        return 'ambient://scene/' + quoted
 
     def page_name(self):
-        return SETTINGS.get('page', '').strip() or 'index.html'
+        page = SETTINGS.get('page', '').strip()
+        if page:
+            return page
+        if (ROOT / 'index.html').is_file():
+            return 'index.html'
+        if (ROOT / 'scene.svg').is_file():
+            return 'scene.svg'
+        return 'index.html'
 
     # -------------------------------------------------------------- serving
     def resolve(self, relative):
         """A file under the scene's directory, or the shared library; nothing outside them."""
+        if relative == '_ambient/svg-stage.html':
+            stage = (HERE / 'svg-stage.html').resolve()
+            return stage if stage.is_file() else None
         if relative.startswith('_ambient/'):
             root, relative = LIB.resolve(), relative[len('_ambient/'):]
         else:
@@ -397,26 +569,105 @@ class Scene:
             message = json.loads(result.get_js_value().to_string())
         except (ValueError, GLib.Error):
             return
+        if message.get('ready'):
+            self.tell(
+                fps=self.effective_fps(),
+                resting=self.is_resting(),
+                paused=self.is_occluded(),
+                onBattery=self.battery,
+                powerSaver=self.power_saver,
+                pixelBudget=self.pixel_budget(),
+                counter=COUNTER.exists(),
+            )
         if 'learned' in message and isinstance(message['learned'], dict):
+            prev_level = self.learned.get('level')
+            changed = False
             for key in ('level', 'fps'):
                 if isinstance(message['learned'].get(key), (int, float)):
-                    self.learned[key] = int(message['learned'][key])
-            try:
-                if not self.preview:
-                    write_learned(self.learned)
-            except OSError as error:
-                print(f'could not keep what {SOURCE} learned: {error}', file=sys.stderr)
+                    value = int(message['learned'][key])
+                    if self.learned.get(key) != value:
+                        self.learned[key] = value
+                        changed = True
+            if changed and not self.preview and self.learned != self._learned_written:
+                self._learned_dirty = True
+                level_changed = self.learned.get('level') != prev_level
+                written_fps = self._learned_written.get('fps')
+                current_fps = self.learned.get('fps')
+                fps_jump = (isinstance(current_fps, int) and isinstance(written_fps, int)
+                            and abs(current_fps - written_fps) >= LEARNED_FPS_DELTA)
+                if level_changed or fps_jump:
+                    self.flush_learned()
+                elif not self._learned_timer:
+                    self._learned_timer = GLib.timeout_add_seconds(
+                        LEARNED_DEBOUNCE_SECONDS, self._on_learned_timer)
         if 'error' in message and self.errors < MAX_ERRORS:
             self.errors += 1
             print(f'{SOURCE}: {message["error"]}', file=sys.stderr)
             if self.errors == MAX_ERRORS:
                 print(f'{SOURCE}: further errors are not shown', file=sys.stderr)
 
+    def _on_learned_timer(self):
+        self._learned_timer = 0
+        self.flush_learned()
+        return False
+
+    def flush_learned(self):
+        if self._learned_timer:
+            GLib.source_remove(self._learned_timer)
+            self._learned_timer = 0
+        if not self._learned_dirty or self.preview or self.learned == self._learned_written:
+            self._learned_dirty = False
+            return
+        try:
+            write_learned(self.learned)
+            self._learned_written = dict(self.learned)
+            self._learned_written_at = time.monotonic()
+            self._learned_dirty = False
+        except OSError as error:
+            print(f'could not keep what {SOURCE} learned: {error}', file=sys.stderr)
+
     # -------------------------------------------------------------- watching
+    def _init_power_profiles(self):
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            proxy = Gio.DBusProxy.new_sync(
+                bus, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None,
+                'org.freedesktop.UPower.PowerProfiles',
+                '/org/freedesktop/UPower/PowerProfiles',
+                'org.freedesktop.UPower.PowerProfiles', None)
+            if proxy.get_name_owner() is None:
+                return
+            self.power_profiles = proxy
+            prop = proxy.get_cached_property('ActiveProfile')
+            if prop is not None:
+                self.power_saver = prop.unpack() == 'power-saver'
+        except (GLib.Error, AttributeError, TypeError):
+            self.power_profiles = None
+
+    def _on_power_profile_changed(self, proxy, changed, _invalidated):
+        try:
+            prop = changed.lookup_value('ActiveProfile', None) if changed else None
+            if prop is None:
+                prop = proxy.get_cached_property('ActiveProfile')
+            if prop is None:
+                return
+            saver = prop.unpack() == 'power-saver'
+        except (GLib.Error, AttributeError, TypeError):
+            return
+        if saver == self.power_saver:
+            return
+        self.power_saver = saver
+        self._sync_pixel_budget(immediate_down=True)
+        self.tell(powerSaver=saver, fps=self.effective_fps(), pixelBudget=self.pixel_budget())
+
     def watch(self):
         COUNTER.parent.mkdir(parents=True, exist_ok=True)
         self.counter_monitor = Gio.File.new_for_path(str(COUNTER)).monitor_file(Gio.FileMonitorFlags.NONE, None)
         self.counter_monitor.connect('changed', lambda *_: self.tell(counter=COUNTER.exists()))
+        if self.power_profiles:
+            self.power_profiles.connect('g-properties-changed', self._on_power_profile_changed)
+        if not self.preview and self.placement == 'background':
+            self._watch_hyprland()
         if not self.watch_battery:
             return
         # UPower says when the charger comes or goes; without it, look every
@@ -436,12 +687,178 @@ class Scene:
         else:
             GLib.timeout_add_seconds(5, lambda: self.power_changed() or True)
 
+    def _hypr_socket_path(self, name):
+        sig = env('HYPRLAND_INSTANCE_SIGNATURE')
+        if not sig:
+            return None
+        return Path(env('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'hypr' / sig / name
+
+    def _watch_hyprland(self):
+        if not self.output:
+            return
+        sock_path = self._hypr_socket_path('.socket2.sock')
+        if sock_path is None or not sock_path.is_socket():
+            return
+        # Only subscribe to socket2 if the ambient Hyprland plugin is loaded and responds.
+        self._query_ambient_json(connect_on_ok=True)
+
+    def _connect_hypr_socket(self):
+        if self._hypr_sock is not None:
+            return
+        sock_path = self._hypr_socket_path('.socket2.sock')
+        if sock_path is None:
+            return
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(str(sock_path))
+            sock.setblocking(False)
+        except OSError:
+            return
+        self._hypr_sock = sock
+        self._hypr_watch = GLib.io_add_watch(
+            GLib.IOChannel.unix_new(sock.fileno()), GLib.PRIORITY_DEFAULT,
+            GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
+            self._on_hypr_event)
+
+    def _on_hypr_event(self, channel, condition):
+        if condition & GLib.IOCondition.IN:
+            try:
+                data = os.read(channel.unix_get_fd(), 4096)
+            except BlockingIOError:
+                return True
+            except OSError:
+                data = b''
+            if data:
+                self._hypr_buf += data
+                prefix = f'ambient_rects>>{self.output}'.encode()
+                matched = False
+                while b'\n' in self._hypr_buf:
+                    line, self._hypr_buf = self._hypr_buf.split(b'\n', 1)
+                    if line == prefix or line.startswith(prefix + b','):
+                        matched = True
+                if len(self._hypr_buf) > 65536:
+                    self._hypr_buf = self._hypr_buf[-4096:]
+                if matched:
+                    self._schedule_ambient_query()
+                return True
+        self._hypr_watch = 0
+        if self._hypr_sock is not None:
+            try:
+                self._hypr_sock.close()
+            except OSError:
+                pass
+            self._hypr_sock = None
+        return False
+
+    def _schedule_ambient_query(self):
+        if self._hypr_debounce:
+            return
+        self._hypr_debounce = GLib.timeout_add(50, self._run_ambient_query)
+
+    def _run_ambient_query(self):
+        self._hypr_debounce = 0
+        self._query_ambient_json(connect_on_ok=False)
+        return False
+
+    def _query_ambient_socket(self):
+        sock_path = self._hypr_socket_path('.socket.sock')
+        if sock_path is None or not sock_path.is_socket():
+            return None
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.25)
+                sock.connect(str(sock_path))
+                sock.sendall(b'j/ambient')
+                chunks = []
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            return b''.join(chunks).decode('utf-8', errors='replace')
+        except OSError:
+            return None
+
+    def _query_ambient_json(self, connect_on_ok=False):
+        stdout = self._query_ambient_socket()
+        if stdout is not None:
+            state = self._parse_ambient_state(stdout)
+            if state is not None:
+                if connect_on_ok:
+                    self._connect_hypr_socket()
+                self._apply_ambient_state(state)
+            return
+        if self._hypr_query_inflight:
+            self._hypr_query_pending = True
+            return
+        try:
+            proc = Gio.Subprocess.new(
+                ['hyprctl', 'ambient', '-j'],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+        except (GLib.Error, AttributeError, TypeError):
+            return
+        self._hypr_query_inflight = True
+
+        def done(subproc, result):
+            self._hypr_query_inflight = False
+            try:
+                ok, text, _ = subproc.communicate_utf8_finish(result)
+            except GLib.Error:
+                ok, text = False, ''
+            if ok and text:
+                state = self._parse_ambient_state(text)
+                if state is not None:
+                    if connect_on_ok:
+                        self._connect_hypr_socket()
+                    self._apply_ambient_state(state)
+            if self._hypr_query_pending:
+                self._hypr_query_pending = False
+                self._schedule_ambient_query()
+
+        proc.communicate_utf8_async(None, None, done)
+
+    def _parse_ambient_state(self, text):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
+        entries = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get('name') == self.output:
+                if not any(k in entry for k in ('cursor_over_window', 'opaque_visible_rects', 'visible')):
+                    continue
+                over = bool(entry['cursor_over_window']) if 'cursor_over_window' in entry else self.cursor_over_window
+                if 'opaque_visible_rects' in entry and isinstance(entry['opaque_visible_rects'], list):
+                    occluded = len(entry['opaque_visible_rects']) == 0
+                else:
+                    occluded = self.occluded
+                visible = float(entry['visible']) if isinstance(entry.get('visible'), (int, float)) else self.visible_pct
+                return {'cursor_over_window': over, 'occluded': occluded, 'visible': visible}
+        return None
+
+    def _apply_ambient_state(self, state):
+        updates = {}
+        if state['cursor_over_window'] != self.cursor_over_window:
+            self.cursor_over_window = state['cursor_over_window']
+            updates['resting'] = self.is_resting()
+            updates['fps'] = self.effective_fps()
+        if state['occluded'] != self.occluded:
+            self.occluded = state['occluded']
+            updates['paused'] = self.is_occluded()
+        if state['visible'] != self.visible_pct:
+            self.visible_pct = state['visible']
+            if self._sync_pixel_budget(immediate_down=False):
+                updates['pixelBudget'] = self.pixel_budget()
+        if updates:
+            self.tell(**updates)
+
     def power_changed(self):
         battery = on_battery()
         if battery == self.battery:
             return
         self.battery = battery
-        self.tell(onBattery=battery, fps=self.effective_fps())
+        self._sync_pixel_budget(immediate_down=True)
+        self.tell(onBattery=battery, fps=self.effective_fps(), pixelBudget=self.pixel_budget())
 
     # -------------------------------------------------------------- previewing
     def clicked(self, _view, event):
@@ -488,6 +905,22 @@ class Scene:
         sys.exit(1)
 
     def quit(self, status):
+        self.flush_learned()
+        if self._budget_down_timer:
+            GLib.source_remove(self._budget_down_timer)
+            self._budget_down_timer = 0
+        if self._hypr_debounce:
+            GLib.source_remove(self._hypr_debounce)
+            self._hypr_debounce = 0
+        if self._hypr_watch:
+            GLib.source_remove(self._hypr_watch)
+            self._hypr_watch = 0
+        if self._hypr_sock is not None:
+            try:
+                self._hypr_sock.close()
+            except OSError:
+                pass
+            self._hypr_sock = None
         self.status = status
         Gtk.main_quit()
 

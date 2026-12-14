@@ -68,13 +68,14 @@ Ambient itself reads none of this yet. The supervisor acts only on `ambient>>OUT
 The settings live in the plugin:
 
 ```lua
-hl.config({ plugin = { ambient = { min_visible = 5, see_through = false, clip_damage = true, blur_fps = 15, occlude_opacity = 95 } } })
+hl.config({ plugin = { ambient = { min_visible = 5, see_through = false, clip_damage = true, blur_fps = 15, blur_fps_rest = 3, occlude_opacity = 95 } } })
 ```
 
 - `min_visible = 0` keeps a scene running whenever any part of it shows.
 - `see_through = true` lets translucent windows leave the background showing.
 - `clip_damage = false` lets each frame of a background damage the whole output, as Hyprland does by default.
 - `blur_fps` is the most times a second that a background may make Hyprland recompute the blur behind translucent surfaces, from 0 to 240 (15 by default). `0` recomputes it on every frame, as Hyprland does by default.
+- `blur_fps_rest` caps blur recomputes while `cursor_over_window` is true (3 by default, 0 uses `blur_fps`), cutting compositor GPU power while working in application windows.
 - `occlude_opacity` is the minimum window opacity percent treated as solid for culling and damage clipping (95 by default, covering Chromium and Omarchy's 96–98.5 % windows while leaving glassy windows live; 100 restricts to strictly opaque Wayland surfaces).
 
 See the plugin's README for details.

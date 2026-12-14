@@ -1,0 +1,2081 @@
+#define _GNU_SOURCE
+
+#include "layers.h"
+#include "theme.h"
+
+#include "fractional-scale-v1-client.h"
+#include "viewporter-client.h"
+#include "wlr-layer-shell-unstable-v1-client.h"
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/timerfd.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include <wayland-egl.h>
+
+#define MAX_OUTPUTS 32
+#define MAX_DAMAGE_RECTS 32
+#define GRID_N 8
+#define GRID_VERTS ((GRID_N + 1) * (GRID_N + 1))
+#define GRID_INDICES (GRID_N * GRID_N * 6)
+#define TWO_PI 6.28318530717958647692f
+
+typedef EGLBoolean (*PFNEGLSWAPBUFFERSWITHDAMAGE_FN)(EGLDisplay, EGLSurface, const EGLint*, EGLint);
+
+enum {
+    BAT_MODE_20FPS = 0,
+    BAT_MODE_FULL  = 1,
+    BAT_MODE_OFF   = 2
+};
+
+typedef struct {
+    int x, y, w, h;
+} RectI;
+
+typedef struct {
+    struct wl_output* wl_output;
+    uint32_t global_id;
+    char name[64];
+    int32_t scale;
+    int32_t refresh_mhz;
+} OutputInfo;
+
+typedef struct {
+    GLuint tex;
+    float rect_x, rect_y, rect_w, rect_h;
+    float depth;
+    float scroll_x, scroll_y;
+    float sway_amp, sway_hz, sway_phase;
+    int anchor;
+    float spin;
+    float pulse_amp, pulse_hz;
+    int shader;
+    int blend;
+} GpuLayer;
+
+typedef struct {
+    // CLI / config
+    const char* scene_path;
+    bool is_preview;
+    int preview_skew;
+    bool has_preview_rect;
+    RectI preview_rect;
+    bool is_screensaver;
+    char output_name[64];
+    char layer_str[32];
+    char ns_str[128];
+    int user_fps; // 0 = auto
+    int battery_mode;
+    char power_supplies_path[512];
+    char auto_poster_path[PATH_MAX];
+
+    // Battery
+    bool has_charger;
+    bool on_battery;
+    double last_battery_check;
+
+    // Wayland
+    struct wl_display* display;
+    struct wl_registry* registry;
+    struct wl_compositor* compositor;
+    struct zwlr_layer_shell_v1* layer_shell;
+    struct wp_fractional_scale_manager_v1* frac_mgr;
+    struct wp_viewporter* viewporter;
+    struct wl_seat* seat;
+    struct wl_pointer* pointer;
+    struct wl_surface* surface;
+    struct zwlr_layer_surface_v1* layer_surface;
+    struct wp_fractional_scale_v1* frac_scale;
+    struct wp_viewport* viewport;
+    struct wl_callback* frame_cb;
+
+    OutputInfo outputs[MAX_OUTPUTS];
+    int output_count;
+    int chosen_output_idx;
+
+    bool configured;
+    bool closed;
+    int logical_w, logical_h;
+    int buf_w, buf_h;
+    uint32_t scale_120; // fractional scale * 120
+    int int_scale;
+
+    // EGL / GLES
+    struct wl_egl_window* egl_win;
+    EGLDisplay egl_dpy;
+    EGLConfig egl_cfg;
+    EGLContext egl_ctx;
+    EGLSurface egl_surf;
+    PFNEGLSWAPBUFFERSWITHDAMAGE_FN swap_damage_fn;
+
+    GLuint prog;
+    GLuint vao, vbo, ebo;
+    GLint u_rect, u_parallax, u_scroll, u_overscan, u_aspect;
+    GLint u_spin_angle, u_pivot, u_sway, u_sway_phase, u_anchor;
+    GLint u_time, u_alpha, u_shader, u_additive, u_tex;
+    GLint u_solid_mode, u_solid_color;
+    GLint u_preview_clip, u_viewport_px, u_skew_px, u_inset_px;
+
+    // Scene state from memfd
+    float bg_r, bg_g, bg_b;
+    bool is_light;
+    float overscan;
+    bool has_anim;
+    bool has_parallax;
+    GpuLayer layers[OM_MAX_LAYERS];
+    int layer_count;
+
+    // Pointer & Physics
+    bool pointer_inside;
+    bool pointer_active;
+    double last_pointer_time;
+    float gaze_target_x, gaze_target_y;
+    float gaze_x, gaze_y;
+
+    // Workspace glide spring (Carbon spec: W_max = 0.012, omega = 13.0)
+    bool ws_init;
+    int base_ws_id;
+    int active_ws_id;
+    float ws_target;
+    float ws_x;
+    float ws_v;
+
+    // Hyprland IPC
+    char hypr_sock_path[PATH_MAX];
+    char hypr_sock2_path[PATH_MAX];
+    int hypr_fd;
+    char hypr_buf[8192];
+    size_t hypr_buf_len;
+    char focused_mon[64];
+    bool hypr_plugin_active;
+    bool cursor_over_window;
+    bool occluded;
+    float visible_pct;
+    RectI opaque_rects[MAX_DAMAGE_RECTS];
+    int opaque_rect_count;
+
+    // Frame timing
+    int timer_fd;
+    bool frame_pending;
+    bool need_redraw;
+    bool need_full_redraw;
+    int full_init_frames;
+    double start_time;
+    double last_frame_time;
+    double anim_time;
+} App;
+
+static volatile sig_atomic_t g_quit = 0;
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_quit = 1;
+}
+
+static double now_monotonic(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static const char* env_or(const char* key, const char* fallback) {
+    const char* v = getenv(key);
+    return (v && *v) ? v : fallback;
+}
+
+static bool parse_rect_str(const char* s, RectI* r) {
+    if (!s || !*s) return false;
+    char trailing = 0;
+    if (sscanf(s, "%d,%d,%d,%d%c", &r->x, &r->y, &r->w, &r->h, &trailing) != 4) return false;
+    return r->x >= 0 && r->y >= 0 && r->w > 0 && r->h > 0;
+}
+
+static int parse_fps_str(const char* s) {
+    if (!s || !*s) return 0;
+    if (strcasecmp(s, "auto") == 0) return 0;
+    char* endp = NULL;
+    long v = strtol(s, &endp, 10);
+    if (endp && *endp == '\0' && v >= 1 && v <= 240) return (int)v;
+    return 0;
+}
+
+// ------------------------------------------------------------------ Power
+
+static bool read_small_file(const char* path, char* buf, size_t sz) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, sz - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+        buf[--n] = '\0';
+    }
+    return true;
+}
+
+static bool probe_power_supplies(const char* dir_path, bool* out_has_charger, bool* out_on_battery) {
+    *out_has_charger = false;
+    *out_on_battery = false;
+    DIR* d = opendir(dir_path);
+    if (!d) return false;
+
+    bool any_mains = false;
+    bool any_online = false;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char p_type[PATH_MAX], p_on[PATH_MAX], buf[64];
+        snprintf(p_type, sizeof(p_type), "%s/%s/type", dir_path, ent->d_name);
+        if (!read_small_file(p_type, buf, sizeof(buf))) continue;
+        if (strcmp(buf, "Mains") != 0) continue;
+        any_mains = true;
+        snprintf(p_on, sizeof(p_on), "%s/%s/online", dir_path, ent->d_name);
+        if (read_small_file(p_on, buf, sizeof(buf)) && strcmp(buf, "1") == 0) {
+            any_online = true;
+        }
+    }
+    closedir(d);
+    *out_has_charger = any_mains;
+    *out_on_battery = any_mains && !any_online;
+    return true;
+}
+
+// ------------------------------------------------------------------ Hyprland IPC + Minimal JSON
+
+static const char* json_skip_ws(const char* p) {
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char* json_skip_value(const char* p);
+
+static const char* json_skip_string(const char* p) {
+    if (*p != '"') return p;
+    p++;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) p += 2;
+        else p++;
+    }
+    return *p == '"' ? p + 1 : p;
+}
+
+static const char* json_skip_value(const char* p) {
+    p = json_skip_ws(p);
+    if (!*p) return p;
+    if (*p == '"') return json_skip_string(p);
+    if (*p == '{' || *p == '[') {
+        char open = *p, close = (*p == '{') ? '}' : ']';
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') {
+                p = json_skip_string(p);
+                continue;
+            }
+            if (*p == open) depth++;
+            else if (*p == close) {
+                depth--;
+                p++;
+                if (depth == 0) return p;
+                continue;
+            }
+            p++;
+        }
+        return p;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) p++;
+    return p;
+}
+
+static bool json_parse_string(const char* p, char* out, size_t out_sz, const char** next) {
+    p = json_skip_ws(p);
+    if (*p != '"') return false;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && *p) c = *p++;
+        if (i + 1 < out_sz) out[i++] = c;
+    }
+    out[i] = '\0';
+    if (*p == '"') p++;
+    if (next) *next = p;
+    return true;
+}
+
+// Find top-level key inside a single JSON object [obj_start .. obj_end), returns pointer to value
+static const char* json_obj_find_key(const char* obj_start, const char* key) {
+    const char* p = json_skip_ws(obj_start);
+    if (*p != '{') return NULL;
+    p++;
+    while (*p) {
+        p = json_skip_ws(p);
+        if (*p == '}') return NULL;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') return NULL;
+        char kbuf[64];
+        const char* after_k = NULL;
+        if (!json_parse_string(p, kbuf, sizeof(kbuf), &after_k)) return NULL;
+        p = json_skip_ws(after_k);
+        if (*p != ':') return NULL;
+        p = json_skip_ws(p + 1);
+        if (strcmp(kbuf, key) == 0) return p;
+        p = json_skip_value(p);
+    }
+    return NULL;
+}
+
+static bool hypr_query_socket(const char* sock_path, const char* cmd, char* out, size_t out_sz) {
+    if (!sock_path || !*sock_path) return false;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return false;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return false;
+    }
+    size_t clen = strlen(cmd);
+    if (send(fd, cmd, clen, MSG_NOSIGNAL) != (ssize_t)clen) {
+        close(fd);
+        return false;
+    }
+
+    size_t total = 0;
+    while (total + 1 < out_sz) {
+        ssize_t n = recv(fd, out + total, out_sz - 1 - total, 0);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    out[total] = '\0';
+    return total > 0;
+}
+
+static const char* json_find_named_entry(const char* json, const char* target_name) {
+    const char* p = json_skip_ws(json);
+    if (*p == '{') {
+        const char* nv = json_obj_find_key(p, "name");
+        char name[64];
+        if (nv && json_parse_string(nv, name, sizeof(name), NULL) &&
+            (!*target_name || strcmp(name, target_name) == 0)) {
+            return p;
+        }
+        return NULL;
+    }
+    if (*p != '[') return NULL;
+    p++;
+    while (*p) {
+        p = json_skip_ws(p);
+        if (*p == ']') break;
+        if (*p == ',') { p++; continue; }
+        if (*p == '{') {
+            const char* nv = json_obj_find_key(p, "name");
+            char name[64];
+            if (nv && json_parse_string(nv, name, sizeof(name), NULL) &&
+                (!*target_name || strcmp(name, target_name) == 0)) {
+                return p;
+            }
+        }
+        p = json_skip_value(p);
+    }
+    return NULL;
+}
+
+static bool hypr_refresh_ambient(App* app) {
+    char buf[32768];
+    if (!hypr_query_socket(app->hypr_sock_path, "j/ambient", buf, sizeof(buf))) {
+        return false;
+    }
+    const char* entry = json_find_named_entry(buf, app->output_name);
+    if (!entry) return false;
+
+    const char* v_over = json_obj_find_key(entry, "cursor_over_window");
+    const char* v_vis = json_obj_find_key(entry, "visible");
+    const char* v_rects = json_obj_find_key(entry, "opaque_visible_rects");
+    if (!v_over && !v_vis && !v_rects) return false;
+
+    app->hypr_plugin_active = true;
+
+    if (v_over) {
+        app->cursor_over_window = (strncmp(v_over, "true", 4) == 0);
+    }
+    if (v_vis) {
+        app->visible_pct = strtof(v_vis, NULL);
+    }
+    if (v_rects && *v_rects == '[') {
+        RectI new_rects[MAX_DAMAGE_RECTS];
+        int new_count = 0;
+        const char* p = v_rects + 1;
+        while (*p && new_count < MAX_DAMAGE_RECTS) {
+            p = json_skip_ws(p);
+            if (*p == ']') break;
+            if (*p == ',') { p++; continue; }
+            if (*p == '[') {
+                // [x, y, w, h]
+                int vals[4] = {0, 0, 0, 0};
+                int vi = 0;
+                const char* q = p + 1;
+                while (*q && *q != ']' && vi < 4) {
+                    q = json_skip_ws(q);
+                    if (*q == ',') { q++; continue; }
+                    char* endp = NULL;
+                    vals[vi++] = (int)strtol(q, &endp, 10);
+                    if (endp == q) break;
+                    q = endp;
+                }
+                if (vi == 4 && vals[2] > 0 && vals[3] > 0) {
+                    new_rects[new_count++] = (RectI){ vals[0], vals[1], vals[2], vals[3] };
+                }
+            } else if (*p == '{') {
+                // {"x":..., "y":..., "w":..., "h":...}
+                const char* rx = json_obj_find_key(p, "x");
+                const char* ry = json_obj_find_key(p, "y");
+                const char* rw = json_obj_find_key(p, "w");
+                if (!rw) rw = json_obj_find_key(p, "width");
+                const char* rh = json_obj_find_key(p, "h");
+                if (!rh) rh = json_obj_find_key(p, "height");
+                if (rx && ry && rw && rh) {
+                    int w = (int)strtol(rw, NULL, 10);
+                    int h = (int)strtol(rh, NULL, 10);
+                    if (w > 0 && h > 0) {
+                        new_rects[new_count++] = (RectI){
+                            (int)strtol(rx, NULL, 10),
+                            (int)strtol(ry, NULL, 10),
+                            w, h
+                        };
+                    }
+                }
+            }
+            p = json_skip_value(p);
+        }
+
+        bool changed = (new_count != app->opaque_rect_count);
+        if (!changed) {
+            for (int i = 0; i < new_count; i++) {
+                if (memcmp(&new_rects[i], &app->opaque_rects[i], sizeof(RectI)) != 0) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (changed) {
+            memcpy(app->opaque_rects, new_rects, (size_t)new_count * sizeof(RectI));
+            app->opaque_rect_count = new_count;
+            app->need_full_redraw = true;
+            if (app->full_init_frames < 3) app->full_init_frames = 3;
+            app->need_redraw = true;
+        }
+        app->occluded = (new_count == 0);
+    }
+
+    const char* v_state = json_obj_find_key(entry, "state");
+    if (v_state) {
+        char st[32];
+        if (json_parse_string(v_state, st, sizeof(st), NULL)) {
+            if (strcmp(st, "off") == 0 || strcmp(st, "locked") == 0 || strcmp(st, "hidden") == 0) {
+                app->occluded = true;
+            }
+        }
+    }
+    return true;
+}
+
+static void hypr_query_monitors(App* app) {
+    char buf[32768];
+    if (!hypr_query_socket(app->hypr_sock_path, "j/monitors", buf, sizeof(buf))) return;
+
+    const char* p = json_skip_ws(buf);
+    if (*p != '[') return;
+    p++;
+    while (*p) {
+        p = json_skip_ws(p);
+        if (*p == ']') break;
+        if (*p == ',') { p++; continue; }
+        if (*p == '{') {
+            char name[64] = {0};
+            const char* nv = json_obj_find_key(p, "name");
+            if (nv) json_parse_string(nv, name, sizeof(name), NULL);
+
+            const char* fv = json_obj_find_key(p, "focused");
+            if (fv && strncmp(fv, "true", 4) == 0 && name[0]) {
+                snprintf(app->focused_mon, sizeof(app->focused_mon), "%s", name);
+            }
+
+            if (!app->output_name[0] || strcmp(name, app->output_name) == 0) {
+                const char* aw = json_obj_find_key(p, "activeWorkspace");
+                if (aw && *aw == '{') {
+                    const char* wid = json_obj_find_key(aw, "id");
+                    if (wid) {
+                        int id = (int)strtol(wid, NULL, 10);
+                        if (!app->ws_init) {
+                            app->ws_init = true;
+                            app->base_ws_id = id;
+                            app->active_ws_id = id;
+                        } else if (id != app->active_ws_id) {
+                            app->active_ws_id = id;
+                            app->ws_target = 0.012f * tanhf((float)(id - app->base_ws_id) * 0.5f);
+                            app->need_redraw = true;
+                        }
+                    }
+                }
+            }
+        }
+        p = json_skip_value(p);
+    }
+}
+
+static void hypr_connect_socket2(App* app) {
+    if (app->hypr_fd >= 0 || !app->hypr_sock2_path[0]) return;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(app->hypr_sock2_path) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", app->hypr_sock2_path);
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 && errno != EINPROGRESS) {
+        close(fd);
+        return;
+    }
+    app->hypr_fd = fd;
+}
+
+static void hypr_init(App* app) {
+    app->hypr_fd = -1;
+    app->visible_pct = 100.0f;
+    if (app->is_preview || app->is_screensaver) return;
+
+    const char* sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!sig || !*sig) return;
+
+    const char* xdg_rt = getenv("XDG_RUNTIME_DIR");
+    char rt_fallback[64];
+    if (!xdg_rt || !*xdg_rt) {
+        snprintf(rt_fallback, sizeof(rt_fallback), "/run/user/%u", (unsigned)getuid());
+        xdg_rt = rt_fallback;
+    }
+    snprintf(app->hypr_sock_path, sizeof(app->hypr_sock_path), "%s/hypr/%s/.socket.sock", xdg_rt, sig);
+    snprintf(app->hypr_sock2_path, sizeof(app->hypr_sock2_path), "%s/hypr/%s/.socket2.sock", xdg_rt, sig);
+
+    hypr_query_monitors(app);
+    hypr_refresh_ambient(app);
+    hypr_connect_socket2(app);
+}
+
+static void hypr_handle_event_line(App* app, const char* line) {
+    if (strncmp(line, "ambient_rects>>", 15) == 0) {
+        const char* rest = line + 15;
+        if (!app->output_name[0] ||
+            (strncmp(rest, app->output_name, strlen(app->output_name)) == 0 &&
+             (rest[strlen(app->output_name)] == '\0' || rest[strlen(app->output_name)] == ','))) {
+            hypr_refresh_ambient(app);
+        }
+    } else if (strncmp(line, "ambient>>", 9) == 0) {
+        const char* rest = line + 9;
+        if (!app->output_name[0] ||
+            (strncmp(rest, app->output_name, strlen(app->output_name)) == 0 &&
+             (rest[strlen(app->output_name)] == '\0' || rest[strlen(app->output_name)] == ','))) {
+            hypr_refresh_ambient(app);
+        }
+    } else if (strncmp(line, "focusedmonv2>>", 14) == 0) {
+        const char* rest = line + 14;
+        const char* comma = strchr(rest, ',');
+        size_t mlen = comma ? (size_t)(comma - rest) : strlen(rest);
+        if (mlen >= sizeof(app->focused_mon)) mlen = sizeof(app->focused_mon) - 1;
+        memcpy(app->focused_mon, rest, mlen);
+        app->focused_mon[mlen] = '\0';
+        if (comma && (!app->output_name[0] || strcmp(app->focused_mon, app->output_name) == 0)) {
+            char* endp = NULL;
+            long id = strtol(comma + 1, &endp, 10);
+            if (endp != comma + 1) {
+                if (!app->ws_init) {
+                    app->ws_init = true;
+                    app->base_ws_id = (int)id;
+                    app->active_ws_id = (int)id;
+                } else if ((int)id != app->active_ws_id) {
+                    app->active_ws_id = (int)id;
+                    app->ws_target = 0.012f * tanhf((float)((int)id - app->base_ws_id) * 0.5f);
+                    app->need_redraw = true;
+                }
+            }
+        }
+    } else if (strncmp(line, "workspacev2>>", 13) == 0) {
+        const char* rest = line + 13;
+        bool for_us = (!app->output_name[0] || !app->focused_mon[0] ||
+                       strcmp(app->focused_mon, app->output_name) == 0);
+        if (for_us) {
+            char* endp = NULL;
+            long id = strtol(rest, &endp, 10);
+            if (endp != rest) {
+                if (!app->ws_init) {
+                    app->ws_init = true;
+                    app->base_ws_id = (int)id;
+                    app->active_ws_id = (int)id;
+                } else if ((int)id != app->active_ws_id) {
+                    app->active_ws_id = (int)id;
+                    app->ws_target = 0.012f * tanhf((float)((int)id - app->base_ws_id) * 0.5f);
+                    app->need_redraw = true;
+                }
+            }
+        }
+    }
+}
+
+static void hypr_drain_socket2(App* app) {
+    if (app->hypr_fd < 0) return;
+    for (;;) {
+        if (app->hypr_buf_len >= sizeof(app->hypr_buf) - 1) {
+            app->hypr_buf_len = 0;
+        }
+        ssize_t n = read(app->hypr_fd, app->hypr_buf + app->hypr_buf_len,
+                         sizeof(app->hypr_buf) - 1 - app->hypr_buf_len);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            close(app->hypr_fd);
+            app->hypr_fd = -1;
+            break;
+        }
+        if (n == 0) {
+            close(app->hypr_fd);
+            app->hypr_fd = -1;
+            break;
+        }
+        app->hypr_buf_len += (size_t)n;
+        app->hypr_buf[app->hypr_buf_len] = '\0';
+
+        char* start = app->hypr_buf;
+        char* nl;
+        while ((nl = strchr(start, '\n')) != NULL) {
+            *nl = '\0';
+            if (nl > start && nl[-1] == '\r') nl[-1] = '\0';
+            hypr_handle_event_line(app, start);
+            start = nl + 1;
+        }
+        size_t rem = app->hypr_buf_len - (size_t)(start - app->hypr_buf);
+        if (rem > 0 && start != app->hypr_buf) {
+            memmove(app->hypr_buf, start, rem);
+        }
+        app->hypr_buf_len = rem;
+    }
+}
+
+// ------------------------------------------------------------------ Wayland Listeners
+
+static void output_geometry(void* data, struct wl_output* out, int32_t x, int32_t y,
+                            int32_t pw, int32_t ph, int32_t sub, const char* make,
+                            const char* model, int32_t tf) {
+    (void)data; (void)out; (void)x; (void)y; (void)pw; (void)ph;
+    (void)sub; (void)make; (void)model; (void)tf;
+}
+
+static void output_mode(void* data, struct wl_output* out, uint32_t flags,
+                        int32_t w, int32_t h, int32_t refresh) {
+    (void)out; (void)w; (void)h;
+    OutputInfo* info = (OutputInfo*)data;
+    if (flags & WL_OUTPUT_MODE_CURRENT) {
+        info->refresh_mhz = refresh;
+    }
+}
+
+static void output_done(void* data, struct wl_output* out) {
+    (void)data; (void)out;
+}
+
+static void output_scale(void* data, struct wl_output* out, int32_t factor) {
+    (void)out;
+    OutputInfo* info = (OutputInfo*)data;
+    if (factor > 0) info->scale = factor;
+}
+
+static void output_name_cb(void* data, struct wl_output* out, const char* name) {
+    (void)out;
+    OutputInfo* info = (OutputInfo*)data;
+    snprintf(info->name, sizeof(info->name), "%s", name ? name : "");
+}
+
+static void output_description(void* data, struct wl_output* out, const char* desc) {
+    (void)data; (void)out; (void)desc;
+}
+
+static const struct wl_output_listener output_listener = {
+    .geometry = output_geometry,
+    .mode = output_mode,
+    .done = output_done,
+    .scale = output_scale,
+    .name = output_name_cb,
+    .description = output_description,
+};
+
+static void pointer_enter(void* data, struct wl_pointer* ptr, uint32_t serial,
+                          struct wl_surface* surf, wl_fixed_t sx, wl_fixed_t sy) {
+    (void)ptr; (void)serial;
+    App* app = (App*)data;
+    if (surf != app->surface) return;
+    app->pointer_inside = true;
+    if (!app->is_screensaver && app->logical_w > 0 && app->logical_h > 0) {
+        float nx = om_clampf((float)(wl_fixed_to_double(sx) / (double)app->logical_w) * 2.0f - 1.0f, -1.0f, 1.0f);
+        float ny = om_clampf((float)(wl_fixed_to_double(sy) / (double)app->logical_h) * 2.0f - 1.0f, -1.0f, 1.0f);
+        app->gaze_target_x = -nx * 0.025f;
+        app->gaze_target_y = -ny * 0.014f;
+        app->pointer_active = true;
+        app->last_pointer_time = now_monotonic();
+        app->need_redraw = true;
+    }
+}
+
+static void pointer_leave(void* data, struct wl_pointer* ptr, uint32_t serial,
+                          struct wl_surface* surf) {
+    (void)ptr; (void)serial; (void)surf;
+    App* app = (App*)data;
+    app->pointer_inside = false;
+    app->pointer_active = false;
+    app->need_redraw = true;
+}
+
+static void pointer_motion(void* data, struct wl_pointer* ptr, uint32_t time_ms,
+                           wl_fixed_t sx, wl_fixed_t sy) {
+    (void)ptr; (void)time_ms;
+    App* app = (App*)data;
+    if (!app->pointer_inside || app->is_screensaver) return;
+    if (app->logical_w > 0 && app->logical_h > 0) {
+        float nx = om_clampf((float)(wl_fixed_to_double(sx) / (double)app->logical_w) * 2.0f - 1.0f, -1.0f, 1.0f);
+        float ny = om_clampf((float)(wl_fixed_to_double(sy) / (double)app->logical_h) * 2.0f - 1.0f, -1.0f, 1.0f);
+        app->gaze_target_x = -nx * 0.025f;
+        app->gaze_target_y = -ny * 0.014f;
+        app->pointer_active = true;
+        app->last_pointer_time = now_monotonic();
+        app->need_redraw = true;
+    }
+}
+
+static void pointer_button(void* data, struct wl_pointer* ptr, uint32_t serial,
+                           uint32_t time_ms, uint32_t button, uint32_t state) {
+    (void)ptr; (void)serial; (void)time_ms;
+    App* app = (App*)data;
+    if (app->is_preview && button == BTN_LEFT && state == WL_POINTER_BUTTON_STATE_RELEASED) {
+        puts("click");
+        fflush(stdout);
+    }
+}
+
+static void pointer_axis(void* data, struct wl_pointer* ptr, uint32_t time_ms,
+                         uint32_t axis, wl_fixed_t value) {
+    (void)data; (void)ptr; (void)time_ms; (void)axis; (void)value;
+}
+
+static void pointer_frame(void* data, struct wl_pointer* ptr) {
+    (void)data; (void)ptr;
+}
+
+static void pointer_axis_source(void* data, struct wl_pointer* ptr, uint32_t src) {
+    (void)data; (void)ptr; (void)src;
+}
+
+static void pointer_axis_stop(void* data, struct wl_pointer* ptr, uint32_t time_ms, uint32_t axis) {
+    (void)data; (void)ptr; (void)time_ms; (void)axis;
+}
+
+static void pointer_axis_discrete(void* data, struct wl_pointer* ptr, uint32_t axis, int32_t discrete) {
+    (void)data; (void)ptr; (void)axis; (void)discrete;
+}
+
+static void pointer_axis_value120(void* data, struct wl_pointer* ptr, uint32_t axis, int32_t val) {
+    (void)data; (void)ptr; (void)axis; (void)val;
+}
+
+static void pointer_axis_rel_dir(void* data, struct wl_pointer* ptr, uint32_t axis, uint32_t dir) {
+    (void)data; (void)ptr; (void)axis; (void)dir;
+}
+
+static const struct wl_pointer_listener pointer_listener = {
+    .enter = pointer_enter,
+    .leave = pointer_leave,
+    .motion = pointer_motion,
+    .button = pointer_button,
+    .axis = pointer_axis,
+    .frame = pointer_frame,
+    .axis_source = pointer_axis_source,
+    .axis_stop = pointer_axis_stop,
+    .axis_discrete = pointer_axis_discrete,
+    .axis_value120 = pointer_axis_value120,
+    .axis_relative_direction = pointer_axis_rel_dir,
+};
+
+static void seat_capabilities(void* data, struct wl_seat* seat, uint32_t caps) {
+    App* app = (App*)data;
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !app->pointer) {
+        app->pointer = wl_seat_get_pointer(seat);
+        wl_pointer_add_listener(app->pointer, &pointer_listener, app);
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && app->pointer) {
+        wl_pointer_destroy(app->pointer);
+        app->pointer = NULL;
+    }
+}
+
+static void seat_name(void* data, struct wl_seat* seat, const char* name) {
+    (void)data; (void)seat; (void)name;
+}
+
+static const struct wl_seat_listener seat_listener = {
+    .capabilities = seat_capabilities,
+    .name = seat_name,
+};
+
+static void registry_global(void* data, struct wl_registry* reg, uint32_t id,
+                            const char* iface, uint32_t ver) {
+    App* app = (App*)data;
+    if (strcmp(iface, wl_compositor_interface.name) == 0) {
+        app->compositor = wl_registry_bind(reg, id, &wl_compositor_interface, ver < 4 ? ver : 4);
+    } else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+        app->layer_shell = wl_registry_bind(reg, id, &zwlr_layer_shell_v1_interface, ver < 4 ? ver : 4);
+    } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0) {
+        app->frac_mgr = wl_registry_bind(reg, id, &wp_fractional_scale_manager_v1_interface, 1);
+    } else if (strcmp(iface, wp_viewporter_interface.name) == 0) {
+        app->viewporter = wl_registry_bind(reg, id, &wp_viewporter_interface, 1);
+    } else if (strcmp(iface, wl_seat_interface.name) == 0 && !app->seat) {
+        app->seat = wl_registry_bind(reg, id, &wl_seat_interface, ver < 7 ? ver : 7);
+        wl_seat_add_listener(app->seat, &seat_listener, app);
+    } else if (strcmp(iface, wl_output_interface.name) == 0 && app->output_count < MAX_OUTPUTS) {
+        OutputInfo* info = &app->outputs[app->output_count++];
+        memset(info, 0, sizeof(*info));
+        info->global_id = id;
+        info->scale = 1;
+        info->wl_output = wl_registry_bind(reg, id, &wl_output_interface, ver < 4 ? ver : 4);
+        wl_output_add_listener(info->wl_output, &output_listener, info);
+    }
+}
+
+static void registry_global_remove(void* data, struct wl_registry* reg, uint32_t id) {
+    (void)data; (void)reg; (void)id;
+}
+
+static const struct wl_registry_listener registry_listener = {
+    .global = registry_global,
+    .global_remove = registry_global_remove,
+};
+
+static void update_surface_geometry(App* app) {
+    if (app->logical_w <= 0 || app->logical_h <= 0) return;
+    int new_bw, new_bh;
+    if (app->frac_scale && app->viewport && app->scale_120 > 0) {
+        new_bw = (int)(((int64_t)app->logical_w * (int64_t)app->scale_120 + 60) / 120);
+        new_bh = (int)(((int64_t)app->logical_h * (int64_t)app->scale_120 + 60) / 120);
+        wp_viewport_set_destination(app->viewport, app->logical_w, app->logical_h);
+        wl_surface_set_buffer_scale(app->surface, 1);
+    } else {
+        int s = app->int_scale > 0 ? app->int_scale : 1;
+        new_bw = app->logical_w * s;
+        new_bh = app->logical_h * s;
+        wl_surface_set_buffer_scale(app->surface, s);
+    }
+    if (new_bw < 1) new_bw = 1;
+    if (new_bh < 1) new_bh = 1;
+
+    if (new_bw != app->buf_w || new_bh != app->buf_h) {
+        app->buf_w = new_bw;
+        app->buf_h = new_bh;
+        if (app->egl_win) {
+            wl_egl_window_resize(app->egl_win, app->buf_w, app->buf_h, 0, 0);
+        }
+        app->need_full_redraw = true;
+        app->full_init_frames = 4;
+        app->need_redraw = true;
+    }
+
+    // Set opaque region in background/screensaver mode; transparent in --preview mode
+    struct wl_region* reg = wl_compositor_create_region(app->compositor);
+    if (!app->is_preview) {
+        wl_region_add(reg, 0, 0, app->logical_w, app->logical_h);
+    }
+    wl_surface_set_opaque_region(app->surface, reg);
+    wl_region_destroy(reg);
+}
+
+static void frac_preferred_scale(void* data, struct wp_fractional_scale_v1* fs, uint32_t scale) {
+    (void)fs;
+    App* app = (App*)data;
+    if (scale > 0 && scale != app->scale_120) {
+        app->scale_120 = scale;
+        if (app->configured) update_surface_geometry(app);
+    }
+}
+
+static const struct wp_fractional_scale_v1_listener frac_listener = {
+    .preferred_scale = frac_preferred_scale,
+};
+
+static void layer_configure(void* data, struct zwlr_layer_surface_v1* ls,
+                            uint32_t serial, uint32_t width, uint32_t height) {
+    App* app = (App*)data;
+    zwlr_layer_surface_v1_ack_configure(ls, serial);
+    if (width > 0) app->logical_w = (int)width;
+    if (height > 0) app->logical_h = (int)height;
+    if (app->logical_w <= 0) app->logical_w = app->has_preview_rect ? app->preview_rect.w : 1280;
+    if (app->logical_h <= 0) app->logical_h = app->has_preview_rect ? app->preview_rect.h : 720;
+    app->configured = true;
+    update_surface_geometry(app);
+}
+
+static void layer_closed(void* data, struct zwlr_layer_surface_v1* ls) {
+    (void)ls;
+    App* app = (App*)data;
+    app->closed = true;
+}
+
+static const struct zwlr_layer_surface_v1_listener layer_listener = {
+    .configure = layer_configure,
+    .closed = layer_closed,
+};
+
+static void frame_done(void* data, struct wl_callback* cb, uint32_t cb_time) {
+    (void)cb_time;
+    App* app = (App*)data;
+    if (cb == app->frame_cb) {
+        wl_callback_destroy(cb);
+        app->frame_cb = NULL;
+        app->frame_pending = false;
+    }
+}
+
+static const struct wl_callback_listener frame_listener = {
+    .done = frame_done,
+};
+
+// ------------------------------------------------------------------ GLES 3.0 Shaders & Setup
+
+static const char* VERT_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "precision highp int;\n"
+    "layout(location = 0) in vec2 a_pos;\n"
+    "uniform vec4 u_rect;\n"
+    "uniform vec2 u_parallax;\n"
+    "uniform float u_overscan;\n"
+    "uniform float u_aspect;\n"
+    "uniform float u_spin_angle;\n"
+    "uniform vec2 u_pivot;\n"
+    "uniform vec2 u_sway;\n"
+    "uniform float u_sway_phase;\n"
+    "uniform int u_anchor;\n"
+    "uniform float u_time;\n"
+    "uniform int u_solid_mode;\n"
+    "out vec2 v_uv;\n"
+    "void main() {\n"
+    "    if (u_solid_mode == 1) {\n"
+    "        v_uv = a_pos;\n"
+    "        gl_Position = vec4(a_pos.x * 2.0 - 1.0, 1.0 - a_pos.y * 2.0, 0.0, 1.0);\n"
+    "        return;\n"
+    "    }\n"
+    "    v_uv = a_pos;\n"
+    "    vec2 p = u_rect.xy + a_pos * u_rect.zw;\n"
+    "    if (u_sway.x != 0.0) {\n"
+    "        float wave = sin(u_time * 6.2831853 * u_sway.y + u_sway_phase) * u_sway.x;\n"
+    "        if (u_anchor == 0) {\n"
+    "            float w = 1.0 - a_pos.y;\n"
+    "            p.x += wave * w * w;\n"
+    "        } else if (u_anchor == 1) {\n"
+    "            float w = a_pos.y;\n"
+    "            p.x += wave * w * w;\n"
+    "        } else if (u_anchor == 2) {\n"
+    "            float w = a_pos.x;\n"
+    "            p.y += wave * w * w;\n"
+    "        } else if (u_anchor == 3) {\n"
+    "            float w = 1.0 - a_pos.x;\n"
+    "            p.y += wave * w * w;\n"
+    "        } else {\n"
+    "            p.x += wave * (a_pos.y - 0.5);\n"
+    "        }\n"
+    "    }\n"
+    "    if (u_spin_angle != 0.0) {\n"
+    "        vec2 d = p - u_pivot;\n"
+    "        d.x *= u_aspect;\n"
+    "        float ca = cos(u_spin_angle);\n"
+    "        float sa = sin(u_spin_angle);\n"
+    "        d = vec2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);\n"
+    "        d.x /= u_aspect;\n"
+    "        p = u_pivot + d;\n"
+    "    }\n"
+    "    vec2 s = (p - 0.5) * u_overscan + 0.5 + u_parallax;\n"
+    "    gl_Position = vec4(s.x * 2.0 - 1.0, 1.0 - s.y * 2.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char* FRAG_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "precision highp int;\n"
+    "in vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec2 u_scroll;\n"
+    "uniform float u_time;\n"
+    "uniform float u_alpha;\n"
+    "uniform int u_shader;\n"
+    "uniform float u_additive;\n"
+    "uniform int u_solid_mode;\n"
+    "uniform vec3 u_solid_color;\n"
+    "uniform int u_preview_clip;\n"
+    "uniform vec2 u_viewport_px;\n"
+    "uniform float u_skew_px;\n"
+    "uniform float u_inset_px;\n"
+    "out vec4 o_color;\n"
+    "float preview_mask() {\n"
+    "    float y_top = u_viewport_px.y - gl_FragCoord.y;\n"
+    "    float t = clamp(y_top / max(u_viewport_px.y, 1.0), 0.0, 1.0);\n"
+    "    float k = abs(u_skew_px);\n"
+    "    float inset = u_inset_px;\n"
+    "    float left_x = (u_skew_px >= 0.0) ? mix(k + inset, inset, t) : mix(inset, k + inset, t);\n"
+    "    float right_x = (u_skew_px >= 0.0) ? mix(u_viewport_px.x - inset, u_viewport_px.x - k - inset, t)\n"
+    "                                       : mix(u_viewport_px.x - k - inset, u_viewport_px.x - inset, t);\n"
+    "    float mx = smoothstep(left_x - 0.75, left_x + 0.75, gl_FragCoord.x)\n"
+    "             * smoothstep(right_x + 0.75, right_x - 0.75, gl_FragCoord.x);\n"
+    "    float my = smoothstep(inset - 0.5, inset + 0.5, y_top)\n"
+    "             * smoothstep(u_viewport_px.y - inset + 0.5, u_viewport_px.y - inset - 0.5, y_top);\n"
+    "    return mx * my;\n"
+    "}\n"
+    "void main() {\n"
+    "    float clip = (u_preview_clip == 1) ? preview_mask() : 1.0;\n"
+    "    if (clip <= 0.001) discard;\n"
+    "    if (u_solid_mode == 1) {\n"
+    "        o_color = vec4(u_solid_color * clip, clip);\n"
+    "        return;\n"
+    "    }\n"
+    "    vec2 uv = v_uv - u_scroll;\n"
+    "    if (u_shader == 1) {\n"
+    "        float w = sin(uv.y * 42.0 - u_time * 2.2) * 0.0028\n"
+    "                + sin(uv.y * 85.0 + uv.x * 14.0 + u_time * 1.4) * 0.0014;\n"
+    "        uv.x += w * (0.35 + 0.65 * uv.y);\n"
+    "    }\n"
+    "    vec4 c = texture(u_tex, uv) * (u_alpha * clip);\n"
+    "    c.a *= (1.0 - u_additive);\n"
+    "    o_color = c;\n"
+    "}\n";
+
+static GLuint compile_shader(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, NULL);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetShaderInfoLog(s, sizeof(log), NULL, log);
+        fprintf(stderr, "omarchy-ambient-svg: shader error: %s\n", log);
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+static bool init_egl_and_gl(App* app) {
+    app->egl_dpy = eglGetDisplay((EGLNativeDisplayType)app->display);
+    if (app->egl_dpy == EGL_NO_DISPLAY) {
+        fprintf(stderr, "omarchy-ambient-svg: eglGetDisplay failed\n");
+        return false;
+    }
+    EGLint major = 0, minor = 0;
+    if (!eglInitialize(app->egl_dpy, &major, &minor)) {
+        fprintf(stderr, "omarchy-ambient-svg: eglInitialize failed\n");
+        return false;
+    }
+    if (!eglBindAPI(EGL_OPENGL_ES_API)) {
+        fprintf(stderr, "omarchy-ambient-svg: eglBindAPI(GLES) failed\n");
+        return false;
+    }
+
+    const EGLint cfg_attrs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_DEPTH_SIZE, 0,
+        EGL_STENCIL_SIZE, 0,
+        EGL_NONE
+    };
+    EGLint num_cfg = 0;
+    if (!eglChooseConfig(app->egl_dpy, cfg_attrs, &app->egl_cfg, 1, &num_cfg) || num_cfg < 1) {
+        fprintf(stderr, "omarchy-ambient-svg: no matching EGL ES3 config\n");
+        return false;
+    }
+
+    const EGLint ctx_attrs[] = {
+        EGL_CONTEXT_MAJOR_VERSION, 3,
+        EGL_CONTEXT_MINOR_VERSION, 0,
+        EGL_NONE
+    };
+    app->egl_ctx = eglCreateContext(app->egl_dpy, app->egl_cfg, EGL_NO_CONTEXT, ctx_attrs);
+    if (app->egl_ctx == EGL_NO_CONTEXT) {
+        fprintf(stderr, "omarchy-ambient-svg: eglCreateContext(ES 3.0) failed\n");
+        return false;
+    }
+
+    app->egl_win = wl_egl_window_create(app->surface, app->buf_w, app->buf_h);
+    if (!app->egl_win) {
+        fprintf(stderr, "omarchy-ambient-svg: wl_egl_window_create failed\n");
+        return false;
+    }
+    app->egl_surf = eglCreateWindowSurface(app->egl_dpy, app->egl_cfg,
+                                           (EGLNativeWindowType)app->egl_win, NULL);
+    if (app->egl_surf == EGL_NO_SURFACE) {
+        fprintf(stderr, "omarchy-ambient-svg: eglCreateWindowSurface failed\n");
+        return false;
+    }
+    if (!eglMakeCurrent(app->egl_dpy, app->egl_surf, app->egl_surf, app->egl_ctx)) {
+        fprintf(stderr, "omarchy-ambient-svg: eglMakeCurrent failed\n");
+        return false;
+    }
+    eglSwapInterval(app->egl_dpy, 0);
+
+    const char* exts = eglQueryString(app->egl_dpy, EGL_EXTENSIONS);
+    if (exts) {
+        if (strstr(exts, "EGL_KHR_swap_buffers_with_damage")) {
+            app->swap_damage_fn = (PFNEGLSWAPBUFFERSWITHDAMAGE_FN)eglGetProcAddress("eglSwapBuffersWithDamageKHR");
+        } else if (strstr(exts, "EGL_EXT_swap_buffers_with_damage")) {
+            app->swap_damage_fn = (PFNEGLSWAPBUFFERSWITHDAMAGE_FN)eglGetProcAddress("eglSwapBuffersWithDamageEXT");
+        }
+    }
+
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, VERT_SRC);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, FRAG_SRC);
+    if (!vs || !fs) return false;
+
+    app->prog = glCreateProgram();
+    glAttachShader(app->prog, vs);
+    glAttachShader(app->prog, fs);
+    glLinkProgram(app->prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    GLint linked = 0;
+    glGetProgramiv(app->prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[512];
+        glGetProgramInfoLog(app->prog, sizeof(log), NULL, log);
+        fprintf(stderr, "omarchy-ambient-svg: program link error: %s\n", log);
+        return false;
+    }
+
+    app->u_rect         = glGetUniformLocation(app->prog, "u_rect");
+    app->u_parallax     = glGetUniformLocation(app->prog, "u_parallax");
+    app->u_scroll       = glGetUniformLocation(app->prog, "u_scroll");
+    app->u_overscan     = glGetUniformLocation(app->prog, "u_overscan");
+    app->u_aspect       = glGetUniformLocation(app->prog, "u_aspect");
+    app->u_spin_angle   = glGetUniformLocation(app->prog, "u_spin_angle");
+    app->u_pivot        = glGetUniformLocation(app->prog, "u_pivot");
+    app->u_sway         = glGetUniformLocation(app->prog, "u_sway");
+    app->u_sway_phase   = glGetUniformLocation(app->prog, "u_sway_phase");
+    app->u_anchor       = glGetUniformLocation(app->prog, "u_anchor");
+    app->u_time         = glGetUniformLocation(app->prog, "u_time");
+    app->u_alpha        = glGetUniformLocation(app->prog, "u_alpha");
+    app->u_shader       = glGetUniformLocation(app->prog, "u_shader");
+    app->u_additive     = glGetUniformLocation(app->prog, "u_additive");
+    app->u_tex          = glGetUniformLocation(app->prog, "u_tex");
+    app->u_solid_mode   = glGetUniformLocation(app->prog, "u_solid_mode");
+    app->u_solid_color  = glGetUniformLocation(app->prog, "u_solid_color");
+    app->u_preview_clip = glGetUniformLocation(app->prog, "u_preview_clip");
+    app->u_viewport_px  = glGetUniformLocation(app->prog, "u_viewport_px");
+    app->u_skew_px      = glGetUniformLocation(app->prog, "u_skew_px");
+    app->u_inset_px     = glGetUniformLocation(app->prog, "u_inset_px");
+
+    // Shared 8x8 unit grid VBO (81 verts, 384 indices)
+    float verts[GRID_VERTS * 2];
+    int vi = 0;
+    for (int y = 0; y <= GRID_N; y++) {
+        for (int x = 0; x <= GRID_N; x++) {
+            verts[vi++] = (float)x / (float)GRID_N;
+            verts[vi++] = (float)y / (float)GRID_N;
+        }
+    }
+    GLushort indices[GRID_INDICES];
+    int ii = 0;
+    for (int y = 0; y < GRID_N; y++) {
+        for (int x = 0; x < GRID_N; x++) {
+            GLushort i0 = (GLushort)(y * (GRID_N + 1) + x);
+            GLushort i1 = (GLushort)(i0 + 1);
+            GLushort i2 = (GLushort)(i0 + (GRID_N + 1));
+            GLushort i3 = (GLushort)(i2 + 1);
+            indices[ii++] = i0; indices[ii++] = i2; indices[ii++] = i1;
+            indices[ii++] = i1; indices[ii++] = i2; indices[ii++] = i3;
+        }
+    }
+
+    glGenVertexArrays(1, &app->vao);
+    glGenBuffers(1, &app->vbo);
+    glGenBuffers(1, &app->ebo);
+    glBindVertexArray(app->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, app->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void*)0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, app->ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+    glBindVertexArray(0);
+
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    return true;
+}
+
+static bool upload_layers_from_memfd(App* app, int memfd) {
+    struct stat st;
+    if (fstat(memfd, &st) != 0 || (size_t)st.st_size < sizeof(OmMemfdHeader)) {
+        fprintf(stderr, "omarchy-ambient-svg: invalid rasterizer memfd\n");
+        return false;
+    }
+    size_t total = (size_t)st.st_size;
+    const uint8_t* map = (const uint8_t*)mmap(NULL, total, PROT_READ, MAP_PRIVATE, memfd, 0);
+    if (map == MAP_FAILED) {
+        fprintf(stderr, "omarchy-ambient-svg: mmap failed: %s\n", strerror(errno));
+        return false;
+    }
+
+    OmMemfdHeader hdr;
+    memcpy(&hdr, map, sizeof(hdr));
+    if (hdr.magic != OM_MEMFD_MAGIC || hdr.version != OM_MEMFD_VERSION) {
+        fprintf(stderr, "omarchy-ambient-svg: corrupt rasterizer header\n");
+        munmap((void*)map, total);
+        return false;
+    }
+
+    app->bg_r = hdr.bg_r;
+    app->bg_g = hdr.bg_g;
+    app->bg_b = hdr.bg_b;
+    app->is_light = hdr.is_light != 0;
+    app->overscan = hdr.overscan > 0.0f ? hdr.overscan : 1.0f;
+    app->has_anim = hdr.has_anim != 0;
+    app->has_parallax = hdr.has_parallax != 0;
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+    size_t off = sizeof(hdr);
+    uint32_t count = hdr.num_layers < OM_MAX_LAYERS ? hdr.num_layers : OM_MAX_LAYERS;
+    app->layer_count = 0;
+
+    for (uint32_t i = 0; i < count; i++) {
+        if (off + sizeof(OmMemfdLayer) > total) break;
+        OmMemfdLayer lh;
+        memcpy(&lh, map + off, sizeof(lh));
+        off += sizeof(lh);
+        if (off + lh.data_bytes > total) break;
+
+        GpuLayer* gl = &app->layers[app->layer_count];
+        memset(gl, 0, sizeof(*gl));
+        gl->rect_x = lh.rect_x;
+        gl->rect_y = lh.rect_y;
+        gl->rect_w = lh.rect_w;
+        gl->rect_h = lh.rect_h;
+        gl->depth = lh.depth;
+        gl->scroll_x = lh.scroll_x;
+        gl->scroll_y = lh.scroll_y;
+        gl->sway_amp = lh.sway_amp;
+        gl->sway_hz = lh.sway_hz;
+        gl->sway_phase = lh.sway_phase;
+        gl->anchor = lh.anchor;
+        gl->spin = lh.spin;
+        gl->pulse_amp = lh.pulse_amp;
+        gl->pulse_hz = lh.pulse_hz;
+        gl->shader = lh.shader;
+        gl->blend = lh.blend;
+
+        glGenTextures(1, &gl->tex);
+        glBindTexture(GL_TEXTURE_2D, gl->tex);
+        // Zero-copy Cairo BGRA8888 -> GL_RGBA8 via core GLES 3.0 texture swizzle
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                        gl->scroll_x != 0.0f ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                        gl->scroll_y != 0.0f ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)lh.tex_w, (GLsizei)lh.tex_h,
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, map + off);
+        off += lh.data_bytes;
+        app->layer_count++;
+    }
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    munmap((void*)map, total);
+    return true;
+}
+
+// ------------------------------------------------------------------ Physics & Cadence
+
+static bool step_physics(App* app, double now) {
+    double dt_d = now - app->last_frame_time;
+    if (dt_d < 0.0) dt_d = 0.0;
+    if (dt_d > 0.15) dt_d = 0.15;
+    float dt = (float)dt_d;
+    app->last_frame_time = now;
+    app->anim_time += dt_d;
+
+    bool moving = false;
+
+    // 1. Workspace glide: critically damped spring (omega = 13.0, snap < 0.00008)
+    if (app->ws_x != app->ws_target || app->ws_v != 0.0f) {
+        const float omega = 13.0f;
+        float dx = app->ws_x - app->ws_target;
+        float e = expf(-omega * dt);
+        float c1 = dx;
+        float c2 = app->ws_v + omega * dx;
+        app->ws_x = app->ws_target + (c1 + c2 * dt) * e;
+        app->ws_v = (c2 - omega * (c1 + c2 * dt)) * e;
+        if (fabsf(app->ws_x - app->ws_target) < 0.00008f && fabsf(app->ws_v) < 0.0008f) {
+            app->ws_x = app->ws_target;
+            app->ws_v = 0.0f;
+        } else {
+            moving = true;
+        }
+    }
+
+    // 2. Pointer gaze & irrational 23:17 idle Lissajous drift
+    float t = (float)app->anim_time;
+    bool active_gaze = (!app->is_screensaver && !app->cursor_over_window &&
+                        app->pointer_active && (now - app->last_pointer_time) < 8.0);
+    float tx = 0.0f, ty = 0.0f;
+    float tau = 1.40f;
+
+    if (active_gaze) {
+        tx = app->gaze_target_x;
+        ty = app->gaze_target_y;
+        tau = 0.18f;
+    } else if (app->is_screensaver && app->has_parallax) {
+        // Gentle autonomous drift for screensaver
+        tx = 0.012f * sinf(t * (TWO_PI / 23.0f));
+        ty = 0.007f * sinf(t * (TWO_PI / 17.0f));
+        tau = 0.50f;
+    } else if ((app->has_anim || app->is_preview) && app->has_parallax) {
+        // Irrational/coprime 23:17 Lissajous idle drift
+        tx = 0.0022f * sinf(t * (TWO_PI / 23.0f));
+        ty = 0.0016f * sinf(t * (TWO_PI / 17.0f));
+        tau = 1.40f;
+    } else {
+        // Static SVG: relax strictly to (0, 0) so we drop to 0 fps / 0% CPU
+        tx = 0.0f;
+        ty = 0.0f;
+        tau = 1.40f;
+    }
+
+    float alpha = (dt > 0.0f) ? (1.0f - expf(-dt / tau)) : 1.0f;
+    app->gaze_x += (tx - app->gaze_x) * alpha;
+    app->gaze_y += (ty - app->gaze_y) * alpha;
+
+    if (fabsf(app->gaze_x - tx) < 0.00004f && fabsf(app->gaze_y - ty) < 0.00004f) {
+        app->gaze_x = tx;
+        app->gaze_y = ty;
+    } else {
+        moving = true;
+    }
+
+    if (app->has_anim) moving = true;
+    if (app->is_screensaver && app->has_parallax) moving = true;
+    if (app->is_preview && app->has_parallax) moving = true;
+    return moving;
+}
+
+// Returns target FPS:
+//   < 0  => paused / sleep indefinitely (0% CPU)
+//   == 0 => uncapped frame-callback paced (60/120 Hz)
+//   > 0  => timer-capped FPS
+static int compute_target_fps(App* app, double now, bool physics_active) {
+    if (!app->is_preview && !app->is_screensaver) {
+        if (app->hypr_plugin_active && app->occluded) return -1;
+        if (app->on_battery && app->battery_mode == BAT_MODE_OFF) return -1;
+    }
+    if (!physics_active && !app->need_redraw) return -1;
+
+    int cap = app->user_fps; // 0 = auto
+
+    if (app->is_preview) {
+        int pv = (app->on_battery && app->battery_mode == BAT_MODE_20FPS) ? 20 : 30;
+        return (cap > 0 && cap < pv) ? cap : pv;
+    }
+
+    if (app->is_screensaver) {
+        int ss = (app->on_battery && app->battery_mode == BAT_MODE_20FPS) ? 20 : 60;
+        return (cap > 0 && cap < ss) ? cap : ss;
+    }
+
+    // Background mode
+    bool active_input = (!app->cursor_over_window && app->pointer_active &&
+                         (now - app->last_pointer_time) < 8.0) ||
+                        (app->ws_x != app->ws_target || app->ws_v != 0.0f);
+
+    if (app->on_battery && app->battery_mode == BAT_MODE_20FPS) {
+        int lim = active_input ? 20 : 6;
+        return (cap > 0 && cap < lim) ? cap : lim;
+    }
+
+    // AC (or battery_mode == full)
+    if (app->cursor_over_window && app->visible_pct < 20.0f) {
+        int lim = 6;
+        return (cap > 0 && cap < lim) ? cap : lim;
+    }
+    if (!active_input) {
+        int lim = 10;
+        return (cap > 0 && cap < lim) ? cap : lim;
+    }
+    return cap; // 0 => frame-callback paced 60/120 Hz
+}
+
+static void arm_timer_ms(int tfd, int ms) {
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    if (ms > 0) {
+        its.it_value.tv_sec = ms / 1000;
+        its.it_value.tv_nsec = (long)(ms % 1000) * 1000000L;
+    }
+    timerfd_settime(tfd, 0, &its, NULL);
+}
+
+// ------------------------------------------------------------------ Rendering
+
+static void draw_scene_pass(App* app) {
+    float t = (float)app->anim_time;
+    float aspect = app->buf_h > 0 ? (float)app->buf_w / (float)app->buf_h : 1.0f;
+    float scale_f = app->logical_w > 0 ? (float)app->buf_w / (float)app->logical_w : 1.0f;
+
+    if (app->is_preview) {
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        glClearColor(app->bg_r, app->bg_g, app->bg_b, 1.0f);
+    }
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(app->prog);
+    glBindVertexArray(app->vao);
+    glUniform1i(app->u_preview_clip, app->is_preview ? 1 : 0);
+    glUniform2f(app->u_viewport_px, (float)app->buf_w, (float)app->buf_h);
+    glUniform1f(app->u_skew_px, (float)app->preview_skew * scale_f);
+    glUniform1f(app->u_inset_px, 2.0f * scale_f);
+    glUniform1f(app->u_overscan, app->overscan);
+    glUniform1f(app->u_aspect, aspect);
+    glUniform1f(app->u_time, t);
+    glUniform1i(app->u_tex, 0);
+
+    // In preview mode, paint bg_deep strictly inside the slanted slice clip
+    if (app->is_preview) {
+        glUniform1i(app->u_solid_mode, 1);
+        glUniform3f(app->u_solid_color, app->bg_r, app->bg_g, app->bg_b);
+        glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
+    }
+
+    glUniform1i(app->u_solid_mode, 0);
+    glActiveTexture(GL_TEXTURE0);
+
+    for (int i = 0; i < app->layer_count; i++) {
+        const GpuLayer* L = &app->layers[i];
+        glBindTexture(GL_TEXTURE_2D, L->tex);
+
+        glUniform4f(app->u_rect, L->rect_x, L->rect_y, L->rect_w, L->rect_h);
+        glUniform2f(app->u_parallax, (app->gaze_x + app->ws_x) * L->depth, app->gaze_y * L->depth);
+        glUniform2f(app->u_scroll, L->scroll_x * t, L->scroll_y * t);
+        glUniform1f(app->u_spin_angle, L->spin * t);
+        glUniform2f(app->u_pivot, L->rect_x + 0.5f * L->rect_w, L->rect_y + 0.5f * L->rect_h);
+        glUniform2f(app->u_sway, L->sway_amp, L->sway_hz);
+        glUniform1f(app->u_sway_phase, L->sway_phase);
+        glUniform1i(app->u_anchor, L->anchor);
+        glUniform1i(app->u_shader, L->shader);
+
+        float alpha = 1.0f;
+        if (L->pulse_amp > 0.0f) {
+            alpha = 1.0f - L->pulse_amp * 0.5f * (1.0f - cosf(TWO_PI * L->pulse_hz * t));
+        }
+
+        // Light mode additive safety: render additive as 0.65x normal premultiplied alpha
+        float additive = 0.0f;
+        if (L->blend == OM_BLEND_ADD) {
+            if (app->is_light) {
+                alpha *= 0.65f;
+                additive = 0.0f;
+            } else {
+                additive = 1.0f;
+            }
+        }
+        glUniform1f(app->u_alpha, alpha);
+        glUniform1f(app->u_additive, additive);
+
+        glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
+    }
+
+    glBindVertexArray(0);
+}
+
+static void render_frame(App* app) {
+    if (app->buf_w <= 0 || app->buf_h <= 0) return;
+
+    glViewport(0, 0, app->buf_w, app->buf_h);
+
+    bool force_full = app->need_full_redraw || app->full_init_frames > 0;
+    bool use_scissor = (!app->is_preview && !app->is_screensaver &&
+                        app->hypr_plugin_active && !force_full &&
+                        app->opaque_rect_count > 0 && app->opaque_rect_count <= MAX_DAMAGE_RECTS &&
+                        app->logical_w > 0 && app->logical_h > 0);
+    if (app->full_init_frames > 0) {
+        app->full_init_frames--;
+    }
+
+    EGLint dmg[MAX_DAMAGE_RECTS * 4];
+    int n_dmg = 0;
+
+    if (use_scissor) {
+        double sx = (double)app->buf_w / (double)app->logical_w;
+        double sy = (double)app->buf_h / (double)app->logical_h;
+        int64_t area = 0;
+        for (int i = 0; i < app->opaque_rect_count; i++) {
+            const RectI* r = &app->opaque_rects[i];
+            int bx1 = (int)floor((double)r->x * sx);
+            int by1 = (int)floor((double)r->y * sy);
+            int bx2 = (int)ceil((double)(r->x + r->w) * sx);
+            int by2 = (int)ceil((double)(r->y + r->h) * sy);
+            if (bx1 < 0) bx1 = 0;
+            if (by1 < 0) by1 = 0;
+            if (bx2 > app->buf_w) bx2 = app->buf_w;
+            if (by2 > app->buf_h) by2 = app->buf_h;
+            int bw = bx2 - bx1;
+            int bh = by2 - by1;
+            if (bw <= 0 || bh <= 0) continue;
+            int by_gl = app->buf_h - by2;
+            dmg[n_dmg * 4 + 0] = bx1;
+            dmg[n_dmg * 4 + 1] = by_gl;
+            dmg[n_dmg * 4 + 2] = bw;
+            dmg[n_dmg * 4 + 3] = bh;
+            n_dmg++;
+            area += (int64_t)bw * (int64_t)bh;
+        }
+        // If damage covers almost entire screen, one full pass is faster
+        if (n_dmg == 0 || area >= (int64_t)((double)app->buf_w * (double)app->buf_h * 0.85)) {
+            use_scissor = false;
+        }
+    }
+
+    if (use_scissor) {
+        glEnable(GL_SCISSOR_TEST);
+        for (int i = 0; i < n_dmg; i++) {
+            glScissor(dmg[i * 4 + 0], dmg[i * 4 + 1], dmg[i * 4 + 2], dmg[i * 4 + 3]);
+            draw_scene_pass(app);
+        }
+        glDisable(GL_SCISSOR_TEST);
+    } else {
+        glDisable(GL_SCISSOR_TEST);
+        draw_scene_pass(app);
+    }
+
+    if (!app->frame_cb) {
+        app->frame_cb = wl_surface_frame(app->surface);
+        wl_callback_add_listener(app->frame_cb, &frame_listener, app);
+        app->frame_pending = true;
+    }
+
+    if (use_scissor && app->swap_damage_fn && n_dmg > 0) {
+        app->swap_damage_fn(app->egl_dpy, app->egl_surf, dmg, n_dmg);
+    } else {
+        eglSwapBuffers(app->egl_dpy, app->egl_surf);
+    }
+
+    app->need_redraw = false;
+    app->need_full_redraw = false;
+}
+
+// ------------------------------------------------------------------ Auto-poster helper
+
+static void resolve_auto_poster_path(App* app) {
+    app->auto_poster_path[0] = '\0';
+    if (!app->is_preview) return;
+    const char* source = getenv("OMARCHY_AMBIENT_SOURCE");
+    if (!source || !*source) return;
+
+    // Check if scene already ships its own poster
+    const char* src_dir = getenv("OMARCHY_AMBIENT_SOURCE_DIR");
+    char dir_fallback[PATH_MAX];
+    if (!src_dir || !*src_dir) {
+        snprintf(dir_fallback, sizeof(dir_fallback), "%s", app->scene_path);
+        src_dir = dirname(dir_fallback);
+    }
+    static const char* const exts[] = { ".jpg", ".png", ".webp" };
+    for (int i = 0; i < 3; i++) {
+        char own[PATH_MAX];
+        snprintf(own, sizeof(own), "%s/poster%s", src_dir, exts[i]);
+        if (access(own, F_OK) == 0) return;
+        snprintf(own, sizeof(own), "%s/%s%s", src_dir, source, exts[i]);
+        if (access(own, F_OK) == 0) return;
+    }
+
+    const char* xdg_cache = getenv("XDG_CACHE_HOME");
+    const char* home = getenv("HOME");
+    if (!home) home = "";
+    char cache_poster[PATH_MAX];
+    if (xdg_cache && *xdg_cache) {
+        snprintf(cache_poster, sizeof(cache_poster), "%s/omarchy-ambient/web/posters/%s.png", xdg_cache, source);
+    } else {
+        snprintf(cache_poster, sizeof(cache_poster), "%s/.cache/omarchy-ambient/web/posters/%s.png", home, source);
+    }
+
+    struct stat st_scene, st_poster;
+    if (stat(app->scene_path, &st_scene) == 0 && stat(cache_poster, &st_poster) == 0) {
+        if (st_poster.st_mtime >= st_scene.st_mtime) return;
+    }
+    snprintf(app->auto_poster_path, sizeof(app->auto_poster_path), "%s", cache_poster);
+}
+
+// ------------------------------------------------------------------ Usage & Main
+
+static void print_usage(FILE* out) {
+    fprintf(out,
+        "Usage: omarchy-ambient-svg <scene.svg> [options]\n"
+        "  --check                 Validate SVG + layers + librsvg load headlessly\n"
+        "  --poster <out.png>      Render themed poster PNG headlessly\n"
+        "  --preview <skew>        Carousel live preview mode with slanted clip\n"
+        "  --preview-rect x,y,w,h  Preview box in logical pixels (or OMARCHY_AMBIENT_RECT)\n"
+        "  --output <name>         Target Wayland output name\n"
+        "  --layer <layer>         bottom | overlay | background | top\n"
+        "  --fps <N|auto>          Frame rate cap (1..240 or auto)\n"
+        "  --namespace <ns>        Layer surface namespace\n");
+}
+
+static enum zwlr_layer_shell_v1_layer resolve_layer_enum(const App* app) {
+    if (app->layer_str[0]) {
+        if (strcmp(app->layer_str, "background") == 0) return ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
+        if (strcmp(app->layer_str, "top") == 0) return ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+        if (strcmp(app->layer_str, "overlay") == 0) return ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+        return ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+    }
+    if (app->is_preview || app->is_screensaver) return ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+    return ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+}
+
+int main(int argc, char** argv) {
+    App app;
+    memset(&app, 0, sizeof(app));
+    app.hypr_fd = -1;
+    app.timer_fd = -1;
+    app.chosen_output_idx = -1;
+    app.scale_120 = 120;
+    app.int_scale = 1;
+    app.visible_pct = 100.0f;
+
+    bool mode_check = false;
+    const char* poster_out = NULL;
+
+    // Read environment defaults first (CLI flags override them)
+    snprintf(app.output_name, sizeof(app.output_name), "%s", env_or("OMARCHY_AMBIENT_OUTPUT", ""));
+    const char* placement = env_or("OMARCHY_AMBIENT_PLACEMENT", "background");
+    if (strcmp(placement, "screensaver") == 0) app.is_screensaver = true;
+    snprintf(app.layer_str, sizeof(app.layer_str), "%s", env_or("OMARCHY_AMBIENT_LAYER", ""));
+    snprintf(app.ns_str, sizeof(app.ns_str), "%s", env_or("OMARCHY_AMBIENT_NAMESPACE", ""));
+
+    const char* env_fps = env_or("OMARCHY_AMBIENT_FPS", env_or("OMARCHY_AMBIENT_SETTING_FPS", "auto"));
+    app.user_fps = parse_fps_str(env_fps);
+
+    const char* bat_mode = env_or("OMARCHY_AMBIENT_ON_BATTERY", "20fps");
+    if (strcmp(bat_mode, "full") == 0) app.battery_mode = BAT_MODE_FULL;
+    else if (strcmp(bat_mode, "off") == 0) app.battery_mode = BAT_MODE_OFF;
+    else app.battery_mode = BAT_MODE_20FPS;
+
+    snprintf(app.power_supplies_path, sizeof(app.power_supplies_path), "%s",
+             env_or("OMARCHY_AMBIENT_POWER_SUPPLIES", "/sys/class/power_supply"));
+
+    if (parse_rect_str(getenv("OMARCHY_AMBIENT_RECT"), &app.preview_rect)) {
+        app.has_preview_rect = true;
+    }
+
+    // Parse CLI arguments
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(stdout);
+            return 0;
+        } else if (strcmp(argv[i], "--check") == 0) {
+            mode_check = true;
+        } else if (strcmp(argv[i], "--poster") == 0 && i + 1 < argc) {
+            poster_out = argv[++i];
+        } else if (strcmp(argv[i], "--preview") == 0) {
+            app.is_preview = true;
+            if (i + 1 < argc && (isdigit((unsigned char)argv[i + 1][0]) ||
+                (argv[i + 1][0] == '-' && isdigit((unsigned char)argv[i + 1][1])))) {
+                int sk = (int)strtol(argv[++i], NULL, 10);
+                if (sk < -200) sk = -200;
+                if (sk > 200) sk = 200;
+                app.preview_skew = sk;
+            }
+        } else if (strcmp(argv[i], "--preview-rect") == 0 && i + 1 < argc) {
+            if (!parse_rect_str(argv[++i], &app.preview_rect)) {
+                fprintf(stderr, "omarchy-ambient-svg: invalid --preview-rect\n");
+                return 2;
+            }
+            app.has_preview_rect = true;
+        } else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
+            snprintf(app.output_name, sizeof(app.output_name), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--layer") == 0 && i + 1 < argc) {
+            snprintf(app.layer_str, sizeof(app.layer_str), "%s", argv[++i]);
+            if (strcmp(app.layer_str, "overlay") == 0 && !app.is_preview &&
+                !getenv("OMARCHY_AMBIENT_PLACEMENT")) {
+                // Explicit --layer overlay without placement keeps overlay layer
+            }
+        } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
+            app.user_fps = parse_fps_str(argv[++i]);
+        } else if (strcmp(argv[i], "--namespace") == 0 && i + 1 < argc) {
+            snprintf(app.ns_str, sizeof(app.ns_str), "%s", argv[++i]);
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "omarchy-ambient-svg: unknown option %s\n", argv[i]);
+            print_usage(stderr);
+            return 2;
+        } else if (!app.scene_path) {
+            app.scene_path = argv[i];
+        } else {
+            fprintf(stderr, "omarchy-ambient-svg: unexpected argument %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    if (!app.scene_path) {
+        print_usage(stderr);
+        return 2;
+    }
+
+    // Headless modes (no Wayland / EGL required)
+    if (mode_check) {
+        return om_svg_check_file(app.scene_path);
+    }
+    if (poster_out) {
+        return om_svg_render_poster(app.scene_path, poster_out);
+    }
+
+    // Signals (no SA_RESTART so poll() wakes cleanly)
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    probe_power_supplies(app.power_supplies_path, &app.has_charger, &app.on_battery);
+    app.last_battery_check = now_monotonic();
+    resolve_auto_poster_path(&app);
+
+    // 1. Connect to Wayland and create layer surface BEFORE fork/EGL so we know exact output size
+    app.display = wl_display_connect(NULL);
+    if (!app.display) {
+        fprintf(stderr, "omarchy-ambient-svg: cannot connect to Wayland display\n");
+        return 1;
+    }
+    app.registry = wl_display_get_registry(app.display);
+    wl_registry_add_listener(app.registry, &registry_listener, &app);
+    wl_display_roundtrip(app.display);
+    wl_display_roundtrip(app.display); // receive wl_output.name/scale and wl_seat capabilities
+
+    if (!app.compositor || !app.layer_shell) {
+        fprintf(stderr, "omarchy-ambient-svg: compositor lacks wl_compositor or zwlr_layer_shell_v1\n");
+        return 1;
+    }
+
+    struct wl_output* target_output = NULL;
+    if (app.output_name[0]) {
+        for (int i = 0; i < app.output_count; i++) {
+            if (strcmp(app.outputs[i].name, app.output_name) == 0) {
+                target_output = app.outputs[i].wl_output;
+                app.chosen_output_idx = i;
+                app.int_scale = app.outputs[i].scale > 0 ? app.outputs[i].scale : 1;
+                break;
+            }
+        }
+    } else if (app.output_count > 0) {
+        app.chosen_output_idx = 0;
+        app.int_scale = app.outputs[0].scale > 0 ? app.outputs[0].scale : 1;
+    }
+
+    app.surface = wl_compositor_create_surface(app.compositor);
+    if (app.frac_mgr && app.viewporter) {
+        app.frac_scale = wp_fractional_scale_manager_v1_get_fractional_scale(app.frac_mgr, app.surface);
+        wp_fractional_scale_v1_add_listener(app.frac_scale, &frac_listener, &app);
+        app.viewport = wp_viewporter_get_viewport(app.viewporter, app.surface);
+    }
+
+    const char* ns = app.ns_str[0] ? app.ns_str
+                                   : (app.is_preview ? "omarchy-ambient-selector-web" : "omarchy-ambient");
+    app.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+        app.layer_shell, app.surface, target_output, resolve_layer_enum(&app), ns);
+    zwlr_layer_surface_v1_add_listener(app.layer_surface, &layer_listener, &app);
+    zwlr_layer_surface_v1_set_exclusive_zone(app.layer_surface, -1);
+
+    if (app.is_screensaver) {
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            app.layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+    } else {
+        zwlr_layer_surface_v1_set_keyboard_interactivity(
+            app.layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    }
+
+    if (app.is_preview && app.has_preview_rect) {
+        zwlr_layer_surface_v1_set_anchor(app.layer_surface,
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+        zwlr_layer_surface_v1_set_margin(app.layer_surface,
+            app.preview_rect.y, 0, 0, app.preview_rect.x);
+        zwlr_layer_surface_v1_set_size(app.layer_surface,
+            (uint32_t)app.preview_rect.w, (uint32_t)app.preview_rect.h);
+    } else {
+        zwlr_layer_surface_v1_set_anchor(app.layer_surface,
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_size(app.layer_surface, 0, 0);
+    }
+
+    wl_surface_commit(app.surface);
+    while (!app.configured && !app.closed && !g_quit) {
+        if (wl_display_dispatch(app.display) < 0) {
+            fprintf(stderr, "omarchy-ambient-svg: Wayland connection lost during configure\n");
+            return 1;
+        }
+    }
+    if (app.closed || g_quit) return 0;
+
+    // 2. Forked memfd rasterizer child BEFORE EGL initialization (0 bytes librsvg/cairo heap in parent!)
+    int memfd = memfd_create("omarchy-svg", MFD_CLOEXEC);
+    if (memfd < 0) {
+        fprintf(stderr, "omarchy-ambient-svg: memfd_create failed: %s\n", strerror(errno));
+        return 1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "omarchy-ambient-svg: fork failed: %s\n", strerror(errno));
+        close(memfd);
+        return 1;
+    }
+    if (pid == 0) {
+        int rc = om_rasterize_to_memfd_child(
+            memfd, app.scene_path, app.buf_w, app.buf_h,
+            app.on_battery, app.is_preview, app.auto_poster_path);
+        _exit(rc);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) break;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "omarchy-ambient-svg: rasterizer child failed\n");
+        close(memfd);
+        return 1;
+    }
+
+    // 3. Initialize EGL / GLES 3.0 & upload textures from memfd
+    if (!init_egl_and_gl(&app)) {
+        close(memfd);
+        return 1;
+    }
+    if (!upload_layers_from_memfd(&app, memfd)) {
+        close(memfd);
+        return 1;
+    }
+    close(memfd);
+
+    // 4. Hyprland IPC & timerfd
+    hypr_init(&app);
+
+    app.timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (app.timer_fd < 0) {
+        fprintf(stderr, "omarchy-ambient-svg: timerfd_create failed\n");
+        return 1;
+    }
+
+    app.start_time = now_monotonic();
+    app.last_frame_time = app.start_time;
+    app.last_pointer_time = app.start_time - 10.0;
+    app.need_redraw = true;
+    app.need_full_redraw = true;
+    app.full_init_frames = 4;
+
+    // Initial render
+    step_physics(&app, app.start_time);
+    render_frame(&app);
+
+    // 5. Event-driven poll loop (0% CPU when occluded or static-settled)
+    int wl_fd = wl_display_get_fd(app.display);
+    bool timer_due = false;
+
+    while (!g_quit && !app.closed) {
+        double now = now_monotonic();
+
+        // Periodically refresh battery status (every 5s while awake)
+        if (app.has_charger && (now - app.last_battery_check) >= 5.0) {
+            bool hc = false, ob = false;
+            probe_power_supplies(app.power_supplies_path, &hc, &ob);
+            app.has_charger = hc;
+            app.on_battery = ob;
+            app.last_battery_check = now;
+        }
+
+        bool physics_active = app.has_anim ||
+                              (app.ws_x != app.ws_target || app.ws_v != 0.0f) ||
+                              (app.pointer_active && !app.cursor_over_window && (now - app.last_pointer_time) < 8.0) ||
+                              (app.gaze_x != 0.0f || app.gaze_y != 0.0f) ||
+                              ((app.is_screensaver || app.is_preview) && app.has_parallax);
+
+        int fps = compute_target_fps(&app, now, physics_active);
+
+        if (fps < 0) {
+            // Occluded or static-settled: disarm timer, zero wakeups!
+            arm_timer_ms(app.timer_fd, 0);
+            timer_due = false;
+        } else if (!app.frame_pending && (app.need_redraw || fps == 0 || timer_due)) {
+            bool still_moving = step_physics(&app, now);
+            render_frame(&app);
+            timer_due = false;
+            int next_fps = compute_target_fps(&app, now, still_moving);
+            if (next_fps > 0) {
+                int period_ms = (int)lrint(1000.0 / (double)next_fps);
+                if (period_ms < 4) period_ms = 4;
+                arm_timer_ms(app.timer_fd, period_ms);
+            } else {
+                arm_timer_ms(app.timer_fd, 0);
+            }
+        } else if (fps > 0 && !timer_due) {
+            // Ensure timer is armed if we woke up from sleep into capped mode
+            struct itimerspec cur;
+            if (timerfd_gettime(app.timer_fd, &cur) == 0 &&
+                cur.it_value.tv_sec == 0 && cur.it_value.tv_nsec == 0) {
+                int period_ms = (int)lrint(1000.0 / (double)fps);
+                if (period_ms < 4) period_ms = 4;
+                arm_timer_ms(app.timer_fd, period_ms);
+            }
+        }
+
+        while (wl_display_prepare_read(app.display) != 0) {
+            wl_display_dispatch_pending(app.display);
+        }
+        if (wl_display_flush(app.display) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(app.display);
+            break;
+        }
+
+        struct pollfd fds[4];
+        nfds_t nfds = 0;
+        int idx_wl = (int)nfds;
+        fds[nfds++] = (struct pollfd){ .fd = wl_fd, .events = POLLIN };
+        int idx_tm = (int)nfds;
+        fds[nfds++] = (struct pollfd){ .fd = app.timer_fd, .events = POLLIN };
+        int idx_hy = -1;
+        if (app.hypr_fd >= 0) {
+            idx_hy = (int)nfds;
+            fds[nfds++] = (struct pollfd){ .fd = app.hypr_fd, .events = POLLIN };
+        }
+        int idx_in = -1;
+        if (app.is_preview) {
+            idx_in = (int)nfds;
+            fds[nfds++] = (struct pollfd){ .fd = STDIN_FILENO, .events = POLLIN | POLLHUP | POLLERR };
+        }
+
+        int pr = poll(fds, nfds, -1);
+        if (pr < 0) {
+            wl_display_cancel_read(app.display);
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        if (fds[idx_wl].revents & POLLIN) {
+            if (wl_display_read_events(app.display) < 0) break;
+            wl_display_dispatch_pending(app.display);
+        } else {
+            wl_display_cancel_read(app.display);
+            if (fds[idx_wl].revents & (POLLHUP | POLLERR)) break;
+        }
+
+        if (fds[idx_tm].revents & POLLIN) {
+            uint64_t exp = 0;
+            ssize_t r = read(app.timer_fd, &exp, sizeof(exp));
+            (void)r;
+            timer_due = true;
+        }
+
+        if (idx_hy >= 0 && (fds[idx_hy].revents & (POLLIN | POLLHUP | POLLERR))) {
+            hypr_drain_socket2(&app);
+        }
+
+        if (idx_in >= 0 && (fds[idx_in].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char sink[256];
+            ssize_t r = read(STDIN_FILENO, sink, sizeof(sink));
+            if (r <= 0) {
+                break; // Carousel closed stdin -> exit cleanly
+            }
+        }
+    }
+
+    // Cleanup
+    if (app.timer_fd >= 0) close(app.timer_fd);
+    if (app.hypr_fd >= 0) close(app.hypr_fd);
+    if (app.frame_cb) wl_callback_destroy(app.frame_cb);
+
+    if (app.egl_dpy != EGL_NO_DISPLAY) {
+        for (int i = 0; i < app.layer_count; i++) {
+            if (app.layers[i].tex) glDeleteTextures(1, &app.layers[i].tex);
+        }
+        if (app.vbo) glDeleteBuffers(1, &app.vbo);
+        if (app.ebo) glDeleteBuffers(1, &app.ebo);
+        if (app.vao) glDeleteVertexArrays(1, &app.vao);
+        if (app.prog) glDeleteProgram(app.prog);
+        eglMakeCurrent(app.egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (app.egl_surf != EGL_NO_SURFACE) eglDestroySurface(app.egl_dpy, app.egl_surf);
+        if (app.egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(app.egl_dpy, app.egl_ctx);
+        eglTerminate(app.egl_dpy);
+    }
+    if (app.egl_win) wl_egl_window_destroy(app.egl_win);
+    if (app.layer_surface) zwlr_layer_surface_v1_destroy(app.layer_surface);
+    if (app.frac_scale) wp_fractional_scale_v1_destroy(app.frac_scale);
+    if (app.viewport) wp_viewport_destroy(app.viewport);
+    if (app.surface) wl_surface_destroy(app.surface);
+    if (app.pointer) wl_pointer_destroy(app.pointer);
+    if (app.seat) wl_seat_destroy(app.seat);
+    for (int i = 0; i < app.output_count; i++) {
+        if (app.outputs[i].wl_output) wl_output_destroy(app.outputs[i].wl_output);
+    }
+    if (app.frac_mgr) wp_fractional_scale_manager_v1_destroy(app.frac_mgr);
+    if (app.viewporter) wp_viewporter_destroy(app.viewporter);
+    if (app.layer_shell) zwlr_layer_shell_v1_destroy(app.layer_shell);
+    if (app.compositor) wl_compositor_destroy(app.compositor);
+    if (app.registry) wl_registry_destroy(app.registry);
+    if (app.display) wl_display_disconnect(app.display);
+    return 0;
+}

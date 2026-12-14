@@ -25,11 +25,13 @@ if [[ -d $root/sources ]]; then
   layer_lib=$root/build/omarchy-ambient-layer.so
   dismiss_helper=$root/build/omarchy-ambient-dismiss
   web_host=$root/web/host.py
+  svg_host=$root/build/omarchy-ambient-svg
 else
   builtin_sources=$root/share/omarchy-ambient/sources
   layer_lib=$root/lib/omarchy-ambient/omarchy-ambient-layer.so
   dismiss_helper=$root/lib/omarchy-ambient/omarchy-ambient-dismiss
   web_host=$root/lib/omarchy-ambient/web/host.py
+  svg_host=$root/lib/omarchy-ambient/svg/omarchy-ambient-svg
 fi
 dismiss_helper=${OMARCHY_AMBIENT_DISMISS:-$dismiss_helper}
 
@@ -87,39 +89,41 @@ source_dir() {
 }
 
 plain_scene() {
-  [[ ! -f $2/source.conf && ! -e $2/run && -f $2/index.html ]]
+  [[ ! -f $2/source.conf && ! -e $2/run && (-f $2/index.html || -f $2/scene.svg) ]]
 }
 
 # A directory named for the scene is never a loose page's: its own
-# <id>.html is one of its files.
+# <id>.html or <id>.svg is one of its files.
 loose_scene() {
-  [[ ${2##*/} != "$1" && ! -e $2/$1 && -f $2/$1.html ]]
+  [[ ${2##*/} != "$1" && ! -e $2/$1 && (-f $2/$1.html || -f $2/$1.svg) ]]
 }
 
 source_ids() {
   local dir dirs conf id
   IFS=: read -ra dirs <<<"$SOURCE_PATH"
   for dir in "${dirs[@]}"; do
-    for conf in "$dir"/*/source.conf "$dir"/*/index.html "$dir"/*.html; do
+    for conf in "$dir"/*/source.conf "$dir"/*/index.html "$dir"/*/scene.svg "$dir"/*.html "$dir"/*.svg; do
       [[ -f $conf ]] || continue
       case $conf in
         */source.conf) id=$(basename "${conf%/source.conf}") ;;
         */index.html) id=$(basename "${conf%/index.html}") && plain_scene "$id" "${conf%/index.html}" || continue ;;
-        *) id=$(basename "${conf%.html}") && loose_scene "$id" "$dir" || continue ;;
+        */scene.svg) id=$(basename "${conf%/scene.svg}") && plain_scene "$id" "${conf%/scene.svg}" || continue ;;
+        *.html) id=$(basename "${conf%.html}") && loose_scene "$id" "$dir" || continue ;;
+        *.svg) id=$(basename "${conf%.svg}") && loose_scene "$id" "$dir" || continue ;;
       esac
       [[ $id =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && echo "$id"
     done
   done | awk '!seen[$0]++'
 }
 
-# What an HTML scene without a source.conf is: its page, the name in the
+# What an HTML or SVG scene without a source.conf is: its page, the name in the
 # page's <title>, 30 fps, and both places.
 scene_defaults() {
   local page title
   if loose_scene "$1" "$2"; then
-    page=$1.html
+    if [[ -f $2/$1.html ]]; then page=$1.html; else page=$1.svg; fi
   elif plain_scene "$1" "$2"; then
-    page=index.html
+    if [[ -f $2/index.html ]]; then page=index.html; else page=scene.svg; fi
   else
     return
   fi
@@ -146,11 +150,79 @@ setting() {
   echo "${value:-$4}"
 }
 
-# An HTML scene: a source with a page (index.html, or another named by page=,
-# or a url=) and no run of its own. omarchy-ambient web draws it.
+scene_page() {
+  local page
+  page=$(setting "$1" "$2" page)
+  if [[ -n $page ]]; then
+    echo "$page"
+  elif [[ -f $2/index.html ]]; then
+    echo index.html
+  elif [[ -f $2/scene.svg ]]; then
+    echo scene.svg
+  else
+    echo index.html
+  fi
+}
+
+# An HTML or SVG scene: a source with a page (index.html, scene.svg, or
+# another named by page=, or a url=) and no run of its own.
 web_source() {
   [[ ! -e $2/run ]] || return 1
-  [[ -n $(setting "$1" "$2" url) || -f $2/$(setting "$1" "$2" page index.html) ]]
+  [[ -n $(setting "$1" "$2" url) || -f $2/$(scene_page "$1" "$2") ]]
+}
+
+# Locates the native Wayland/EGL SVG renderer binary.
+svg_bin() {
+  if [[ -n ${OMARCHY_AMBIENT_SVG_BIN+x} ]]; then
+    [[ -x $OMARCHY_AMBIENT_SVG_BIN ]] && echo "$OMARCHY_AMBIENT_SVG_BIN" && return 0
+    return 1
+  fi
+  local candidate
+  for candidate in "$svg_host" "$root/lib/omarchy-ambient/svg/omarchy-ambient-svg" "$root/build/omarchy-ambient-svg" /usr/lib/omarchy-ambient/svg/omarchy-ambient-svg; do
+    [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
+  done
+  return 1
+}
+
+# Classifies a scene source as "svg" (native omarchy-ambient-svg) or "web"
+# (WebKitGTK), or returns nothing for sources with their own run script.
+# Only runs at start/run/preview/check, never during list.
+scene_engine() {
+  local id=$1 dir=$2 page engine bin
+  web_source "$id" "$dir" || return 1
+  if [[ -n $(setting "$id" "$dir" url) ]]; then
+    echo web
+    return 0
+  fi
+  page=$(scene_page "$id" "$dir")
+  if [[ ${page,,} != *.svg ]]; then
+    echo web
+    return 0
+  fi
+  engine=$(setting "$id" "$dir" engine)
+  case ${engine,,} in
+    web)
+      echo web
+      return 0
+      ;;
+    native)
+      if svg_bin >/dev/null; then
+        echo svg
+      else
+        echo web
+      fi
+      return 0
+      ;;
+  esac
+  if grep -qiE '<script|<animate|<set[[:space:]/>]|@keyframes|animation(-name)?[[:space:]]*:|<foreignObject|<\?xml-stylesheet|[[:space:]]on(load|click|begin|end|repeat|mouse[a-z]+)=' "$dir/$page" 2>/dev/null; then
+    echo web
+    return 0
+  fi
+  if bin=$(svg_bin) && "$bin" --check "$dir/$page" >/dev/null 2>&1; then
+    echo svg
+  else
+    echo web
+  fi
 }
 
 # WebKitGTK 4.1 and PyGObject draw HTML scenes; every Omarchy has them, for Aether.
@@ -161,7 +233,7 @@ web_ready() {
 # A need is a command, or alternatives joined by | when any one will do.
 missing_needs() {
   local need alternative met
-  if web_source "$1" "$2"; then
+  if web_source "$1" "$2" && [[ $(scene_engine "$1" "$2") == web ]]; then
     command -v python3 >/dev/null || echo python3
     web_ready || echo webkit2gtk-4.1
   fi
@@ -364,20 +436,56 @@ load_hyprland_plugin() {
   hyprctl plugin load "$HYPRLAND_PLUGIN" &>/dev/null && compositor_view >/dev/null
 }
 
+# Populates ambient_state[OUT]=STATE from `hyprctl ambient` so the supervisor
+# can answer visibility queries from socket2 `ambient>>` events with zero forks.
+sync_ambient_state() {
+  local view out st _
+  ambient_state=()
+  view=$(compositor_view) || return 1
+  while read -r out st _; do
+    [[ -n $out && $st =~ ^(visible|covered|off|locked)$ ]] && ambient_state[$out]=$st
+  done <<<"$view"
+  last_ambient_sync=$SECONDS
+  ((${#ambient_state[@]} > 0))
+}
+
 # The outputs where a background can be seen: none while the session is
 # locked or the screensaver covers them, and none that is off or shows a
 # fullscreen window, or, with the plugin, is covered by windows almost
-# edge to edge. One hyprctl call answers all of it.
+# edge to edge. One hyprctl call answers all of it (or zero forks when
+# ambient_state is cached from the compositor plugin).
 #
 # A screensaver is on top of everything, fullscreen windows included, and
 # only an output that is off hides it. It ends when the session locks, so it
 # hears about that as a "locked" line.
 visible_outputs() {
-  local view
+  local view out st _
   if [[ $placement == screensaver ]]; then
-    if view=$(compositor_view); then
-      awk '$2 == "locked" { locked = 1 } $2 != "off" { on[++n] = $1 }
-        END { if (locked) print "locked"; else for (i = 1; i <= n; i++) print on[i] }' <<<"$view"
+    if ((${#ambient_state[@]} > 0)); then
+      local locked=false on=()
+      for out in "${!ambient_state[@]}"; do
+        st=${ambient_state[$out]}
+        [[ $st == locked ]] && locked=true
+        [[ $st != off && -n $out ]] && on+=("$out")
+      done
+      if $locked; then
+        printf 'locked\n'
+      elif ((${#on[@]} > 0)); then
+        printf '%s\n' "${on[@]}"
+      fi
+      return
+    fi
+    if [[ ${compositor:-true} != false ]] && view=$(compositor_view); then
+      local locked=false on=()
+      while read -r out st _; do
+        [[ $st == locked ]] && locked=true
+        [[ $st != off && -n $out ]] && on+=("$out")
+      done <<<"$view"
+      if $locked; then
+        printf 'locked\n'
+      elif ((${#on[@]} > 0)); then
+        printf '%s\n' "${on[@]}"
+      fi
       return
     fi
     hyprctl -j monitors | jq -r '
@@ -390,8 +498,16 @@ visible_outputs() {
   screensaver_running && return
   [[ $battery_mode == off ]] && on_battery && return
 
-  if view=$(compositor_view); then
-    awk '$2 == "visible" { print $1 }' <<<"$view"
+  if ((${#ambient_state[@]} > 0)); then
+    for out in "${!ambient_state[@]}"; do
+      [[ ${ambient_state[$out]} == visible && -n $out ]] && printf '%s\n' "$out"
+    done
+    return
+  fi
+  if [[ ${compositor:-true} != false ]] && view=$(compositor_view); then
+    while read -r out st _; do
+      [[ $st == visible && -n $out ]] && printf '%s\n' "$out"
+    done <<<"$view"
     return
   fi
 
@@ -410,23 +526,20 @@ visible_outputs() {
 # dismiss helper ("ready", "activity", and "dismiss>>" when it exits). Both
 # hear about Hyprland ending.
 events() {
-  # Hyprland closes the socket when it ends, and a session that ended leaves
-  # nothing to draw on: a new one does not inherit its programs.
-  { socat -u "UNIX-CONNECT:$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock" -; echo "hyprland>>ended"; } &
   if [[ $PLACEMENT == screensaver ]]; then
     if [[ -n $DISMISS ]]; then
       { "$DISMISS" --grace "$GRACE_MS"; echo "dismiss>>$?"; } &
     fi
   else
-    inotifywait -m -q -e create,moved_to --format 'background>>%f' "$STATE_DIR/current" &
-    inotifywait -m -q -e close_write --format 'screensaver>>%f' "$RUN_DIR" &
+    local dirs=("$RUN_DIR")
+    [[ -d $STATE_DIR/current ]] && dirs=("$STATE_DIR/current" "${dirs[@]}")
+    inotifywait -m -q -e create,moved_to,close_write --format 'fs>>%w|%e|%f' "${dirs[@]}" &
   fi
-
-  # Locking, monitors turning off and unplugging the charger send no event,
-  # and a program that died gets restarted on the next tick. A screensaver
-  # ticks faster, so it gives way to the lock screen promptly.
-  while sleep "$TICK"; do echo tick; done &
-  wait
+  # Hyprland closes the socket when it ends, and a session that ended leaves
+  # nothing to draw on: a new one does not inherit its programs. Running socat
+  # in the foreground avoids an extra persistent bash subshell.
+  socat -u "UNIX-CONNECT:$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock" -
+  echo "hyprland>>ended"
 }
 
 # A freshly launched background on a covered output needs a moment to map its
@@ -436,18 +549,35 @@ events() {
 STARTUP_GRACE=${OMARCHY_AMBIENT_STARTUP_GRACE:-3}
 
 starting_covered() {
-  local output=$1 view
+  local output=$1 view out st _ found=false
   [[ $placement == background ]] || return 1
   ${seen[$output]:-false} && return 1
   ((SECONDS - started[$output] < STARTUP_GRACE)) || return 1
   screensaver_running && return 1
   [[ $battery_mode == off ]] && on_battery && return 1
-  view=$(compositor_view) || return 1
-  if [[ $output == '*' ]]; then
-    awk '$2 == "locked" { exit 1 } $2 == "covered" { found = 1 } END { exit !found }' <<<"$view"
-  else
-    awk -v out="$output" '$2 == "locked" { exit 1 } $1 == out && $2 == "covered" { found = 1 } END { exit !found }' <<<"$view"
+  if ((${#ambient_state[@]} > 0)); then
+    for out in "${!ambient_state[@]}"; do
+      st=${ambient_state[$out]}
+      [[ $st == locked ]] && return 1
+      if [[ $output == '*' ]]; then
+        [[ $st == covered ]] && found=true
+      else
+        [[ $out == "$output" && $st == covered ]] && found=true
+      fi
+    done
+    $found
+    return
   fi
+  [[ ${compositor:-true} != false ]] && view=$(compositor_view) || return 1
+  while read -r out st _; do
+    [[ $st == locked ]] && return 1
+    if [[ $output == '*' ]]; then
+      [[ $st == covered ]] && found=true
+    else
+      [[ $out == "$output" && $st == covered ]] && found=true
+    fi
+  done <<<"$view"
+  $found
 }
 
 # The outputs to cover: each monitor, the focused one, or a single program
@@ -461,7 +591,7 @@ targets() {
 }
 
 launch() {
-  local output=$1 width= height= scale= refresh= work run
+  local output=$1 width= height= scale= refresh= work run svg_exec
 
   if [[ $output != '*' ]]; then
     read -r width height scale refresh < <(hyprctl -j monitors | jq -r --arg output "$output" '.[] | select(.name == $output) | "\(.width) \(.height) \(.scale) \(.refreshRate // "")"')
@@ -471,12 +601,20 @@ launch() {
   work=$runtime/${output/\*/all}
   mkdir -p "$work"
 
-  # An HTML scene has no run of its own.
-  run=("$dir/run")
-  web_source "$id" "$dir" && run=("$self" web)
-  OMARCHY_AMBIENT_OUTPUT=${output#\*} OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
-    OMARCHY_AMBIENT_SCALE=$scale OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_RUNTIME=$work OMARCHY_AMBIENT_CHOICE=$choice \
-    setsid "${run[@]}" ${choice:+"$choice"} </dev/null 8>&- &
+  # An HTML or SVG scene has no run of its own.
+  if [[ ${scene_kind:-} == svg ]] && svg_exec=$(svg_bin); then
+    run=("$svg_exec" "$dir/$scene_file")
+    OMARCHY_AMBIENT_FPS=$(setting "$id" "$dir" fps auto) \
+      OMARCHY_AMBIENT_OUTPUT=${output#\*} OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
+      OMARCHY_AMBIENT_SCALE=$scale OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_RUNTIME=$work OMARCHY_AMBIENT_CHOICE=$choice \
+      setsid "${run[@]}" </dev/null 8>&- &
+  else
+    run=("$dir/run")
+    web_source "$id" "$dir" && run=("$self" web)
+    OMARCHY_AMBIENT_OUTPUT=${output#\*} OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
+      OMARCHY_AMBIENT_SCALE=$scale OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_RUNTIME=$work OMARCHY_AMBIENT_CHOICE=$choice \
+      setsid "${run[@]}" ${choice:+"$choice"} </dev/null 8>&- &
+  fi
 
   program[$output]=$!
   started[$output]=$SECONDS
@@ -498,15 +636,15 @@ any_alive() {
 end_groups() {
   local pid i
   for pid in "$@"; do
-    kill -CONT -- -"$pid" 2>/dev/null
-    kill -TERM -- -"$pid" 2>/dev/null
+    kill -CONT -- -"$pid" "$pid" 2>/dev/null
+    kill -TERM -- -"$pid" "$pid" 2>/dev/null
   done
   for ((i = 0; i < 30; i++)); do
     any_alive "$@" || return 0
     sleep 0.1
   done
   for pid in "$@"; do
-    kill -KILL -- -"$pid" 2>/dev/null
+    kill -KILL -- -"$pid" "$pid" 2>/dev/null
   done
 }
 
@@ -540,24 +678,43 @@ restart() {
   fi
 }
 
+# Pure-bash liveness check via /proc/<pid>/stat (0 forks/execs); zombies count as dead.
+pid_alive() {
+  local stat=
+  IFS= read -r -d '' stat 2>/dev/null <"/proc/$1/stat"
+  [[ -n $stat ]] || return 1
+  stat=${stat##*\) }
+  [[ ${stat:0:1} != [ZX] ]]
+}
+
 evaluate() {
-  local output visible pid status
+  local output visible pid status dead=()
 
   for output in "${!program[@]}"; do
     pid=${program[$output]}
-    [[ $(ps -o stat= -p "$pid" 2>/dev/null) == [^Z]* ]] && continue
-    # A screensaver that handles input itself ends by exiting 0.
-    if [[ $placement == screensaver && $input == own ]]; then
-      wait "$pid"
-      status=$?
-      ((status == 0)) && echo "ended by $output" && exit 0
-    fi
-    restart "$output"
+    pid_alive "$pid" && continue
+    dead+=("$output")
   done
+  if ((${#dead[@]} > 0)); then
+    if [[ $placement == screensaver && $input == own ]]; then
+      for output in "${dead[@]}"; do
+        wait "${program[$output]}"
+        status=$?
+        ((status == 0)) && echo "ended by $output" && exit 0
+      done
+    fi
+    for output in "${dead[@]}"; do
+      restart "$output"
+    done
+  fi
 
   [[ $pause == stop || $placement == screensaver ]] || return
   [[ $placement == screensaver ]] || power_note
-  visible=" $(visible_outputs | tr '\n' ' ') "
+  if [[ ${compositor:-false} == true ]] && ((SECONDS - last_ambient_sync >= ambient_resync)); then
+    sync_ambient_state || true
+  fi
+  visible=$(visible_outputs)
+  visible=" ${visible//$'\n'/ } "
   [[ $visible == *" locked "* ]] && echo "the session locked" && exit 0
 
   for output in "${!program[@]}"; do
@@ -609,14 +766,19 @@ await_dismiss_helper() {
 }
 
 supervise() {
-  id=$1 choice=$2 owe_paused=false cursor_hidden=false listener= power= compositor=false
-  declare -gA program=() started=() paused=() seen=() failures=()
+  id=$1 choice=$2 owe_paused=false cursor_hidden=false listener= power= compositor=false scene_kind= scene_file=
+  declare -gA program=() started=() paused=() seen=() failures=() ambient_state=()
+  local last_ambient_sync=0 ambient_resync=60
 
   dir=$(source_dir "$id") || exit 1
   outputs=$(setting "$id" "$dir" outputs each)
   pause=$(setting "$id" "$dir" pause stop)
   battery_mode=$(battery_mode "$id" "$dir")
   input=$(setting "$id" "$dir" input dismiss)
+  if web_source "$id" "$dir"; then
+    scene_kind=$(scene_engine "$id" "$dir")
+    scene_file=$(scene_page "$id" "$dir")
+  fi
   export_source_env "$id" "$dir"
   # The scenes keep their frame rate on battery only when told to.
   export OMARCHY_AMBIENT_ON_BATTERY=$battery_mode TTFX_BG_ON_BATTERY=$battery_mode
@@ -630,13 +792,14 @@ supervise() {
     owe_paused=true
   fi
 
-  local tick=5 dismiss=
+  local tick=5 dismiss= next_tick
   if [[ $placement == screensaver ]]; then
     tick=2
     [[ $input == own ]] || dismiss=$dismiss_helper
   fi
-  exec 3< <(exec setsid bash -c "$(declare -f events); $(printf 'STATE_DIR=%q RUN_DIR=%q PLACEMENT=%q TICK=%q DISMISS=%q GRACE_MS=%q' \
-    "$STATE_DIR" "$RUN_DIR" "$placement" "$tick" "$dismiss" "$GRACE_MS"); events" 8>&-)
+  next_tick=$((SECONDS + tick))
+  exec 3< <(exec setsid bash -c "$(declare -f events); $(printf 'STATE_DIR=%q RUN_DIR=%q PLACEMENT=%q DISMISS=%q GRACE_MS=%q' \
+    "$STATE_DIR" "$RUN_DIR" "$placement" "$dismiss" "$GRACE_MS"); events" 8>&-)
   listener=$!
 
   trap cleanup EXIT
@@ -649,7 +812,10 @@ supervise() {
     printf '%s %s\n' "$id" "$choice" >"$LIVE_FILE"
   fi
 
-  load_hyprland_plugin && compositor=true
+  if load_hyprland_plugin; then
+    compositor=true
+    sync_ambient_state || true
+  fi
 
   local output
   while read -r output; do
@@ -658,21 +824,74 @@ supervise() {
   ((${#program[@]} > 0)) || exit 1
   evaluate
 
-  local event
-  while read -r event <&3; do
-    case $event in
-      background\>\>background) clear_background; exit 0 ;;
-      activity) echo "the user is back" && exit 0 ;;
-      dismiss\>\>*) echo "the dismiss helper ended" && exit 1 ;;
-      hyprland\>\>ended) echo "Hyprland ended" && exit 0 ;;
-      monitoradded\>\>*) [[ $outputs == each ]] && launch "${event#*>>}" ;;
-      monitorremoved\>\>*) finish "${event#*>>}" ;;
-      # The plugin follows windows and workspaces itself and says when
-      # that changes what shows; without it, these are the cue to look.
-      fullscreen\>\>* | workspace\>\>* | focusedmon\>\>* | activespecial\>\>*) $compositor && continue ;;
-      ambient\>\>* | screensaver\>\>screensaver | tick) ;;
-      *) continue ;;
-    esac
+  # Locking, monitors turning off and unplugging the charger send no event,
+  # and a program that died gets restarted on the next tick. Using read -t
+  # sleeps in the kernel with zero periodic sleep forks.
+  local event rc remaining fs_dir fs_ev fs_file amb_out amb_st
+  while true; do
+    remaining=$((next_tick - SECONDS))
+    ((remaining < 1)) && remaining=1
+    if read -r -t "$remaining" event <&3; then
+      case $event in
+        background\>\>background) clear_background; exit 0 ;;
+        fs\>\>*)
+          IFS='|' read -r fs_dir fs_ev fs_file <<<"${event#fs>>}"
+          fs_dir=${fs_dir%/}
+          if [[ $fs_dir == "$STATE_DIR/current" && ($fs_ev == *CREATE* || $fs_ev == *MOVED_TO*) ]]; then
+            [[ $fs_file == background ]] && { clear_background; exit 0; }
+            if ((SECONDS >= next_tick)); then next_tick=$((SECONDS + tick)); evaluate; fi
+            continue
+          elif [[ $fs_dir == "$RUN_DIR" && $fs_ev == *CLOSE_WRITE* ]]; then
+            if [[ $fs_file != screensaver ]]; then
+              if ((SECONDS >= next_tick)); then next_tick=$((SECONDS + tick)); evaluate; fi
+              continue
+            fi
+          else
+            if ((SECONDS >= next_tick)); then next_tick=$((SECONDS + tick)); evaluate; fi
+            continue
+          fi
+          ;;
+        activity) echo "the user is back" && exit 0 ;;
+        dismiss\>\>*) echo "the dismiss helper ended" && exit 1 ;;
+        hyprland\>\>ended) echo "Hyprland ended" && exit 0 ;;
+        monitoradded\>\>*)
+          [[ $outputs == each ]] && launch "${event#*>>}"
+          if $compositor; then sync_ambient_state || true; fi
+          ;;
+        monitorremoved\>\>*)
+          finish "${event#*>>}"
+          if $compositor; then sync_ambient_state || true; fi
+          ;;
+        # The plugin follows windows and workspaces itself and says when
+        # that changes what shows; without it, these are the cue to look.
+        fullscreen\>\>* | workspace\>\>* | focusedmon\>\>* | activespecial\>\>*)
+          if $compositor; then
+            if ((SECONDS >= next_tick)); then next_tick=$((SECONDS + tick)); evaluate; fi
+            continue
+          fi
+          ;;
+        ambient\>\>*)
+          if $compositor; then
+            IFS=, read -r amb_out amb_st _ <<<"${event#ambient>>}"
+            if [[ -n $amb_out && $amb_st =~ ^(visible|covered|off|locked)$ ]]; then
+              ambient_state[$amb_out]=$amb_st
+            else
+              sync_ambient_state || true
+            fi
+          fi
+          ;;
+        screensaver\>\>screensaver | tick) ;;
+        *)
+          if ((SECONDS >= next_tick)); then next_tick=$((SECONDS + tick)); evaluate; fi
+          continue
+          ;;
+      esac
+      next_tick=$((SECONDS + tick))
+    else
+      rc=$?
+      ((rc > 128)) || break
+      next_tick=$((SECONDS + tick))
+    fi
     evaluate
   done
 }
@@ -824,6 +1043,8 @@ check() {
   if web_source "$id" "$dir"; then
     value=$(setting "$id" "$dir" fps auto)
     [[ $value == auto || ($value =~ ^[0-9]+$ && value -ge 1 && value -le 240) ]] || problems+=("fps is $value, not auto or 1 to 240")
+    value=$(setting "$id" "$dir" engine auto)
+    [[ $value =~ ^(auto|native|web)$ ]] || problems+=("engine is $value, not auto, native or web")
   elif [[ -n $(setting "$id" "$dir" page) && ! -e $dir/run ]]; then
     problems+=("page names $(setting "$id" "$dir" page), which is not in the directory")
   else
@@ -1248,10 +1469,20 @@ case $1 in
     [[ $# -ge 4 && $4 =~ ^[0-9]+,[0-9]+,[0-9]+,[0-9]+$ ]] || { echo "Usage: omarchy-ambient preview <source> <output> <x,y,width,height> [skew]" >&2; exit 1; }
     id=$2
     { dir=$(source_dir "$id") && web_source "$id" "$dir"; } || { echo "$id is not an HTML scene" >&2; exit 1; }
-    web_ready || { echo "HTML scenes need webkit2gtk-4.1 and python-gobject" >&2; exit 2; }
-    export_source_env "$id" "$dir"
+    engine=$(scene_engine "$id" "$dir")
     IFS=, read -r _ _ width height <<<"$4"
     refresh=$(hyprctl -j monitors 2>/dev/null | jq -r --arg output "$3" '.[] | select(.name == $output) | .refreshRate // ""')
+    if [[ $engine == svg ]] && svg_exec=$(svg_bin); then
+      export_source_env "$id" "$dir"
+      page=$(scene_page "$id" "$dir")
+      OMARCHY_AMBIENT_OUTPUT=$3 OMARCHY_AMBIENT_RECT=$4 OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
+        OMARCHY_AMBIENT_SCALE=1 OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_LAYER=overlay OMARCHY_AMBIENT_KEYBOARD=none \
+        OMARCHY_AMBIENT_NAMESPACE=omarchy-ambient-selector-web OMARCHY_AMBIENT_ON_BATTERY=20fps \
+        OMARCHY_AMBIENT_FPS=$(setting "$id" "$dir" fps auto) \
+        exec "$svg_exec" "$dir/$page" --preview "${5:-0}"
+    fi
+    web_ready || { echo "HTML scenes need webkit2gtk-4.1 and python-gobject" >&2; exit 2; }
+    export_source_env "$id" "$dir"
     # Browsing on battery shows the scene at the 20 fps it would run at,
     # whatever the scene does on battery once chosen.
     OMARCHY_AMBIENT_OUTPUT=$3 OMARCHY_AMBIENT_RECT=$4 OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \

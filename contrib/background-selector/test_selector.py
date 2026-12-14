@@ -149,6 +149,13 @@ class WebScenes(unittest.TestCase):
    self.scene(Path(d)/'b','glow','name=Glow\n',poster=True)
    m.main(['--preview-list'])
    self.assertEqual(out.call_args.args[0],'\t'.join(['web','glow','Glow',str(Path(d)/'b'/'glow'/'poster.jpg'),'','glow']))
+ def test_the_preview_list_tuning_appends_cached_tuning_fields(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(m,'CONFIG',Path(d)/'c'),patch.object(m,'SOURCE_DIRS',[Path(d)/'b']),patch.object(m,'TARGET',Path(d)/'target'),patch.object(m,'WEB_CACHE',Path(d)/'web'),patch('builtins.print') as out:
+   self.scene(Path(d)/'b','glow','name=Glow\nfps=30\n',poster=True)
+   (Path(d)/'c').mkdir();(Path(d)/'c'/'glow.conf').write_text('resolution=auto+2\nfps=45\n')
+   (Path(d)/'web').mkdir();(Path(d)/'web'/'glow.json').write_text('{"resolution":"auto","fps":55,"level":0}')
+   m.main(['--preview-list','--tuning'])
+   self.assertEqual(out.call_args.args[0],'\t'.join(['web','glow','Glow',str(Path(d)/'b'/'glow'/'poster.jpg'),'','glow','2','45','55','0']))
  def test_an_html_scene_shows_the_rate_it_learned(self):
   with tempfile.TemporaryDirectory() as d,patch.object(m,'CONFIG',Path(d)/'c'),patch.object(m,'SOURCE_DIRS',[Path(d)/'b']),patch.object(m,'WEB_CACHE',Path(d)/'web'):
    self.scene(Path(d)/'b','glow','name=Glow\nfps=30\n')
@@ -196,4 +203,44 @@ class WallpapersWeb(unittest.TestCase):
   with patch('os.execvp') as execvp:
    m.main(['--preview-web','aurora','DP-1','10,20,768,475','28'])
   execvp.assert_called_once_with(m.AMBIENT,[m.AMBIENT,'preview','aurora','DP-1','10,20,768,475','28'])
+class SvgScenes(unittest.TestCase):
+ """SVG scenes: folder scene.svg, loose <id>.svg, tie-breaking, posters, and kind='web'."""
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory();d=Path(self.tmp.name);self.web=d/'web';self.builtin=d/'b'
+  self.patches=[patch.object(m,'CONFIG',d/'c'),patch.object(m,'SOURCE_DIRS',[self.builtin]),patch.object(m,'TARGET',d/'target'),
+                patch.object(m,'WEB_DIR',self.web),patch.object(m,'WEB_POSTERS',d/'posters'),patch.object(m,'WEB_CACHE',d/'webcache')]
+  for p in self.patches:p.start()
+  (self.builtin/'kyoto').mkdir(parents=True)
+  (self.builtin/'kyoto'/'source.conf').write_text('name=Kyoto Nocturne\npage=scene.svg\nfps=auto\norder=42\nplacements=background screensaver\n')
+  (self.builtin/'kyoto'/'scene.svg').write_text('<svg><title>Kyoto Nocturne</title></svg>')
+  (self.builtin/'kyoto'/'poster.jpg').write_bytes(b'jpg')
+  (self.web/'lantern').mkdir(parents=True)
+  (self.web/'lantern'/'scene.svg').write_text('<svg><title> Paper &amp; Lantern </title></svg>')
+  (self.web/'both').mkdir(parents=True)
+  (self.web/'both'/'index.html').write_text('<title>HTML Dir</title>')
+  (self.web/'both'/'scene.svg').write_text('<svg><title>SVG Dir</title></svg>')
+  (self.web/'crane.svg').write_text('<svg><title>Loose Crane</title></svg>')
+  (self.web/'crane.jpg').write_bytes(b'jpg')
+  (self.web/'tie.html').write_text('<title>HTML Loose</title>')
+  (self.web/'tie.svg').write_text('<svg><title>SVG Loose</title></svg>')
+  (self.web/'_helper.svg').write_text('<svg><title>Ignored</title></svg>')
+ def tearDown(self):
+  for p in self.patches:p.stop()
+  self.tmp.cleanup()
+ def test_svg_scenes_discover_with_web_kind_posters_and_html_tiebreak(self):
+  web={i['id']:i for i in m.web_scenes([])}
+  self.assertEqual(sorted(web),['both','crane','kyoto','lantern','tie'])
+  self.assertEqual(web['kyoto']['kind'],'web')
+  self.assertEqual(web['kyoto']['poster'],str(self.builtin/'kyoto'/'poster.jpg'))
+  self.assertEqual(web['lantern']['label'],'Paper & Lantern')
+  self.assertEqual(m.scene_settings('lantern')['page'],'scene.svg')
+  self.assertEqual(web['both']['label'],'HTML Dir')
+  self.assertEqual(m.scene_settings('both')['page'],'index.html')
+  self.assertEqual(web['crane']['label'],'Loose Crane')
+  self.assertEqual(web['crane']['poster'],str(self.web/'crane.jpg'))
+  self.assertEqual(web['tie']['label'],'HTML Loose')
+  self.assertEqual(m.scene_settings('tie')['page'],'tie.html')
+  self.assertEqual(m.learned('kyoto'),[0,0])
+  self.assertEqual(m.fps_limit('kyoto'),m.AUTO_FPS)
+  self.assertEqual(m.fps_limit('lantern'),30)
 if __name__=='__main__':unittest.main()
