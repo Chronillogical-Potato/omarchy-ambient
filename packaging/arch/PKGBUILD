@@ -1,7 +1,7 @@
 # Maintainer: Andrés Villagrán <andres@villagranquiroz.cl>
 
 pkgname=omarchy-ambient
-pkgver=0.7.3
+pkgver=0.7.4
 pkgrel=1
 pkgdesc='Live backgrounds and screensavers for Omarchy: programs drawing behind the windows or over everything'
 arch=('x86_64' 'aarch64')
@@ -9,7 +9,7 @@ url='https://github.com/avillagran/omarchy-ambient'
 license=('MIT')
 depends=('glibc' 'gcc-libs' 'bash' 'jq' 'socat' 'inotify-tools' 'hyprland' 'wayland' 'libnotify' 'util-linux' 'python'
          'librsvg' 'cairo' 'libxml2' 'libglvnd'
-         'qt6-base' 'qt6-declarative' 'omarchy-ttfx-layer>=0.5.1')
+         'qt6-base' 'qt6-declarative' 'omarchy-ttfx-layer>=0.5.2')
 makedepends=('git' 'wayland-protocols' 'pkgconf' 'qt6-shadertools')
 optdepends=(
   'fs-uae: the Amiga Demos source'

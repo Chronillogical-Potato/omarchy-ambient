@@ -185,10 +185,21 @@ and:
 
 ### Performance & optimization
 
-Measured live on Apple M2 Pro (`3456×2234@120Hz`, scale 2, Asahi AGX) and NVIDIA RTX 3070 Ti (`omarchy-ambient 0.7.3` + `omarchy-ttfx-layer 0.5.1` + optional [`omarchy-hyprland-ambient 0.1.2`](docs/hyprland-plugin.md)):
+Measured live across Apple M2 Pro (`3456×2234@120Hz`, scale 2, Asahi AGX), MacBook Pro 2015 (`2560×1600@60Hz`, Iris 6100), Mac mini Late 2012 (`1920×1080@60Hz`, 1.8 GiB RAM, HD 4000), and NVIDIA RTX 3070 Ti (`omarchy-ambient 0.7.4` + `omarchy-ttfx-layer 0.5.2` + optional [`omarchy-hyprland-ambient 0.1.3`](docs/hyprland-plugin.md)):
 
-#### Working desktop & idle footprint (`cursor_over_window: true`, tiled windows)
-| Workload | Before (`0.7.2 / 0.5.0 / 0.1.1`) | Now (`0.7.3 / 0.5.1 / 0.1.2`) | Reduction |
+#### Legacy & mid-tier Intel qualification (`0.7.3 / 0.5.1 / 0.1.2` → `0.7.4 / 0.5.2 / 0.1.3`)
+| Hardware & Scene | Before | Now (`0.7.4 / 0.5.2 / 0.1.3`) | Improvement |
+|---|---|---|---|
+| **Mac mini 2012 (1.8 GiB, HD 4000)** · `ttfx:abyss` (`auto`) | 21.1 % CPU · 97.9 % GPU · 64 °C | **5.5 % CPU · 32.7 % GPU · 53 °C** *(15 fps)* | **−74 % CPU · −67 % GPU · −11 °C** |
+| **Mac mini 2012 (1.8 GiB, HD 4000)** · `web:crystal-drift` | 56.0 % CPU · 65.0 % GPU · 236.3 MB PSS · 60 °C | **9.7 % CPU · 27.4 % GPU · 227.8 MB PSS · 52 °C** | **−83 % CPU · −58 % GPU · −8.5 MB PSS** |
+| **Mac mini 2012 (1.8 GiB, HD 4000)** · `svg:kyoto-nocturne` | 665.7 MB `MemAvail` · serial EGL | **740.4 MB `MemAvail` · 22.6 % GPU · 100 % EGL overlapped** | **+74.7 MB free RAM · −102 ms startup** |
+| **MacBook Pro 2015 (Iris 6100, 60 Hz)** · `ttfx:abyss` (`auto`) | 27.3 % CPU · 55.2 % GPU · 60 fps · 74 °C | **11.8 % CPU · 26.9 % GPU · 30 fps (0 judder) · 67 °C** | **−57 % CPU · −51 % GPU · −7 °C** |
+| **MacBook Pro 2015 (Iris 6100, 60 Hz)** · `svg:kyoto-nocturne` | 4.1 % CPU · 9.3 % Hypr · 54.7 % GPU · 81 °C | **0.8 % CPU · 2.0 % Hypr · 12.5 % GPU · 64 °C** | **−80 % CPU · −77 % GPU · −17 °C** |
+| **MacBook Pro 2015 (Iris 6100, 60 Hz)** · `web:crystal-drift` | 33.6 % CPU · 36.3 % GPU · 231.4 MB PSS · 88 °C | **7.4 % CPU · 18.2 % GPU · 216.7 MB PSS · 66 °C** | **−78 % CPU · −50 % GPU · −14.7 MB · −22 °C** |
+| **Apple M2 Pro (`aarch64`, 120 Hz)** · `936×279` producer | `v0.5.1` | **`neon-avenue` 0.50 ms · `abyss` 0.60 ms · `silicon` 3.16 ms** | **<6–7.2 % of 120 Hz frame budget** |
+
+#### Working desktop & idle footprint (`cursor_over_window: true`, tiled windows, Apple M2 Pro)
+| Workload | Before (`0.7.2 / 0.5.0 / 0.1.1`) | Now (`0.7.4 / 0.5.2 / 0.1.3`) | Reduction |
 |---|---|---|---|
 | **Native GPU scene** (`sand-clock-glass`, `936×279`) | 44.9 % CPU · 77.9 MB PSS · 3.66 W GPU · Hyprland 10.1 % | **4.0 % CPU · 49.0 MB PSS · 0.71 W GPU · Hyprland 4.4 %** | **−91 % CPU · −37 % PSS · −81 % GPU W** |
 | **WebKitGTK Three.js** (`crystal-drift`) | 16.0 % CPU · 364.5 MB PSS · 1.65 W GPU | **8.5 % CPU · 220.6 MB PSS · 0.59 W GPU** | **−47 % CPU · −40 % PSS · −64 % GPU W** |
