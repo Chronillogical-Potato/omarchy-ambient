@@ -110,33 +110,68 @@ assert "and a loaded plugin" load_hyprland_plugin
 assert_eq "is not loaded again" "$(loads)" 1
 rm "$scratch/ambient.txt"
 
-# Tiled-coverage fallback when omarchy-hyprland-ambient is absent:
-# eDP-1 logical work area = (2560 / 2) x ((1600 / 2) - 30) = 1280 x 770 = 985600
-# DP-1  logical work area = 1920 x 1080 = 2073600
+# Tiled-coverage fallback when omarchy-hyprland-ambient is absent. Windows are
+# where Hyprland's layout puts them with Omarchy's defaults (gaps_out=10,
+# gaps_in=5, border_size=2): 12 px from the work area's edges, 14 px apart.
+# eDP-1 logical work area = (2560 / 2) x ((1600 / 2) - 30) = 1280 x 770 at 0,30
+# DP-1  logical work area = 1920 x (1080 - 28) = 1920 x 1052 at 1280,28
 placement=background
 battery_mode=20fps
-monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"dpmsStatus":true,"activeWorkspace":{"id":1}},{"name":"DP-1","width":1920,"height":1080,"scale":1,"reserved":[0,0,0,0],"dpmsStatus":true,"activeWorkspace":{"id":2}}]'
+edp='{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"dpmsStatus":true,"activeWorkspace":{"id":1}}'
+dp='{"name":"DP-1","x":1280,"width":1920,"height":1080,"scale":1,"reserved":[0,28,0,0],"dpmsStatus":true,"activeWorkspace":{"id":2}}'
+monitors "[$edp,$dp]"
 workspaces '[{"id":1,"hasfullscreen":false},{"id":2,"hasfullscreen":false},{"id":3,"hasfullscreen":false}]'
+# tiled <workspace> <x> <y> <width> <height>, and floating the same way.
+tiled() { printf '{"workspace":{"id":%s},"at":[%s,%s],"size":[%s,%s],"floating":false,"mapped":true,"hidden":false}' "$@"; }
+floating() { tiled "$@" | sed 's/"floating":false/"floating":true/'; }
 
-clients '[{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false},{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false}]'
-assert_eq "two tiled windows covering >=95% of work area hide that output without plugin" "$(visible)" "DP-1 "
+# 2 x 621 x 746 = 926532 of 985600: 94.0 % of the work area, which the gaps
+# and borders alone keep under the 95 % a plain sum of areas would ask for.
+clients "[$(tiled 1 12 42 621 746),$(tiled 1 647 42 621 746)]"
+assert_eq "two tiled windows hide their output, gaps and borders or not" "$(visible)" "DP-1 "
 
-clients '[{"workspace":{"id":1},"size":[520,360],"floating":true,"mapped":true,"hidden":false}]'
+# 4 x 941 x 507 = 1908348 of 2019840: 94.48 %.
+clients "[$(tiled 2 1292 40 941 507),$(tiled 2 2247 40 941 507),$(tiled 2 1292 561 941 507),$(tiled 2 2247 561 941 507)]"
+assert_eq "a 2x2 grid of tiled windows hides its output" "$(visible)" "eDP-1 "
+
+clients "[$(tiled 1 12 42 1256 746)]"
+assert_eq "one tiled window hides its output" "$(visible)" "DP-1 "
+
+clients "[$(tiled 2 1840 404 800 300)]"
+assert_eq "a small pseudotiled window keeps the output visible" "$(visible)" "eDP-1 DP-1 "
+
+# Two tiles of the grid hold pseudotiled windows: the four still reach every
+# edge, and half of what they span shows the background.
+clients "[$(tiled 2 1292 40 941 507),$(tiled 2 2517 143 400 300),$(tiled 2 1562 664 400 300),$(tiled 2 2247 561 941 507)]"
+assert_eq "tiled windows that leave half their span open keep the output visible" "$(visible)" "eDP-1 DP-1 "
+
+# gaps_out=25: 27 px of background on every side of the windows.
+clients "[$(tiled 1 27 57 606 716),$(tiled 1 647 57 606 716)]"
+assert_eq "wide outer gaps keep the output visible" "$(visible)" "eDP-1 DP-1 "
+
+clients "[$(floating 1 380 235 520 360)]"
 assert_eq "a small floating window keeps the output visible" "$(visible)" "eDP-1 DP-1 "
 
-clients '[{"workspace":{"id":1},"size":[1260,760],"floating":true,"mapped":true,"hidden":false}]'
+clients "[$(floating 1 10 35 1260 760)]"
 assert_eq "even a large floating window is not counted as tiled coverage" "$(visible)" "eDP-1 DP-1 "
 
-clients '[{"workspace":{"id":1},"size":[1260,760],"floating":false,"mapped":true,"hidden":true},{"workspace":{"id":1},"size":[1260,760],"floating":false,"mapped":false,"hidden":false}]'
+clients "[$(tiled 1 12 42 1256 746 | sed 's/"hidden":false/"hidden":true/'),$(tiled 1 12 42 1256 746 | sed 's/"mapped":true/"mapped":false/')]"
 assert_eq "hidden or unmapped tiled windows do not count toward coverage" "$(visible)" "eDP-1 DP-1 "
 
-clients '[{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false},{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false}]'
-monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"dpmsStatus":true,"activeWorkspace":{"id":3}},{"name":"DP-1","width":1920,"height":1080,"scale":1,"reserved":[0,0,0,0],"dpmsStatus":true,"activeWorkspace":{"id":2}}]'
+clients "[$(tiled 1 12 42 621 746),$(tiled 1 647 42 621 746)]"
+monitors "[${edp/\"id\":1/\"id\":3},$dp]"
 assert_eq "switching workspace away from tiled windows makes the output visible again" "$(visible)" "eDP-1 DP-1 "
 
+monitors "[${edp/\"activeWorkspace\"/\"specialWorkspace\":{\"id\":-98\},\"activeWorkspace\"},$dp]"
+clients "[$(tiled -98 12 42 1256 746)]"
+assert_eq "tiled windows on an open special workspace hide the output too" "$(visible)" "DP-1 "
+
 monitors '[{"name":"DP-1","width":1920,"height":1080,"scale":1,"transform":1,"reserved":[0,30,0,0],"dpmsStatus":true,"activeWorkspace":{"id":2}}]'
-clients '[{"workspace":{"id":2},"size":[1060,1870],"floating":false,"mapped":true,"hidden":false}]'
+clients "[$(tiled 2 12 42 1056 1866)]"
 assert_eq "rotated monitor (transform % 2 == 1) swaps width/height for work area" "$(visible)" ""
+
+monitors "[$edp,$dp]"
 rm -f "$scratch/clients.json"
+assert_eq "a hyprctl that answers without clients hides nothing" "$(visible)" "eDP-1 DP-1 "
 
 finish_tests

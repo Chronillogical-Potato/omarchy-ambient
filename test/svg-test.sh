@@ -240,6 +240,14 @@ assert_eq "native preview passes OMARCHY_AMBIENT_OUTPUT" "${prun[1]}" "DP-1"
 assert_eq "native preview passes OMARCHY_AMBIENT_SOURCE" "${prun[5]}" "static-ok"
 assert_eq "native preview passes OMARCHY_AMBIENT_RECT" "${prun[6]}" "100,200,768,475"
 
+# The native renderer costs a fraction of a browser: memory never holds it back.
+: >"$scratch/svg.runs"
+OMARCHY_AMBIENT_TEST_MEM_AVAIL_KB=65536 WEB_READY=1 "$AMBIENT" preview static-ok DP-1 100,200,768,475 28 </dev/null >/dev/null 2>&1 &
+prev=$!
+assert "native SVG preview runs however little memory is free" eventually test -s "$scratch/svg.runs"
+kill "$prev" 2>/dev/null
+wait "$prev" 2>/dev/null
+
 if [[ -r $ROOT/build/omarchy-ambient-layer.so ]]; then
   : >"$scratch/host.runs"
   "$AMBIENT" preview trig-keyframes DP-1 100,200,768,475 28 </dev/null >/dev/null 2>&1 &
@@ -250,6 +258,10 @@ if [[ -r $ROOT/build/omarchy-ambient-layer.so ]]; then
   mapfile -t hprun <"$scratch/host.runs"
   assert_eq "animated SVG preview runs host.py --preview 28" "${hprun[0]}" "$ROOT/web/host.py --preview 28"
   assert_eq "animated SVG preview passes scene.svg page" "${hprun[2]}" "scene.svg"
+  : >"$scratch/host.runs"
+  assert_eq "an SVG scene WebKitGTK draws is refused a preview when memory is short" \
+    "$(OMARCHY_AMBIENT_TEST_MEM_AVAIL_KB=65536 "$AMBIENT" preview trig-keyframes DP-1 100,200,768,475 28 </dev/null >/dev/null 2>&1; echo $?)" 3
+  assert "and its host never starts" test ! -s "$scratch/host.runs"
 fi
 
 # ------------------------------------------------------------ host.py svg-stage routing & own_posters
@@ -349,7 +361,37 @@ static App make_bg_app(const char* rest_env) {
     return app;
 }
 
-int main(void) {
+// The vertex shader's arithmetic for one grid vertex, in GL buffer pixels.
+static void shade_vertex(const App* app, const GpuLayer* L, float aspect, float t,
+                         float ax, float ay, float* out_x, float* out_y) {
+    float px = L->rect_x + ax * L->rect_w, py = L->rect_y + ay * L->rect_h;
+    if (L->sway_amp != 0.0f) {
+        float wave = sinf(t * 6.2831853f * L->sway_hz + L->sway_phase) * L->sway_amp;
+        if (L->anchor == 0) { float w = 1.0f - ay; px += wave * w * w; }
+        else if (L->anchor == 1) { float w = ay; px += wave * w * w; }
+        else if (L->anchor == 2) { float w = ax; py += wave * w * w; }
+        else if (L->anchor == 3) { float w = 1.0f - ax; py += wave * w * w; }
+        else { px += wave * (ay - 0.5f); }
+    }
+    float angle = L->spin * t;
+    if (angle != 0.0f) {
+        float cx = L->rect_x + 0.5f * L->rect_w, cy = L->rect_y + 0.5f * L->rect_h;
+        float dx = (px - cx) * aspect, dy = py - cy;
+        float ca = cosf(angle), sa = sinf(angle);
+        px = cx + (dx * ca - dy * sa) / aspect;
+        py = cy + dx * sa + dy * ca;
+    }
+    float sx = (px - 0.5f) * app->overscan + 0.5f + (app->gaze_x + app->ws_x) * L->depth;
+    float sy = (py - 0.5f) * app->overscan + 0.5f + app->gaze_y * L->depth;
+    *out_x = sx * (float)app->buf_w;
+    *out_y = (float)app->buf_h - sy * (float)app->buf_h;
+}
+
+static float frand(float lo, float hi) {
+    return lo + (hi - lo) * ((float)rand() / (float)RAND_MAX);
+}
+
+int main(int argc, char** argv) {
     // 1. OMARCHY_AMBIENT_SETTING_REST_FPS parsing & compute_target_fps
     App def = make_bg_app(NULL);
     check("unset OMARCHY_AMBIENT_SETTING_REST_FPS defaults to 10 AC / 6 battery",
@@ -463,6 +505,165 @@ int main(void) {
           wrote && prev_punched == pg * 2 && st0.st_blocks == 48 && st1.st_blocks == 32 &&
           hdr_intact && st2.st_blocks == 0);
 
+    // 4. Visible rects that overlap become rects that cover the same pixels once
+    srand(8);
+    bool disjoint_ok = true, union_ok = true, fits_ok = true;
+    for (int trial = 0; trial < 400; trial++) {
+        RectI in[MAX_DAMAGE_RECTS], out[MAX_SCISSOR_RECTS];
+        int n_in = 1 + rand() % 8;
+        for (int i = 0; i < n_in; i++) {
+            in[i] = (RectI){ rand() % 40, rand() % 40, 1 + rand() % 24, 1 + rand() % 24 };
+        }
+        int n_out = rects_make_disjoint(in, n_in, out, MAX_SCISSOR_RECTS);
+        if (n_out < 0) { fits_ok = false; continue; }
+        static unsigned char want[64][64], got[64][64];
+        memset(want, 0, sizeof(want));
+        memset(got, 0, sizeof(got));
+        for (int i = 0; i < n_in; i++)
+            for (int y = in[i].y; y < in[i].y + in[i].h; y++)
+                for (int x = in[i].x; x < in[i].x + in[i].w; x++) want[y][x] = 1;
+        for (int i = 0; i < n_out; i++) {
+            if (out[i].w <= 0 || out[i].h <= 0) disjoint_ok = false;
+            for (int y = out[i].y; y < out[i].y + out[i].h; y++)
+                for (int x = out[i].x; x < out[i].x + out[i].w; x++) got[y][x]++;
+        }
+        for (int y = 0; y < 64; y++)
+            for (int x = 0; x < 64; x++) {
+                if (got[y][x] > 1) disjoint_ok = false;
+                if ((got[y][x] != 0) != (want[y][x] != 0)) union_ok = false;
+            }
+    }
+    check("overlapping visible rects are split so that no pixel is drawn twice", disjoint_ok && fits_ok);
+    check("and the split rects cover exactly the pixels the originals did", union_ok);
+
+    // At 1.5x, neighbours 300 px and 11 px wide round out to share a column.
+    RectI shared[2] = { { 16, 0, 451, 300 }, { 466, 0, 305, 300 } }, split[MAX_SCISSOR_RECTS];
+    int n_split = rects_make_disjoint(shared, 2, split, MAX_SCISSOR_RECTS);
+    check("neighbouring rects that share a buffer column lose the shared column once",
+          n_split == 2 && split[0].x == 16 && split[0].w == 451 && split[1].x == 467 && split[1].w == 304);
+
+    RectI apart[3] = { { 0, 0, 10, 10 }, { 10, 0, 10, 10 }, { 0, 10, 20, 5 } };
+    n_split = rects_make_disjoint(apart, 3, split, MAX_SCISSOR_RECTS);
+    check("rects that never overlap are left as they are",
+          n_split == 3 && memcmp(apart, split, sizeof(apart)) == 0);
+
+    RectI many[MAX_DAMAGE_RECTS];
+    for (int i = 0; i < MAX_DAMAGE_RECTS; i++) {
+        // A lattice of long bars crossing each other shatters into more rects than fit.
+        many[i] = (i % 2) ? (RectI){ 0, i * 10, 2000, 4 } : (RectI){ i * 10, 0, 4, 2000 };
+    }
+    check("more split rects than fit are refused, for one full pass instead",
+          rects_make_disjoint(many, MAX_DAMAGE_RECTS, split, MAX_SCISSOR_RECTS) == -1);
+
+    // 5. A layer is drawn only into the rects its quad can reach: the reach
+    // holds every vertex the shader can place, at any time, sway and spin.
+    App geo = make_bg_app(NULL);
+    geo.buf_w = 2560;
+    geo.buf_h = 1600;
+    float geo_aspect = (float)geo.buf_w / (float)geo.buf_h;
+    bool reach_ok = true, reach_tight = true;
+    for (int trial = 0; trial < 3000 && reach_ok; trial++) {
+        GpuLayer L;
+        memset(&L, 0, sizeof(L));
+        L.rect_w = frand(0.01f, 1.0f);
+        L.rect_h = frand(0.01f, 1.0f);
+        L.rect_x = frand(0.0f, 1.0f - L.rect_w);
+        L.rect_y = frand(0.0f, 1.0f - L.rect_h);
+        L.depth = frand(0.0f, 1.0f);
+        if (trial % 3 == 1) {
+            L.sway_amp = frand(-0.05f, 0.05f);
+            L.sway_hz = frand(0.05f, 2.0f);
+            L.sway_phase = frand(0.0f, 6.28f);
+            L.anchor = rand() % 5;
+        }
+        if (trial % 4 == 3) L.spin = frand(-1.0f, 1.0f);
+        geo.overscan = (trial % 2) ? 1.08f : 1.0f;
+        geo.gaze_x = frand(-0.025f, 0.025f);
+        geo.gaze_y = frand(-0.014f, 0.014f);
+        geo.ws_x = frand(-0.012f, 0.012f);
+        RectI reach = layer_bounds_px(&geo, &L, geo_aspect);
+        float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+        for (int k = 0; k < 6; k++) {
+            float t = frand(0.0f, 600.0f);
+            for (int gy = 0; gy <= GRID_N; gy++) {
+                for (int gx = 0; gx <= GRID_N; gx++) {
+                    float vx, vy;
+                    shade_vertex(&geo, &L, geo_aspect, t, (float)gx / GRID_N, (float)gy / GRID_N, &vx, &vy);
+                    if (vx < (float)reach.x || vx > (float)(reach.x + reach.w) ||
+                        vy < (float)reach.y || vy > (float)(reach.y + reach.h)) reach_ok = false;
+                    if (vx < min_x) min_x = vx;
+                    if (vx > max_x) max_x = vx;
+                    if (vy < min_y) min_y = vy;
+                    if (vy > max_y) max_y = vy;
+                }
+            }
+        }
+        // A layer that neither sways nor spins reaches its own quad and 2 px more at most.
+        if (L.sway_amp == 0.0f && L.spin == 0.0f &&
+            ((float)reach.w > (max_x - min_x) + 4.5f || (float)reach.h > (max_y - min_y) + 4.5f)) reach_tight = false;
+    }
+    check("a layer's reach holds every vertex the shader places, swaying and spinning included", reach_ok);
+    check("and is the layer's own quad when it does neither", reach_tight);
+
+    GpuLayer corner;
+    memset(&corner, 0, sizeof(corner));
+    corner.rect_x = 0.05f; corner.rect_y = 0.05f; corner.rect_w = 0.2f; corner.rect_h = 0.2f;
+    geo.overscan = 1.0f; geo.gaze_x = geo.gaze_y = geo.ws_x = 0.0f;
+    RectI corner_reach = layer_bounds_px(&geo, &corner, geo_aspect);
+    check("a small layer at the top left is not drawn into a rect at the bottom right",
+          rects_intersect(corner_reach, (RectI){ 100, 1250, 500, 300 }) &&
+          !rects_intersect(corner_reach, (RectI){ 1800, 0, 700, 600 }));
+
+    // 6. Kyoto Nocturne: the sky stops where the lake hides it, and the lake
+    // is opaque over everything the sky no longer draws, at the widest gaze.
+    if (argc > 1) {
+        int kfd = memfd_create("svg-kyoto-test", MFD_CLOEXEC);
+        pid_t kpid = fork();
+        if (kpid == 0) _exit(om_rasterize_to_memfd_child(kfd, argv[1], 1280, 800, false, false, ""));
+        int kst = 0;
+        waitpid(kpid, &kst, 0);
+        struct stat ks;
+        fstat(kfd, &ks);
+        const uint8_t* km = (const uint8_t*)mmap(NULL, (size_t)ks.st_size, PROT_READ, MAP_PRIVATE, kfd, 0);
+        OmMemfdHeader kh;
+        memset(&kh, 0, sizeof(kh));
+        float sky_bottom = 1.0f, lake_depth = 0.0f;
+        int lake_opaque_from = -1;
+        if (km != MAP_FAILED && WIFEXITED(kst) && WEXITSTATUS(kst) == 0) {
+            memcpy(&kh, km, sizeof(kh));
+            size_t off = sizeof(kh);
+            for (uint32_t i = 0; i < kh.num_layers; i++) {
+                OmMemfdLayer lh;
+                memcpy(&lh, km + off, sizeof(lh));
+                off += sizeof(lh);
+                if (i == 0) sky_bottom = lh.rect_y + lh.rect_h;
+                if (lh.shader == 1) {
+                    const uint32_t* px = (const uint32_t*)(km + off);
+                    int last_open = -1;
+                    for (uint32_t y = 0; y < lh.tex_h; y++) {
+                        for (uint32_t x = 0; x < lh.tex_w; x++) {
+                            if ((px[(size_t)y * lh.tex_w + x] >> 24) != 0xffu) { last_open = (int)y; break; }
+                        }
+                    }
+                    bool to_the_edges = lh.tex_w == kh.canvas_w &&
+                                        (uint32_t)lrintf(lh.rect_y * (float)kh.canvas_h) + lh.tex_h == kh.canvas_h;
+                    lake_depth = lh.depth;
+                    lake_opaque_from = to_the_edges ? (int)lrintf(lh.rect_y * (float)kh.canvas_h) + last_open + 1 : -1;
+                }
+                off += lh.data_bytes;
+            }
+            munmap((void*)km, (size_t)ks.st_size);
+        }
+        close(kfd);
+        check("Kyoto's sky layer ends above the lake: under 75% of the canvas, not all of it",
+              kh.num_layers == 7 && sky_bottom > 0.70f && sky_bottom < 0.75f);
+        // The pointer moves a layer by 0.014 of the screen times its depth at most.
+        float drift_rows = 0.014f * lake_depth / (kh.overscan > 0.0f ? kh.overscan : 1.0f) * (float)kh.canvas_h;
+        check("and the lake is opaque over all the sky no longer draws, wherever the pointer is",
+              lake_opaque_from >= 0 &&
+              (float)lake_opaque_from + drift_rows + 2.0f < sky_bottom * (float)kh.canvas_h - 4.0f);
+    }
+
     return g_fail ? 1 : 0;
 }
 EOF
@@ -473,7 +674,7 @@ EOF
     "$ROOT/build/fractional-scale-v1.c" "$ROOT/build/viewporter.c" \
     $(pkg-config --libs "${svg_deps[@]}") -lm >"$scratch/svg-unit.cc.log" 2>&1
   assert "Cycle 3 C unit test compiles with 0 warnings and 0 errors" test $? -eq 0 -a ! -s "$scratch/svg-unit.cc.log"
-  "$scratch/svg-cycle3-unit" >"$scratch/svg-unit.out" 2>&1
+  "$scratch/svg-cycle3-unit" "$kyoto/scene.svg" >"$scratch/svg-unit.out" 2>&1
   unit_rc=$?
   cat "$scratch/svg-unit.out"
   assert "Cycle 3 C unit assertions pass 100%" test $unit_rc -eq 0

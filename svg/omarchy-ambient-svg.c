@@ -38,6 +38,8 @@
 
 #define MAX_OUTPUTS 32
 #define MAX_DAMAGE_RECTS 32
+// The compositor's visible rects in buffer pixels, once none overlaps another.
+#define MAX_SCISSOR_RECTS 64
 #define GRID_N 8
 #define GRID_VERTS ((GRID_N + 1) * (GRID_N + 1))
 #define GRID_INDICES (GRID_N * GRID_N * 6)
@@ -1104,8 +1106,10 @@ static const char* FRAG_SRC =
     "    return mx * my;\n"
     "}\n"
     "void main() {\n"
+    // No discard for what the preview mask cuts: the output is premultiplied by
+    // clip, so under GL_ONE / GL_ONE_MINUS_SRC_ALPHA a masked fragment adds
+    // nothing, and a shader without discard keeps the early fragment tests.
     "    float clip = (u_preview_clip == 1) ? preview_mask() : 1.0;\n"
-    "    if (clip <= 0.001) discard;\n"
     "    if (u_solid_mode == 1) {\n"
     "        o_color = vec4(u_solid_color * clip, clip);\n"
     "        return;\n"
@@ -1554,17 +1558,19 @@ static void arm_timer_ms(int tfd, int ms) {
 
 // ------------------------------------------------------------------ Rendering
 
-static void draw_scene_pass(App* app) {
-    float t = (float)app->anim_time;
-    float aspect = app->buf_h > 0 ? (float)app->buf_w / (float)app->buf_h : 1.0f;
-    float scale_f = app->logical_w > 0 ? (float)app->buf_w / (float)app->logical_w : 1.0f;
-
+static void scene_clear(const App* app) {
     if (app->is_preview) {
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
         glClearColor(app->bg_r, app->bg_g, app->bg_b, 1.0f);
     }
     glClear(GL_COLOR_BUFFER_BIT);
+}
+
+// What every draw of a frame shares: the program, the grid and the uniforms
+// that are the same for all its layers.
+static void scene_begin(App* app, float t, float aspect) {
+    float scale_f = app->logical_w > 0 ? (float)app->buf_w / (float)app->logical_w : 1.0f;
 
     glUseProgram(app->prog);
     glBindVertexArray(app->vao);
@@ -1576,50 +1582,185 @@ static void draw_scene_pass(App* app) {
     glUniform1f(app->u_aspect, aspect);
     glUniform1f(app->u_time, t);
     glUniform1i(app->u_tex, 0);
+    glUniform1i(app->u_solid_mode, 0);
+    glActiveTexture(GL_TEXTURE0);
+}
+
+// A layer's texture and uniforms: set once per layer and frame, however many
+// rects it is then drawn into.
+static void layer_bind(App* app, const GpuLayer* L, float t) {
+    glBindTexture(GL_TEXTURE_2D, L->tex);
+
+    glUniform4f(app->u_rect, L->rect_x, L->rect_y, L->rect_w, L->rect_h);
+    glUniform2f(app->u_parallax, (app->gaze_x + app->ws_x) * L->depth, app->gaze_y * L->depth);
+    glUniform2f(app->u_scroll, L->scroll_x * t, L->scroll_y * t);
+    glUniform1f(app->u_spin_angle, L->spin * t);
+    glUniform2f(app->u_pivot, L->rect_x + 0.5f * L->rect_w, L->rect_y + 0.5f * L->rect_h);
+    glUniform2f(app->u_sway, L->sway_amp, L->sway_hz);
+    glUniform1f(app->u_sway_phase, L->sway_phase);
+    glUniform1i(app->u_anchor, L->anchor);
+    glUniform1i(app->u_shader, L->shader);
+
+    float alpha = 1.0f;
+    if (L->pulse_amp > 0.0f) {
+        alpha = 1.0f - L->pulse_amp * 0.5f * (1.0f - cosf(TWO_PI * L->pulse_hz * t));
+    }
+
+    // Light mode additive safety: render additive as 0.65x normal premultiplied alpha
+    float additive = 0.0f;
+    if (L->blend == OM_BLEND_ADD) {
+        if (app->is_light) {
+            alpha *= 0.65f;
+            additive = 0.0f;
+        } else {
+            additive = 1.0f;
+        }
+    }
+    glUniform1f(app->u_alpha, alpha);
+    glUniform1f(app->u_additive, additive);
+}
+
+// The buffer pixels a layer's quad can reach this frame, as a rect in GL's
+// bottom-left coordinates: the vertex shader's own arithmetic, with the sway
+// at its widest and a spin at any angle, and a pixel to spare on every side.
+static RectI layer_bounds_px(const App* app, const GpuLayer* L, float aspect) {
+    float x0 = L->rect_x, y0 = L->rect_y;
+    float x1 = x0 + L->rect_w, y1 = y0 + L->rect_h;
+    float cx = L->rect_x + 0.5f * L->rect_w, cy = L->rect_y + 0.5f * L->rect_h;
+
+    if (L->sway_amp != 0.0f) {
+        float amp = fabsf(L->sway_amp);
+        if (L->anchor == 2 || L->anchor == 3) {
+            y0 -= amp;
+            y1 += amp;
+        } else {
+            x0 -= amp;
+            x1 += amp;
+        }
+    }
+    if (L->spin != 0.0f && aspect > 0.0f) {
+        // Whatever the angle, the quad stays inside the circle through its
+        // farthest corner, which the shader draws in aspect-corrected space.
+        float hx = fmaxf(cx - x0, x1 - cx) * aspect;
+        float hy = fmaxf(cy - y0, y1 - cy);
+        float r = sqrtf(hx * hx + hy * hy);
+        x0 = cx - r / aspect;
+        x1 = cx + r / aspect;
+        y0 = cy - r;
+        y1 = cy + r;
+    }
+
+    float ox = 0.5f + (app->gaze_x + app->ws_x) * L->depth;
+    float oy = 0.5f + app->gaze_y * L->depth;
+    int left = (int)floorf(((x0 - 0.5f) * app->overscan + ox) * (float)app->buf_w) - 1;
+    int right = (int)ceilf(((x1 - 0.5f) * app->overscan + ox) * (float)app->buf_w) + 1;
+    int top = (int)floorf(((y0 - 0.5f) * app->overscan + oy) * (float)app->buf_h) - 1;
+    int bottom = (int)ceilf(((y1 - 0.5f) * app->overscan + oy) * (float)app->buf_h) + 1;
+    return (RectI){ left, app->buf_h - bottom, right - left, bottom - top };
+}
+
+static bool rects_intersect(RectI a, RectI b) {
+    return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+// The parts of r outside c, at most four, into out. Returns how many.
+static int rect_subtract(RectI r, RectI c, RectI* out) {
+    if (!rects_intersect(r, c)) {
+        out[0] = r;
+        return 1;
+    }
+    int n = 0;
+    int r_x2 = r.x + r.w, r_y2 = r.y + r.h;
+    int c_x2 = c.x + c.w, c_y2 = c.y + c.h;
+    int mid_y1 = r.y > c.y ? r.y : c.y;
+    int mid_y2 = r_y2 < c_y2 ? r_y2 : c_y2;
+    if (c.y > r.y) out[n++] = (RectI){ r.x, r.y, r.w, c.y - r.y };
+    if (c_y2 < r_y2) out[n++] = (RectI){ r.x, c_y2, r.w, r_y2 - c_y2 };
+    if (c.x > r.x) out[n++] = (RectI){ r.x, mid_y1, c.x - r.x, mid_y2 - mid_y1 };
+    if (c_x2 < r_x2) out[n++] = (RectI){ c_x2, mid_y1, r_x2 - c_x2, mid_y2 - mid_y1 };
+    return n;
+}
+
+// Rewrites n rects as rects that cover the same pixels and never overlap. A
+// translucent layer drawn into each of them then blends every pixel once;
+// rounded out to buffer pixels at a fractional scale, neighbouring rects of
+// the compositor share a row or a column. Returns how many there are, or -1
+// when they do not fit in cap.
+static int rects_make_disjoint(const RectI* in, int n, RectI* out, int cap) {
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        RectI pieces[MAX_SCISSOR_RECTS];
+        int n_pieces = 1;
+        int placed = count;
+        pieces[0] = in[i];
+        for (int j = 0; j < placed && n_pieces > 0; j++) {
+            RectI next[MAX_SCISSOR_RECTS];
+            int n_next = 0;
+            for (int k = 0; k < n_pieces; k++) {
+                if (n_next + 4 > MAX_SCISSOR_RECTS) return -1;
+                n_next += rect_subtract(pieces[k], out[j], next + n_next);
+            }
+            memcpy(pieces, next, (size_t)n_next * sizeof(RectI));
+            n_pieces = n_next;
+        }
+        if (count + n_pieces > cap) return -1;
+        memcpy(out + count, pieces, (size_t)n_pieces * sizeof(RectI));
+        count += n_pieces;
+    }
+    return count;
+}
+
+// The whole frame in one pass.
+static void draw_scene_pass(App* app) {
+    float t = (float)app->anim_time;
+    float aspect = app->buf_h > 0 ? (float)app->buf_w / (float)app->buf_h : 1.0f;
+
+    scene_clear(app);
+    scene_begin(app, t, aspect);
 
     // In preview mode, paint bg_deep strictly inside the slanted slice clip
     if (app->is_preview) {
         glUniform1i(app->u_solid_mode, 1);
         glUniform3f(app->u_solid_color, app->bg_r, app->bg_g, app->bg_b);
         glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
+        glUniform1i(app->u_solid_mode, 0);
     }
 
-    glUniform1i(app->u_solid_mode, 0);
-    glActiveTexture(GL_TEXTURE0);
+    for (int i = 0; i < app->layer_count; i++) {
+        layer_bind(app, &app->layers[i], t);
+        glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
+    }
 
+    glBindVertexArray(0);
+}
+
+// The frame through what windows leave to see: n rects of buffer pixels in
+// GL's coordinates, none overlapping another. The layers are the outer loop,
+// so each one's texture and uniforms are set once instead of once per rect,
+// and a layer is drawn only into the rects its quad can reach.
+static void draw_scene_scissored(App* app, const RectI* rects, int n) {
+    float t = (float)app->anim_time;
+    float aspect = app->buf_h > 0 ? (float)app->buf_w / (float)app->buf_h : 1.0f;
+
+    for (int r = 0; r < n; r++) {
+        glScissor(rects[r].x, rects[r].y, rects[r].w, rects[r].h);
+        scene_clear(app);
+    }
+
+    scene_begin(app, t, aspect);
     for (int i = 0; i < app->layer_count; i++) {
         const GpuLayer* L = &app->layers[i];
-        glBindTexture(GL_TEXTURE_2D, L->tex);
-
-        glUniform4f(app->u_rect, L->rect_x, L->rect_y, L->rect_w, L->rect_h);
-        glUniform2f(app->u_parallax, (app->gaze_x + app->ws_x) * L->depth, app->gaze_y * L->depth);
-        glUniform2f(app->u_scroll, L->scroll_x * t, L->scroll_y * t);
-        glUniform1f(app->u_spin_angle, L->spin * t);
-        glUniform2f(app->u_pivot, L->rect_x + 0.5f * L->rect_w, L->rect_y + 0.5f * L->rect_h);
-        glUniform2f(app->u_sway, L->sway_amp, L->sway_hz);
-        glUniform1f(app->u_sway_phase, L->sway_phase);
-        glUniform1i(app->u_anchor, L->anchor);
-        glUniform1i(app->u_shader, L->shader);
-
-        float alpha = 1.0f;
-        if (L->pulse_amp > 0.0f) {
-            alpha = 1.0f - L->pulse_amp * 0.5f * (1.0f - cosf(TWO_PI * L->pulse_hz * t));
-        }
-
-        // Light mode additive safety: render additive as 0.65x normal premultiplied alpha
-        float additive = 0.0f;
-        if (L->blend == OM_BLEND_ADD) {
-            if (app->is_light) {
-                alpha *= 0.65f;
-                additive = 0.0f;
-            } else {
-                additive = 1.0f;
+        RectI reach = layer_bounds_px(app, L, aspect);
+        bool bound = false;
+        for (int r = 0; r < n; r++) {
+            if (!rects_intersect(reach, rects[r])) continue;
+            if (!bound) {
+                layer_bind(app, L, t);
+                bound = true;
             }
+            glScissor(rects[r].x, rects[r].y, rects[r].w, rects[r].h);
+            glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
         }
-        glUniform1f(app->u_alpha, alpha);
-        glUniform1f(app->u_additive, additive);
-
-        glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
     }
 
     glBindVertexArray(0);
@@ -1639,13 +1780,15 @@ static void render_frame(App* app) {
         app->full_init_frames--;
     }
 
-    EGLint dmg[MAX_DAMAGE_RECTS * 4];
+    RectI clip[MAX_SCISSOR_RECTS];
+    EGLint dmg[MAX_SCISSOR_RECTS * 4];
     int n_dmg = 0;
 
     if (use_scissor) {
         double sx = (double)app->buf_w / (double)app->logical_w;
         double sy = (double)app->buf_h / (double)app->logical_h;
-        int64_t area = 0;
+        RectI px[MAX_DAMAGE_RECTS];
+        int n_px = 0;
         for (int i = 0; i < app->opaque_rect_count; i++) {
             const RectI* r = &app->opaque_rects[i];
             int bx1 = (int)floor((double)r->x * sx);
@@ -1659,26 +1802,26 @@ static void render_frame(App* app) {
             int bw = bx2 - bx1;
             int bh = by2 - by1;
             if (bw <= 0 || bh <= 0) continue;
-            int by_gl = app->buf_h - by2;
-            dmg[n_dmg * 4 + 0] = bx1;
-            dmg[n_dmg * 4 + 1] = by_gl;
-            dmg[n_dmg * 4 + 2] = bw;
-            dmg[n_dmg * 4 + 3] = bh;
-            n_dmg++;
-            area += (int64_t)bw * (int64_t)bh;
+            px[n_px++] = (RectI){ bx1, app->buf_h - by2, bw, bh };
+        }
+        n_dmg = rects_make_disjoint(px, n_px, clip, MAX_SCISSOR_RECTS);
+        int64_t area = 0;
+        for (int i = 0; i < n_dmg; i++) {
+            dmg[i * 4 + 0] = clip[i].x;
+            dmg[i * 4 + 1] = clip[i].y;
+            dmg[i * 4 + 2] = clip[i].w;
+            dmg[i * 4 + 3] = clip[i].h;
+            area += (int64_t)clip[i].w * (int64_t)clip[i].h;
         }
         // If damage covers almost entire screen, one full pass is faster
-        if (n_dmg == 0 || area >= (int64_t)((double)app->buf_w * (double)app->buf_h * 0.85)) {
+        if (n_dmg <= 0 || area >= (int64_t)((double)app->buf_w * (double)app->buf_h * 0.85)) {
             use_scissor = false;
         }
     }
 
     if (use_scissor) {
         glEnable(GL_SCISSOR_TEST);
-        for (int i = 0; i < n_dmg; i++) {
-            glScissor(dmg[i * 4 + 0], dmg[i * 4 + 1], dmg[i * 4 + 2], dmg[i * 4 + 3]);
-            draw_scene_pass(app);
-        }
+        draw_scene_scissored(app, clip, n_dmg);
         glDisable(GL_SCISSOR_TEST);
     } else {
         glDisable(GL_SCISSOR_TEST);
@@ -1784,6 +1927,7 @@ int main(int argc, char** argv) {
 
     bool mode_check = false;
     const char* poster_out = NULL;
+    double t_main = now_monotonic();
 
     // Read environment defaults first (CLI flags override them)
     snprintf(app.output_name, sizeof(app.output_name), "%s", env_or("OMARCHY_AMBIENT_OUTPUT", ""));
@@ -1958,12 +2102,26 @@ int main(int argc, char** argv) {
     if (app.closed || g_quit) return 0;
 
     // 2. Forked memfd rasterizer child BEFORE EGL initialization (0 bytes librsvg/cairo heap in parent!)
+    // The parent brings EGL up while it works (step 3).
     int memfd = memfd_create("omarchy-svg", MFD_CLOEXEC);
     if (memfd < 0) {
         fprintf(stderr, "omarchy-ambient-svg: memfd_create failed: %s\n", strerror(errno));
         return 1;
     }
 
+    // OMARCHY_AMBIENT_SVG_TIMING=1 says where the start went, once the first
+    // frame is out. The child ends in its own time, so it leaves the moment
+    // it did in a page it shares with this process.
+    const char* timing_env = getenv("OMARCHY_AMBIENT_SVG_TIMING");
+    bool timing = timing_env && *timing_env && strcmp(timing_env, "0") != 0;
+    double* raster_done = NULL;
+    if (timing) {
+        raster_done = (double*)mmap(NULL, sizeof(double), PROT_READ | PROT_WRITE,
+                                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (raster_done == MAP_FAILED) raster_done = NULL;
+    }
+
+    double t_fork = now_monotonic();
     pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "omarchy-ambient-svg: fork failed: %s\n", strerror(errno));
@@ -1974,31 +2132,43 @@ int main(int argc, char** argv) {
         int rc = om_rasterize_to_memfd_child(
             memfd, app.scene_path, app.buf_w, app.buf_h,
             app.on_battery, app.is_preview, app.auto_poster_path);
+        if (raster_done) *raster_done = now_monotonic();
         _exit(rc);
     }
 
+    // 3. Initialize EGL / GLES 3.0 while the child rasterizes: neither waits
+    // for the other, and the child, forked before any of it, has none of it.
+    bool egl_ok = init_egl_and_gl(&app);
+    double t_egl = now_monotonic();
+
+    // Whatever became of EGL, the child is left to finish: it may be writing
+    // the scene's poster.
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) break;
+    }
+    if (!egl_ok) {
+        close(memfd);
+        return 1;
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fprintf(stderr, "omarchy-ambient-svg: rasterizer child failed\n");
         close(memfd);
         return 1;
     }
+    double t_raster = (raster_done && *raster_done > 0.0) ? *raster_done : now_monotonic();
+    if (raster_done) munmap(raster_done, sizeof(double));
 
-    // 3. Initialize EGL / GLES 3.0 & upload textures from memfd
-    if (!init_egl_and_gl(&app)) {
-        close(memfd);
-        return 1;
-    }
+    // 4. Upload textures from memfd
+    double t_upload = now_monotonic();
     if (!upload_layers_from_memfd(&app, memfd)) {
         close(memfd);
         return 1;
     }
     close(memfd);
+    double t_uploaded = now_monotonic();
 
-    // 4. Hyprland IPC & timerfd
+    // 5. Hyprland IPC & timerfd
     hypr_init(&app);
 
     app.timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
@@ -2017,8 +2187,14 @@ int main(int argc, char** argv) {
     // Initial render
     step_physics(&app, app.start_time);
     render_frame(&app);
+    if (timing) {
+        fprintf(stderr,
+                "omarchy-ambient-svg: timing raster=%.1fms egl=%.1fms upload=%.1fms first_frame=%.1fms\n",
+                (t_raster - t_fork) * 1000.0, (t_egl - t_fork) * 1000.0,
+                (t_uploaded - t_upload) * 1000.0, (now_monotonic() - t_main) * 1000.0);
+    }
 
-    // 5. Event-driven poll loop (0% CPU when occluded or static-settled)
+    // 6. Event-driven poll loop (0% CPU when occluded or static-settled)
     int wl_fd = wl_display_get_fd(app.display);
     bool timer_due = false;
 

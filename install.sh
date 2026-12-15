@@ -340,6 +340,16 @@ else
   : >"$selector/copied-ambient"
 fi
 
+# The native SVG renderer is optional: where its libraries are missing, SVG
+# scenes are drawn by WebKitGTK instead, so that earns a line and no more.
+svg_renderer=$HOME/.local/lib/omarchy-ambient/svg/omarchy-ambient-svg
+[[ ! -x /usr/bin/omarchy-ambient ]] || svg_renderer=/usr/lib/omarchy-ambient/svg/omarchy-ambient-svg
+if [[ -f $svg_renderer ]]; then
+  absent=$({ ldd "$svg_renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
+  [[ -z $absent ]] ||
+    say "The native SVG renderer lacks libraries here (${absent% }): SVG scenes are drawn by WebKitGTK until they are installed."
+fi
+
 # Unlink first: a running scene keeps its old copy, and Linux refuses to overwrite it.
 for file in "$b"/selector/*; do
   rm -f "$selector/$(basename "$file")"

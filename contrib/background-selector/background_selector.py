@@ -187,16 +187,21 @@ def apply(category,item):
 def resolution_conf(source):
     return CONFIG/(source+'.conf')
 
+def conf_key(line):
+    """The key of a key=value line, None for any other line."""
+    return line.split('=',1)[0].strip() if '=' in line else None
+
 def conf_value(source,key):
     path=resolution_conf(source)
     lines=path.read_text().splitlines() if path.exists() else []
-    values=[l.split('=',1)[1].strip() for l in lines if l.strip().startswith(key) and '=' in l]
+    values=[l.split('=',1)[1].strip() for l in lines if conf_key(l)==key]
     return values[-1] if values else ''
 
 def set_conf_value(source,key,value):
+    # The key itself, never one that only starts with it: fps is not fps_max.
     path=resolution_conf(source)
     lines=path.read_text().splitlines() if path.exists() else []
-    lines=[l for l in lines if not l.strip().startswith(key)]
+    lines=[l for l in lines if conf_key(l)!=key]
     if value:lines.append(f'{key}={value}')
     if lines:
         path.parent.mkdir(parents=True,exist_ok=True)

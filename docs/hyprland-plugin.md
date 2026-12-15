@@ -10,7 +10,7 @@ A live background is stopped with SIGSTOP whenever nobody can see it. Without th
 - the output shows a fullscreen window;
 - the session is locked.
 
-On a tiling desktop, windows usually cover the background edge to edge without being fullscreen. `hyprctl` cannot see that, so the scene kept drawing, and Hyprland kept redrawing the blur behind translucent windows over it.
+On a tiling desktop, windows usually cover the background edge to edge without being fullscreen. From `hyprctl clients` Ambient can only estimate that: it stops the scene when the tiled windows of the showing workspace reach the edges of the output's work area but for the layout's own gaps and borders (their bounding box is within 40 px of it each way) and fill at least 85 % of that box. Floating windows, bars, layers and translucency are beyond it, and Hyprland keeps redrawing the blur behind translucent windows over the scene.
 
 The plugin runs inside Hyprland, which knows the answer exactly. It subtracts the windows on the workspaces that are showing, and the bars above them, and reports how much of each output is left. When less than `min_visible` percent shows (5 by default), Ambient stops the scene. Its last frame stays on screen, so the strip in the gaps looks the same.
 
@@ -33,7 +33,7 @@ With the plugin loaded:
 - the plugin posts `ambient>>OUTPUT,STATE` on socket2 when an output's state changes, and that event makes the supervisor look again;
 - Hyprland's fullscreen and workspace events no longer trigger a check.
 
-If the plugin is missing, cannot load, or gives an answer Ambient does not recognize, Ambient falls back to `hyprctl` as before.
+If the plugin is missing, cannot load, or gives an answer Ambient does not recognize, Ambient falls back to `hyprctl` as before. `omarchy-ambient status --verbose` says which of the two answers (`compositor=plugin` or `compositor=fallback`), with each output's state and whether its program runs or is paused.
 
 ## What else it reports
 

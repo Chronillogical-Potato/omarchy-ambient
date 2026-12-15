@@ -24,6 +24,16 @@ class Routing(unittest.TestCase):
    m.set_resolution_steps('neon-city',-2);self.assertEqual(conf.read_text(),'audio=1\nresolution=auto-2\n')
    conf.write_text('resolution=3\n');self.assertEqual(m.resolution_steps('neon-city'),0)
    m.set_resolution_steps('neon-city',0);self.assertFalse(conf.exists())
+ def test_a_setting_is_matched_by_its_whole_key_not_by_how_it_starts(self):
+  with tempfile.TemporaryDirectory() as d,patch.object(m,'CONFIG',Path(d)):
+   conf=Path(d)/'neon-city.conf';conf.write_text('fps_note=keep\nresolution_hint=auto+3\nfps = 40\nresolutions=old\n')
+   self.assertEqual(m.conf_value('neon-city','fps'),'40','fps_note is another setting')
+   self.assertEqual(m.resolution_steps('neon-city'),0,'resolution_hint and resolutions are not resolution')
+   m.set_conf_value('neon-city','fps','60')
+   self.assertEqual(conf.read_text(),'fps_note=keep\nresolution_hint=auto+3\nresolutions=old\nfps=60\n')
+   m.set_resolution_steps('neon-city',2);m.set_resolution_steps('neon-city',0)
+   m.set_conf_value('neon-city','fps','')
+   self.assertEqual(conf.read_text(),'fps_note=keep\nresolution_hint=auto+3\nresolutions=old\n','only the key itself is removed')
  def test_arrows_apply_at_once_and_escape_restores_the_previous_background(self):
   item={'id':'neon-city','source':'neon-city'}
   with tempfile.TemporaryDirectory() as d,patch.object(m,'CONFIG',Path(d)/'c'),patch.object(m,'CACHE',Path(d)),patch.object(m,'RESOLUTION_UNDO',Path(d)/'undo'),patch.object(m,'TARGET',Path(d)/'target'),patch.object(m,'capture',return_value='screensaver fx:matrix'),patch.object(m,'run') as run:

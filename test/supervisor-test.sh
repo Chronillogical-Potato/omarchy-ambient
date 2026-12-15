@@ -111,6 +111,41 @@ echo "background>>background" >&9
 assert "supervisor exits cleanly" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
 rm -f "$scratch/ambient.txt"
 
+# The same without the plugin: a background started from a tiled terminal is
+# covered from its first moment, and still has to paint a first frame before
+# SIGSTOP, or the gaps between the windows keep the old wallpaper.
+# tiled <workspace> <x> <y> <width> <height>, and floating the same way.
+tiled() { printf '{"workspace":{"id":%s},"at":[%s,%s],"size":[%s,%s],"floating":false,"mapped":true,"hidden":false}' "$@"; }
+floating() { tiled "$@" | sed 's/"floating":false/"floating":true/'; }
+: >"$scratch/log"
+: >"$scratch/runs"
+monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"focused":true,"dpmsStatus":true,"activeWorkspace":{"id":1}},{"name":"DP-1","width":3840,"height":2160,"scale":1.5,"focused":false,"dpmsStatus":false,"activeWorkspace":{"id":2}}]'
+clients "[$(tiled 1 12 42 1256 746)]"
+exec 9<>"$events"
+OMARCHY_AMBIENT_STARTUP_GRACE=2 "$AMBIENT" run fake mychoice >"$scratch/log" 2>&1 &
+supervisor=$!
+assert "an output under tiled windows starts its program without the plugin" eventually logged "started fake mychoice on eDP-1"
+assert "an off output pauses at once without the plugin" eventually logged "paused on DP-1"
+assert "the covered output stays running long enough to paint its first frame" bash -c "! grep -qx 'paused on eDP-1' '$scratch/log'"
+assert_eq "its process is still running without the plugin" "$(state_of eDP-1)" "S"
+sleep 2.2
+echo tick >&9
+assert "and pauses once the startup grace passes without the plugin" eventually logged "paused on eDP-1"
+assert_eq "its process is now stopped without the plugin" "$(state_of eDP-1)" "T"
+echo "background>>background" >&9
+assert "supervisor exits cleanly after the fallback grace" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
+
+# A session that is locked gets no grace: nothing of it can be seen.
+: >"$scratch/log"
+monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"focused":true,"dpmsStatus":true,"activeWorkspace":{"id":1},"solitaryBlockedBy":["LOCK"]}]'
+exec 9<>"$events"
+OMARCHY_AMBIENT_STARTUP_GRACE=30 "$AMBIENT" run fake mychoice >"$scratch/log" 2>&1 &
+supervisor=$!
+assert "a locked session pauses at once without the plugin" eventually logged "paused on eDP-1"
+echo "background>>background" >&9
+assert "supervisor exits cleanly after the locked start" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
+rm -f "$scratch/clients.json"
+
 # Persistence across reboots / Hyprland restarts: start saves background.conf,
 # Hyprland ending preserves it so restore brings it back on the next session,
 # while stop or an ordinary static background clears it.
@@ -160,23 +195,23 @@ assert "stop clears background.conf" test ! -e "$bg_conf"
 assert "restore does nothing after stop" test ! -s "$HOME/systemd-run.calls"
 
 # Tiled-coverage fallback in the supervisor loop (without ambient.so):
-# 2 tiled windows covering >=95% pause via SIGSTOP, floating window keeps it
+# 2 tiled windows edge to edge pause via SIGSTOP, floating window keeps it
 # visible, and switching workspace away resumes via SIGCONT.
 : >"$scratch/log"
 : >"$scratch/runs"
 stub socat "exec cat '$events'"
 monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"focused":true,"dpmsStatus":true,"activeWorkspace":{"id":1}}]'
 workspaces '[{"id":1,"hasfullscreen":false},{"id":3,"hasfullscreen":false}]'
-clients '[{"workspace":{"id":1},"size":[480,320],"floating":true,"mapped":true,"hidden":false}]'
+clients "[$(floating 1 400 255 480 320)]"
 exec 9<>"$events"
 "$AMBIENT" run fake mychoice >"$scratch/log" 2>&1 &
 supervisor=$!
 assert "starts visible with 1 small floating window" eventually logged "started fake mychoice on eDP-1"
 assert_eq "program stays running under floating window" "$(state_of eDP-1)" "S"
 
-clients '[{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false},{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false}]'
+clients "[$(tiled 1 12 42 621 746),$(tiled 1 647 42 621 746)]"
 echo "openwindow>>1002,1,foot,foot" >&9
-assert "opening 2nd tiled window covering >=95% pauses output on openwindow>>" eventually logged "paused on eDP-1"
+assert "opening 2nd tiled window edge to edge pauses output on openwindow>>" eventually logged "paused on eDP-1"
 assert_eq "tiled-covered output process is stopped (SIGSTOP)" "$(state_of eDP-1)" "T"
 
 monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"focused":true,"dpmsStatus":true,"activeWorkspace":{"id":3}}]'
@@ -189,13 +224,73 @@ echo "workspace>>1" >&9
 assert "switching back to tiled workspace pauses again" eventually bash -c "[[ \$(grep -cx 'paused on eDP-1' '$scratch/log') == 2 ]]"
 assert_eq "stopped again on tiled workspace" "$(state_of eDP-1)" "T"
 
-clients '[{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false},{"workspace":{"id":1},"size":[500,400],"floating":true,"mapped":true,"hidden":false}]'
+clients "[$(tiled 1 12 42 1256 746),$(floating 1 390 215 500 400)]"
 echo "changefloatingmode>>1002,1" >&9
-assert "floating one of the tiled windows drops below 95% and resumes" eventually bash -c "[[ \$(grep -cx 'resumed on eDP-1' '$scratch/log') == 2 ]]"
-assert_eq "running again after changefloatingmode>>" "$(state_of eDP-1)" "S"
+assert_eq "a floating window over a tiled one leaves the output covered" "$(sleep 0.5; state_of eDP-1)" "T"
+clients "[$(tiled 1 12 42 621 746),$(floating 1 700 215 500 400)]"
+echo "movewindow>>1002,1" >&9
+assert "tiled windows that no longer reach the edges resume the output" eventually bash -c "[[ \$(grep -cx 'resumed on eDP-1' '$scratch/log') == 2 ]]"
+assert_eq "running again after movewindow>>" "$(state_of eDP-1)" "S"
+
+# A burst of window events is one look at hyprctl, not one per event; and a
+# stream of them that never rests is still looked at while it lasts.
+mv "$scratch/stubs/hyprctl" "$scratch/stubs/hyprctl.real"
+stub hyprctl "[[ \$* != *--batch* ]] || echo look >>'$scratch/looks'; exec '$scratch/stubs/hyprctl.real' \"\$@\""
+looks() { wc -l <"$scratch/looks" 2>/dev/null || echo 0; }
+echo tick >&9
+assert "the supervisor looks when told to" eventually test -s "$scratch/looks"
+sleep 0.3
+before=$(looks)
+printf 'openwindow>>%x,1,foot,foot\n' {1..20} >&9
+sleep 0.7
+assert_eq "twenty window events at once are one look" "$(($(looks) - before))" 1
+
+before=$(looks)
+for _ in {1..30}; do
+  echo "movewindow>>1002,1" >&9
+  sleep 0.04
+done
+during=$(($(looks) - before))
+assert "events that keep coming are looked at before they end" test "$during" -ge 2
+assert "and far less often than they come" test "$during" -lt 30
+mv "$scratch/stubs/hyprctl.real" "$scratch/stubs/hyprctl"
 
 echo "background>>background" >&9
 assert "supervisor exits cleanly after tiled fallback checks" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
 rm -f "$scratch/clients.json"
+
+# status --verbose, for people; the plain status stays the one line the
+# selector reads.
+: >"$scratch/log"
+stub socat "exec cat '$events'"
+monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"focused":true,"dpmsStatus":true,"activeWorkspace":{"id":1}},{"name":"DP-1","width":3840,"height":2160,"scale":1.5,"focused":false,"dpmsStatus":false,"activeWorkspace":{"id":2}}]'
+workspaces '[{"id":1,"hasfullscreen":false},{"id":2,"hasfullscreen":false}]'
+assert_eq "status says none when nothing runs" "$("$AMBIENT" status)" "none"
+assert_eq "and so does the verbose one, with who would answer and the battery choice" "$("$AMBIENT" status --verbose)" \
+  $'source=none\ncompositor=fallback\nbattery_mode=20fps'
+exec 9<>"$events"
+"$AMBIENT" run fake mychoice >"$scratch/log" 2>&1 &
+supervisor=$!
+assert "the off output is paused" eventually logged "paused on DP-1"
+stub systemctl "
+case \"\$*\" in
+  *is-active*) exit 0 ;;
+  *MainPID*) echo $supervisor ;;
+  *) exit 1 ;;
+esac"
+assert_eq "the plain status is unchanged" "$("$AMBIENT" status)" "fake mychoice"
+assert_eq "the verbose status names the source, engine, compositor, battery and outputs" "$("$AMBIENT" status --verbose)" \
+  $'source=fake\nchoice=mychoice\nengine=run\ncompositor=fallback\nbattery_mode=20fps\non_battery=no\noutput=eDP-1 state=visible program=running\noutput=DP-1 state=off program=paused'
+echo 0 >"$scratch/power/AC/online"
+mkdir -p "$XDG_CONFIG_HOME/omarchy/ambient"
+echo on_battery=off >"$XDG_CONFIG_HOME/omarchy/ambient/battery.conf"
+printf '%s\n' "eDP-1 covered 1.50" "DP-1 off 0.00" >"$scratch/ambient.txt"
+assert_eq "with the plugin it shows the plugin's own view, and the battery" "$("$AMBIENT" status --verbose)" \
+  $'source=fake\nchoice=mychoice\nengine=run\ncompositor=plugin\nbattery_mode=off\non_battery=yes\noutput=eDP-1 state=covered visible=1.50% program=running\noutput=DP-1 state=off visible=0.00% program=paused'
+rm -f "$scratch/ambient.txt" "$XDG_CONFIG_HOME/omarchy/ambient/battery.conf"
+echo 1 >"$scratch/power/AC/online"
+stub systemctl 'exit 1'
+echo "background>>background" >&9
+assert "supervisor exits cleanly after the status checks" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
 
 finish_tests

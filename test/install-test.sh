@@ -79,6 +79,26 @@ kill "$running"
 assert_eq "a second run keeps the user's settings" "$(cat "$XDG_CONFIG_HOME/omarchy/ambient/demo.conf")" "on_battery=pause"
 assert_eq "and loads the shortcut still once" "$(grep -c 'require("hypr.ambient-background-selector")' "$hyprland_lua")" 1
 
+# The native SVG renderer is optional: libraries it lacks earn a line, never a
+# failed install. Where Omarchy's package is installed, its renderer is the one
+# that runs, and an older package has none to check.
+if [[ ! -x /usr/bin/omarchy-ambient || -f /usr/lib/omarchy-ambient/svg/omarchy-ambient-svg ]]; then
+  output=$(bash "$install_sh" 2>&1) && status=0 || status=$?
+  assert "an SVG renderer with all its libraries earns no line" bash -c '[[ $1 == 0 && $2 != *"SVG renderer"* ]]' _ "$status" "$output"
+  real_ldd=$(command -v ldd)
+  stub ldd "
+case \$1 in
+  */omarchy-ambient-svg) printf '\\tlibrsvg-2.so.2 => not found\\n\\tlibcairo.so.2 => not found\\n\\tlibc.so.6 => /usr/lib/libc.so.6 (0x0)\\n' ;;
+  *) exec '$real_ldd' \"\$@\" ;;
+esac"
+  output=$(bash "$install_sh" 2>&1) && status=0 || status=$?
+  assert "an SVG renderer that lacks libraries does not stop the install" test "$status" -eq 0
+  assert "which names them and says what draws SVG scenes meanwhile" grep -qxF \
+    "The native SVG renderer lacks libraries here (librsvg-2.so.2 libcairo.so.2): SVG scenes are drawn by WebKitGTK until they are installed." <<<"$output"
+  assert "and the rest of the install is done" grep -q '^Installed 9.9.9\.$' <<<"$output"
+  rm "$scratch/stubs/ldd"
+fi
+
 export AMBIENT_TEST_SELECTOR_VERSION=old
 assert "an older running selector requests a shell restart" bash "$install_sh"
 unset AMBIENT_TEST_SELECTOR_VERSION

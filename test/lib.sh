@@ -12,6 +12,9 @@ trap 'rm -rf "$scratch"' EXIT
 PATH=$(tr ':' '\n' <<<"$PATH" | grep -vxF "$HOME/.local/bin" | paste -sd:)
 export HOME=$scratch/home XDG_CONFIG_HOME=$scratch/home/.config XDG_DATA_HOME=$scratch/home/.local/share
 export OMARCHY_AMBIENT_POWER_SUPPLIES=$scratch/power XDG_RUNTIME_DIR=$scratch/run
+# No test depends on how much memory this machine has free: the live preview
+# of an HTML scene is refused when little is. Tests of that name their own.
+export OMARCHY_AMBIENT_TEST_MEM_AVAIL_KB=4194304
 # A scratch HOME does not isolate systemctl when the real session bus is inherited.
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 mkdir -p "$HOME/.local/state/omarchy/current" "$scratch/stubs" "$scratch/power/AC" "$XDG_RUNTIME_DIR"

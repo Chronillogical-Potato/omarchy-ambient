@@ -55,6 +55,9 @@ Drop any layered `.svg` file (or a folder with `scene.svg`) into `~/Wallpapers/W
 
 - **Native GLES 3.0 parallax engine** (`omarchy-ambient-svg`, default for layered SVGs): rasterizes each top-level `<g>` group once inside a short-lived forked `memfd` worker (leaving zero `librsvg`/`cairo` heap in the renderer), adapts colors live from Omarchy's `colors.toml` via OKLab tokens for both dark and light themes, and composites at up to **120 Hz** with cursor gaze parallax, smooth critically damped **Hyprland workspace glide** (`Super+1..5`), seamless `data-scroll-x` mist/clouds, `data-sway` wind bend, `data-spin`, `data-pulse`, and `data-shader="water_ripple"`. On Apple M2 Pro Retina (`3456×2234@120Hz`), **Kyoto Nocturne** runs at **1.4 % CPU**, **34.9 MB PSS** (6.3× less RAM than WebKitGTK), and **0.415 W GPU**.
 - **Automatic WebKitGTK fallback**: SVGs containing `<script>`, SMIL `<animate>`, or CSS `@keyframes` route seamlessly to `web/svg-stage.html`, pausing and stepping animations on `runtime.js`'s capped clock so FPS limits, rest mode, battery mode, and occlusion pause still apply.
+- **Short of memory**: the selector starts one live WebKitGTK preview at a time, keeps the scene's poster instead when less than 700 MB of memory is available, and on machines with 2.5 GiB of RAM or less plays only the selected video slice. The native engine's previews cost a fraction of a browser and always run.
+
+`OMARCHY_AMBIENT_SVG_TIMING=1` makes `omarchy-ambient-svg` say on stderr where its start went: `raster=` (the worker), `egl=` (EGL and GLES, brought up while the worker runs), `upload=` (the textures) and `first_frame=` (from launch to the first frame).
 
 [Writing one](docs/creating-sources.md#html-and-threejs-scenes) takes a page;
 a `source.conf` beside it is optional.
@@ -166,13 +169,13 @@ and:
 - starts one program per monitor (or one in total), and follows monitors
   being plugged in and out;
 - pauses OWE while a live background runs, and resumes it afterwards;
-- freezes a monitor's program with SIGSTOP while the monitor is off or shows
-  a fullscreen window and while the session is locked, so a background
-  nobody sees costs nothing. With the optional
-  [omarchy-hyprland-ambient](docs/hyprland-plugin.md) plugin it also
-  freezes one that windows cover edge to edge, as on a tiled desktop, and
-  Hyprland stops redrawing and re-blurring the parts of a running scene that
-  opaque windows hide;
+- freezes a monitor's program with SIGSTOP while the monitor is off, shows
+  a fullscreen window or is covered edge to edge by tiled windows, and while
+  the session is locked, so a background nobody sees costs nothing. With
+  the optional [omarchy-hyprland-ambient](docs/hyprland-plugin.md) plugin
+  Hyprland itself says how much of each output shows, floating windows and
+  bars included, and stops redrawing and re-blurring the parts of a running
+  scene that opaque windows hide;
 - on battery, does what Style > Background > On Battery says: Full, 20 FPS
   (the default; only the scenes slow down) or Turn Off, and sends a
   notification when unplugging or plugging in changes what you see;
@@ -215,6 +218,7 @@ omarchy-ambient list                    # the sources, as menu rows
 omarchy-ambient start screensaver       # start one, in the background
 omarchy-ambient start amiga             # pick a demo first
 omarchy-ambient status                  # what is running, or "none"
+omarchy-ambient status --verbose        # source, engine, plugin or fallback, battery, each output
 omarchy-ambient restore                 # restart the last saved live background (idempotent)
 omarchy-ambient stop
 ```

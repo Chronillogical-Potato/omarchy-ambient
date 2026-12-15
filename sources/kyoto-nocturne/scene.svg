@@ -60,12 +60,16 @@
   <stop offset="62%" class="stop-bg-deep" stop-opacity="1"/>
   <stop offset="100%" class="stop-bg-deep" stop-opacity="1"/>
 </linearGradient>
+<clipPath id="clip-sky-above-lake"><rect x="0" y="0" width="1920" height="790"/></clipPath>
 </defs>
 
 <g id="L1-sky-celestial" data-depth="0.00">
   <rect x="0" y="0" width="1920" height="790" fill="url(#grad-sky)"/>
-  <ellipse cx="1220" cy="744" rx="880" ry="370" fill="url(#grad-horizon-dome)"/>
-  <ellipse cx="860" cy="748" rx="540" ry="210" fill="url(#grad-horizon-dome)" opacity="0.55"/>
+  <!-- The lake (L6) is opaque from y=748 and drifts under 10 px: below 790 the dome only cost texture. -->
+  <g clip-path="url(#clip-sky-above-lake)">
+    <ellipse cx="1220" cy="744" rx="880" ry="370" fill="url(#grad-horizon-dome)"/>
+    <ellipse cx="860" cy="748" rx="540" ry="210" fill="url(#grad-horizon-dome)" opacity="0.55"/>
+  </g>
   <g class="only-dark">
     <g class="fill-celestial">
       <circle cx="142" cy="312" r="1.2" opacity="0.72"/><circle cx="218" cy="244" r="0.9" opacity="0.54"/>

@@ -191,6 +191,17 @@ Item {
   property var previewCpuLast: null
   property int previewCpuSettle: 0
   FileView { id: shellStat; path: "/proc/self/stat"; blockLoading: true }
+  // How far from the selected slice a video preview plays: three slices each
+  // way, or the selected one alone where memory is short (2.5 GiB or less):
+  // every playing slice is a GStreamer pipeline with its decoded frames.
+  property int videoSliceRadius: 3
+  FileView {
+    id: memInfo; path: "/proc/meminfo"; blockLoading: true
+    onLoaded: {
+      const total = /^MemTotal:\s+(\d+)\s*kB/m.exec(String(memInfo.text() || ""))
+      if (total && Number(total[1]) <= 2621440) root.videoSliceRadius = 0
+    }
+  }
   FileView { id: daemonChildren; blockLoading: true
     path: root.fxProcessId ? "/proc/" + root.fxProcessId + "/task/" + root.fxProcessId + "/children" : "" }
   FileView { id: daemonStat; blockLoading: true }
@@ -607,28 +618,50 @@ Item {
   // the moment the selection moves on or the carousel closes (it ends with
   // its stdin, so not even a crashed shell leaves it behind), and the poster
   // stays under it, so it fades in over the same picture.
+  //
+  // One at a time: a WebKitGTK preview takes a moment to end after it is
+  // asked to, and the next one starts only once it has, so a run through the
+  // HTML scenes never holds two browsers. A preview that ends by itself (3:
+  // too little free memory for one) leaves its poster showing.
   property var selectedSlice: null
   readonly property string webPreviewWanted: {
     const item = root.currentItems[root.selectedIndex]
     return root.opened && root.itemsLoaded && !root.collapsing && !!item && item.type === "web" ? item.path : ""
   }
+  // A preview was started and has not ended yet.
+  property bool webPreviewBusy: false
+  // The selection settled on a scene while the last preview was still ending.
+  property bool webPreviewQueued: false
   onWebPreviewWantedChanged: {
+    root.webPreviewQueued = false
     webPreview.running = false
     if (root.webPreviewWanted) webPreviewDelay.restart(); else webPreviewDelay.stop()
+  }
+  function startWebPreview() {
+    const slice = root.selectedSlice
+    if (!root.webPreviewWanted || !slice || !panel.screen) return
+    if (root.webPreviewBusy) { root.webPreviewQueued = true; return }
+    root.webPreviewQueued = false
+    const origin = slice.mapToItem(null, 0, 0)
+    webPreview.command = [root.scriptPath("bin/select"), "--preview-web", root.webPreviewWanted, panel.screen.name,
+      [Math.round(origin.x), Math.round(origin.y), Math.round(slice.width), Math.round(slice.height)].join(","),
+      String(root.skewOffset)]
+    root.webPreviewBusy = true
+    webPreview.running = true
+  }
+  function webPreviewEnded() {
+    root.webPreviewBusy = false
+    // Once the Process is done telling that it ended.
+    if (root.webPreviewQueued) Qt.callLater(root.startQueuedWebPreview)
+  }
+  function startQueuedWebPreview() {
+    if (root.webPreviewQueued) root.startWebPreview()
   }
   Timer {
     id: webPreviewDelay
     // Past the slices' own movement, and past a quick run through the carousel.
     interval: 400
-    onTriggered: {
-      const slice = root.selectedSlice
-      if (!root.webPreviewWanted || !slice || !panel.screen) return
-      const origin = slice.mapToItem(null, 0, 0)
-      webPreview.command = [root.scriptPath("bin/select"), "--preview-web", root.webPreviewWanted, panel.screen.name,
-        [Math.round(origin.x), Math.round(origin.y), Math.round(slice.width), Math.round(slice.height)].join(","),
-        String(root.skewOffset)]
-      webPreview.running = true
-    }
+    onTriggered: root.startWebPreview()
   }
   Process {
     id: webPreview
@@ -637,6 +670,9 @@ Item {
       // A click on the live scene is a click on its slice.
       onRead: function(line) { if (line === "click" && root.webPreviewWanted) root.applyCurrent() }
     }
+    onExited: root.webPreviewEnded()
+    // A command that could not start never exits.
+    onRunningChanged: if (!running && root.webPreviewBusy) root.webPreviewEnded()
   }
 
   // delegates are created lazily by the carousel and may outlive the daemon's
@@ -1107,11 +1143,12 @@ Item {
                     // live video / animated playback, slightly oversized so the
                     // skew mask clips it and the real stroke draws on top.
                     // Only the slices that fit on screen instantiate a
-                    // MediaPlayer/VideoOutput (expanded ± 3): off-screen and
-                    // audio slices allocate zero GStreamer pipelines.
+                    // MediaPlayer/VideoOutput (expanded ± 3, or the expanded
+                    // one alone on little memory): off-screen and audio
+                    // slices allocate zero GStreamer pipelines.
                     Loader {
                       id: liveOutLoader
-                      active: Math.abs(slice.relativeIndex) <= 3 && slice.liveMedia && !!slice.itemData && slice.itemData.type !== "audio"
+                      active: Math.abs(slice.relativeIndex) <= root.videoSliceRadius && slice.liveMedia && !!slice.itemData && slice.itemData.type !== "audio"
                       x: -8; y: -8
                       width: parent.width + 16
                       height: parent.height + 16

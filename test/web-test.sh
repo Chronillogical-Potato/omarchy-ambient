@@ -122,6 +122,26 @@ if [[ -r $ROOT/build/omarchy-ambient-layer.so ]]; then
     assert_eq "showing the loose page" "${run[8]}" wave.html
     assert_eq "at 20 fps on battery, whatever the scene does on battery" "${run[9]}" 20fps
     assert_eq "on the carousel's output" "${run[11]}" DP-1
+    # Short of memory, a second WebKitGTK is not worth it: the preview ends
+    # with 3 before anything starts, and the carousel keeps the poster.
+    : >"$scratch/host.runs"
+    assert_eq "under 700 MB available the preview is refused with 3" \
+      "$(OMARCHY_AMBIENT_TEST_MEM_AVAIL_KB=716799 "$AMBIENT" preview wave DP-1 100,200,768,475 28 </dev/null 2>&1; echo $?)" \
+      $'Not enough free memory for a live preview of wave (699 MB available): its poster stays\n3'
+    assert "and the host never starts" test ! -s "$scratch/host.runs"
+    OMARCHY_AMBIENT_TEST_MEM_AVAIL_KB=716800 "$AMBIENT" preview wave DP-1 100,200,768,475 28 </dev/null >/dev/null 2>&1 &
+    preview=$!
+    assert "with 700 MB available it runs" eventually test -s "$scratch/host.runs"
+    kill "$preview" 2>/dev/null
+    wait "$preview" 2>/dev/null
+    : >"$scratch/host.runs"
+    OMARCHY_AMBIENT_TEST_MEM_AVAIL_KB=0 "$AMBIENT" preview wave DP-1 100,200,768,475 28 </dev/null >/dev/null 2>&1 &
+    preview=$!
+    assert "and where the kernel does not say, too" eventually test -s "$scratch/host.runs"
+    kill "$preview" 2>/dev/null
+    wait "$preview" 2>/dev/null
+    assert "the kernel's own figure is read without a test's help" \
+      bash -c "eval \"\$(sed -n '/^mem_available_kb() {/,/^}/p' '$AMBIENT')\"; unset OMARCHY_AMBIENT_TEST_MEM_AVAIL_KB; [[ \$(mem_available_kb) -gt 0 ]]"
     assert_eq "a box that is not four numbers is refused" "$("$AMBIENT" preview wave DP-1 1,2,3 2>&1; echo $?)" \
       $'Usage: omarchy-ambient preview <source> <output> <x,y,width,height> [skew]\n1'
     assert_eq "a scene that is a program is refused" "$("$AMBIENT" preview neon-city DP-1 1,2,3,4 2>&1; echo $?)" \
