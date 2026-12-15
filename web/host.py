@@ -130,11 +130,12 @@ os.environ.setdefault('JSC_useConcurrentJIT', '0')
 os.environ.setdefault('JSC_useDOMJIT', '0')
 os.environ.setdefault('JSC_useRegExpJIT', '0')
 os.environ.setdefault('JSC_forceRAMSize', RAM_PROFILE['jsc_ram_size'])
-# Local scenes without WebAssembly don't need Wasm or libpas page hoarding;
-# remote URLs keep Gigacage/IsoHeap isolation.
+# Local scenes without WebAssembly don't need Wasm; remote URLs keep Wasm
+# and Gigacage/IsoHeap defaults. Keep bmalloc/libpas enabled (do not set
+# Malloc=1): WebKit2GTK skips installing WebProcess MemoryPressureHandler
+# whenever bmalloc is disabled, leaving MemoryPressureSettings inert.
 if not SETTINGS.get('url') and not _has_wasm(ROOT):
     os.environ.setdefault('JSC_useWasm', '0')
-    os.environ.setdefault('Malloc', '1')
     os.environ.setdefault('MALLOC_ARENA_MAX', '2')
     if RAM_PROFILE['malloc_trim_threshold']:
         os.environ.setdefault('MALLOC_TRIM_THRESHOLD_', RAM_PROFILE['malloc_trim_threshold'])
@@ -179,6 +180,20 @@ PIXEL_BUDGET_DOWN_HYSTERESIS_MS = 500
 PREVIEW_FPS = 30
 LEARNED_DEBOUNCE_SECONDS = 10
 LEARNED_FPS_DELTA = 5
+GOVERNOR_LEVELS = (15, 20, 24, 30, 40, 60)
+GOVERNOR_INTERVAL_SECONDS = 5
+GOVERNOR_GPU_BUDGET = 30.0
+GOVERNOR_CPU_BUDGET = 35.0
+GOVERNOR_MAX_GPU_BASELINE = 8.0
+GOVERNOR_LOW_BUDGET_FPS = 24
+IDLE_RESIDENCY_DIRS = ('gt/gt0', 'power', 'device/tile0/gt0/gtidle')
+IDLE_RESIDENCY_FILES = ('rc6_residency_ms', 'rc6p_residency_ms', 'rc6pp_residency_ms')
+DRM_SYSFS = Path(env('OMARCHY_AMBIENT_DRM_SYSFS') or '/sys/class/drm')
+PROC_FS = Path(env('OMARCHY_AMBIENT_PROC_FS') or '/proc')
+try:
+    CLK_TCK = os.sysconf('SC_CLK_TCK') or 100
+except (AttributeError, ValueError, OSError):
+    CLK_TCK = 100
 # Posters the previews leave, for the scenes that bring none.
 POSTERS = CACHE / 'omarchy-ambient' / 'web' / 'posters'
 POSTER_AFTER = 3
@@ -332,6 +347,277 @@ def write_learned(values):
     replace_file(LEARNED, lambda temp: temp.write_text(json.dumps(values)))
 
 
+def _read_uint(path):
+    try:
+        text = path.read_text(encoding='ascii', errors='ignore').strip()
+        return int(text) if text.isdigit() else None
+    except OSError:
+        return None
+
+
+def _parse_agx_busy_ns(text):
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith('busy_ns'):
+            tail = line[len('busy_ns'):]
+            if not tail or tail[0] not in ':= \t':
+                continue
+            rest = tail.lstrip(':= \t')
+            token = rest.split(None, 1)[0] if rest else ''
+            if token.isdigit():
+                return int(token)
+    return None
+
+
+def _read_agx_busy_ns(path):
+    try:
+        return _parse_agx_busy_ns(path.read_text(encoding='ascii', errors='ignore'))
+    except OSError:
+        return None
+
+
+class GpuMeter:
+    """Zero-fork sysfs GPU busy percentage meter (Intel RC6, AMD busy%, Apple AGX busy_ns)."""
+
+    def __init__(self, drm_root=None):
+        self.drm_root = Path(drm_root) if drm_root is not None else DRM_SYSFS
+        self.kind = None
+        self.paths = ()
+        self.ever_advanced = False
+        self.baseline = 0.0
+        self._prev_val = None
+        self._prev_t = None
+        self._discover()
+
+    def _discover(self):
+        try:
+            cards = sorted(p for p in self.drm_root.iterdir()
+                           if p.name.startswith('card') and p.name[4:].isdigit())
+        except OSError:
+            return
+        for card in cards:
+            for rel in IDLE_RESIDENCY_DIRS:
+                d = card / rel
+                rc6_files = tuple(d / name for name in IDLE_RESIDENCY_FILES
+                                  if _read_uint(d / name) is not None)
+                if rc6_files:
+                    self.kind = 'rc6'
+                    self.paths = rc6_files
+                    return
+                if _read_uint(d / 'idle_residency_ms') is not None:
+                    self.kind = 'rc6'
+                    self.paths = (d / 'idle_residency_ms',)
+                    return
+            busy_pct = card / 'device/gpu_busy_percent'
+            if _read_uint(busy_pct) is not None:
+                self.kind = 'busy_percent'
+                self.paths = (busy_pct,)
+                return
+            agx = card / 'device/agx_stats'
+            if _read_agx_busy_ns(agx) is not None:
+                self.kind = 'agx_busy_ns'
+                self.paths = (agx,)
+                return
+
+    def _read_rc6_sum(self):
+        total = 0
+        for path in self.paths:
+            value = _read_uint(path)
+            if value is None:
+                return None
+            total += value
+        return total
+
+    def set_baseline(self, raw_pct):
+        if raw_pct is not None:
+            self.baseline = max(0.0, min(GOVERNOR_MAX_GPU_BASELINE, float(raw_pct)))
+        return self.baseline
+
+    def prime(self, now=None):
+        t = time.monotonic() if now is None else float(now)
+        if self.kind == 'rc6':
+            self._prev_val = self._read_rc6_sum()
+        elif self.kind == 'agx_busy_ns':
+            self._prev_val = _read_agx_busy_ns(self.paths[0])
+        else:
+            self._prev_val = None
+        self._prev_t = t
+
+    def raw_sample(self, now=None):
+        if self.kind is None:
+            return None
+        t = time.monotonic() if now is None else float(now)
+        if self.kind == 'busy_percent':
+            value = _read_uint(self.paths[0])
+            self._prev_t = t
+            return None if value is None else max(0.0, min(100.0, float(value)))
+        if self.kind == 'rc6':
+            value = self._read_rc6_sum()
+            if value is None:
+                return None
+            if self._prev_val is None or self._prev_t is None:
+                self._prev_val, self._prev_t = value, t
+                return None
+            dt_ms = (t - self._prev_t) * 1000.0
+            delta = value - self._prev_val
+            self._prev_val, self._prev_t = value, t
+            if dt_ms <= 0.0 or delta < 0:
+                return None
+            if delta > 0:
+                self.ever_advanced = True
+            if not self.ever_advanced:
+                return None
+            return max(0.0, min(100.0, (1.0 - delta / dt_ms) * 100.0))
+        if self.kind == 'agx_busy_ns':
+            value = _read_agx_busy_ns(self.paths[0])
+            if value is None:
+                return None
+            if self._prev_val is None or self._prev_t is None:
+                self._prev_val, self._prev_t = value, t
+                return None
+            dt_ns = (t - self._prev_t) * 1e9
+            delta = value - self._prev_val
+            self._prev_val, self._prev_t = value, t
+            if dt_ns <= 0.0 or delta < 0:
+                return None
+            return max(0.0, min(100.0, (delta / dt_ns) * 100.0))
+        return None
+
+    def calibrate_from_rest(self, now=None):
+        t = time.monotonic() if now is None else float(now)
+        if self._prev_t is not None and (t - self._prev_t) >= 0.25:
+            raw = self.raw_sample(t)
+            if raw is not None:
+                self.set_baseline(raw)
+        else:
+            self.prime(t)
+        return self.baseline
+
+    def sample(self, now=None):
+        raw = self.raw_sample(now)
+        if raw is None:
+            return None
+        return max(0.0, min(100.0, max(raw * 0.2, raw - self.baseline)))
+
+
+def _read_pid_stat(proc_root, pid):
+    try:
+        text = (proc_root / str(pid) / 'stat').read_text(encoding='ascii', errors='ignore')
+    except OSError:
+        return None
+    lparen = text.find('(')
+    rparen = text.rfind(')')
+    if lparen < 0 or rparen <= lparen:
+        return None
+    comm = text[lparen + 1:rparen]
+    fields = text[rparen + 2:].split()
+    if len(fields) < 13:
+        return None
+    try:
+        return comm, int(fields[1]), int(fields[11]) + int(fields[12])
+    except ValueError:
+        return None
+
+
+class ProcCpuMeter:
+    """Zero-fork /proc/<pid>/stat CPU % meter (1-core scale) for host.py + WebKitWebProcess."""
+
+    def __init__(self, root_pid=None, proc_root=None, clk_tck=None):
+        self.root_pid = os.getpid() if root_pid is None else int(root_pid)
+        self.proc_root = Path(proc_root) if proc_root is not None else PROC_FS
+        self.clk_tck = float(clk_tck or CLK_TCK)
+        self._web_pids = set()
+        self._prev_ticks = {}
+        self._prev_t = None
+
+    def _read_children_file(self, pid):
+        path = self.proc_root / str(pid) / 'task' / str(pid) / 'children'
+        try:
+            text = path.read_text(encoding='ascii', errors='ignore')
+        except OSError:
+            return None
+        return [int(tok) for tok in text.split() if tok.isdigit()]
+
+    def _collect_ticks(self):
+        root_stat = _read_pid_stat(self.proc_root, self.root_pid)
+        if root_stat is None:
+            return {}
+        ticks = {self.root_pid: root_stat[2]}
+        kept_web = set()
+        for pid in list(self._web_pids):
+            st = _read_pid_stat(self.proc_root, pid)
+            if st is not None and st[0].startswith('WebKitWeb'):
+                ticks[pid] = st[2]
+                kept_web.add(pid)
+        if kept_web:
+            self._web_pids = kept_web
+            return ticks
+
+        direct = self._read_children_file(self.root_pid)
+        if direct is not None:
+            for cpid in direct:
+                st = _read_pid_stat(self.proc_root, cpid)
+                if st is None:
+                    continue
+                if st[0].startswith('WebKitWeb'):
+                    ticks[cpid] = st[2]
+                    kept_web.add(cpid)
+                else:
+                    for gpid in self._read_children_file(cpid) or ():
+                        gst = _read_pid_stat(self.proc_root, gpid)
+                        if gst is not None and gst[0].startswith('WebKitWeb'):
+                            ticks[gpid] = gst[2]
+                            kept_web.add(gpid)
+        else:
+            entries = {}
+            try:
+                for entry in self.proc_root.iterdir():
+                    if entry.name.isdigit():
+                        pid = int(entry.name)
+                        if pid != self.root_pid:
+                            st = _read_pid_stat(self.proc_root, pid)
+                            if st is not None:
+                                entries[pid] = st
+            except OSError:
+                pass
+            children = {pid for pid, st in entries.items() if st[1] == self.root_pid}
+            for pid, st in entries.items():
+                if (pid in children or st[1] in children) and st[0].startswith('WebKitWeb'):
+                    ticks[pid] = st[2]
+                    kept_web.add(pid)
+        self._web_pids = kept_web
+        return ticks
+
+    def prime(self, now=None):
+        t = time.monotonic() if now is None else float(now)
+        self._prev_ticks = self._collect_ticks()
+        self._prev_t = t
+
+    def sample(self, now=None):
+        t = time.monotonic() if now is None else float(now)
+        curr = self._collect_ticks()
+        if self._prev_t is None or not self._prev_ticks:
+            self._prev_ticks, self._prev_t = curr, t
+            return None
+        dt = t - self._prev_t
+        prev = self._prev_ticks
+        self._prev_ticks, self._prev_t = curr, t
+        if dt <= 0.0 or not curr:
+            return None
+        delta_ticks = 0
+        matched = False
+        for pid, val in curr.items():
+            if pid in prev:
+                d = val - prev[pid]
+                if d < 0:
+                    return None
+                delta_ticks += d
+                matched = True
+        if not matched:
+            return None
+        return max(0.0, ((delta_ticks / self.clk_tck) / dt) * 100.0)
+
+
 class Scene:
     def __init__(self, skew=None):
         self.status = 0
@@ -364,6 +650,11 @@ class Scene:
         self._hypr_debounce = 0
         self._hypr_query_inflight = False
         self._hypr_query_pending = False
+        self._governor_timer = 0
+        self._rest_since = None
+        self._gpu_meter = GpuMeter() if not self.fps and not self.preview else None
+        self._cpu_meter = ProcCpuMeter() if not self.fps and not self.preview else None
+        self._auto_fps = self._initial_auto_fps()
         self._init_power_profiles()
         self._active_pixel_budget = self._target_pixel_budget()
         self.theme = theme_colors()
@@ -518,6 +809,8 @@ class Scene:
         budget = min(budget, PIXEL_BUDGET_AC)
         if self.battery or self.power_saver:
             budget = min(budget, PIXEL_BUDGET_MID)
+        if not self.fps and not self.preview and getattr(self, '_auto_fps', AUTO_AC_FPS) <= GOVERNOR_LOW_BUDGET_FPS:
+            budget = min(budget, PIXEL_BUDGET_LOW)
         return budget
 
     def pixel_budget(self):
@@ -552,7 +845,7 @@ class Scene:
     def effective_fps(self):
         cap = self.fps
         if not cap and not self.preview:
-            cap = AUTO_AC_FPS
+            cap = getattr(self, '_auto_fps', AUTO_AC_FPS)
 
         def limit(rate):
             nonlocal cap
@@ -566,6 +859,83 @@ class Scene:
         if self.cursor_over_window and rest_fps > 0:
             limit(min(rest_fps, REST_BATTERY_FPS) if self.battery else rest_fps)
         return cap
+
+    def _allowed_governor_levels(self):
+        top = AUTO_AC_FPS
+        refresh = parse_refresh(env('OMARCHY_AMBIENT_REFRESH'))
+        if refresh > 0:
+            by_refresh = [l for l in GOVERNOR_LEVELS if l <= refresh * 1.02]
+            top = min(top, by_refresh[-1] if by_refresh else GOVERNOR_LEVELS[0])
+        levels = [l for l in GOVERNOR_LEVELS if l <= top]
+        return tuple(levels) if levels else (min(GOVERNOR_LEVELS[0], top),)
+
+    def _initial_auto_fps(self):
+        levels = self._allowed_governor_levels()
+        learned_fps = self.learned.get('fps')
+        if isinstance(learned_fps, (int, float)) and learned_fps > 0:
+            below = [l for l in levels if l <= int(learned_fps)]
+            return below[-1] if below else levels[0]
+        return levels[-1]
+
+    def _governor_wanted(self):
+        return not self.fps and not self.preview and not self.is_occluded() and not self.is_resting()
+
+    def _sync_governor(self, now=None):
+        t = time.monotonic() if now is None else float(now)
+        if not self._governor_wanted():
+            if self._governor_timer:
+                GLib.source_remove(self._governor_timer)
+                self._governor_timer = 0
+            if not self.fps and not self.preview and self.is_resting() and not self.is_occluded():
+                if self._rest_since is None and self._gpu_meter is not None:
+                    self._rest_since = t
+                    self._gpu_meter.prime(t)
+            else:
+                self._rest_since = None
+            return
+        if self._rest_since is not None:
+            if self._gpu_meter is not None:
+                self._gpu_meter.calibrate_from_rest(t)
+            self._rest_since = None
+        if not self._governor_timer:
+            if self._gpu_meter is not None:
+                self._gpu_meter.prime(t)
+            if self._cpu_meter is not None:
+                self._cpu_meter.prime(t)
+            self._governor_timer = GLib.timeout_add_seconds(GOVERNOR_INTERVAL_SECONDS, self._on_governor_tick)
+
+    def _on_governor_tick(self, now=None):
+        if not self._governor_wanted():
+            self._governor_timer = 0
+            return False
+        t = time.monotonic() if now is None else float(now)
+        gpu_busy = self._gpu_meter.sample(t) if self._gpu_meter is not None else None
+        cpu_busy = self._cpu_meter.sample(t) if self._cpu_meter is not None else None
+        over_gpu = gpu_busy is not None and gpu_busy > GOVERNOR_GPU_BUDGET
+        over_cpu = cpu_busy is not None and cpu_busy > GOVERNOR_CPU_BUDGET
+        if over_gpu or over_cpu:
+            levels = self._allowed_governor_levels()
+            active_cap = min(self._auto_fps, self.effective_fps())
+            lower = [l for l in levels if l < active_cap]
+            next_fps = lower[-1] if lower else levels[0]
+            if next_fps < self._auto_fps:
+                prev_eff = self.effective_fps()
+                prev_budget = self.pixel_budget()
+                self._auto_fps = next_fps
+                self._sync_pixel_budget(immediate_down=True)
+                if not self.preview and not self.battery and not self.power_saver:
+                    if self.learned.get('fps') != next_fps:
+                        self.learned['fps'] = next_fps
+                        self._learned_dirty = True
+                        self.flush_learned()
+                updates = {}
+                if self.effective_fps() != prev_eff:
+                    updates['fps'] = self.effective_fps()
+                if self.pixel_budget() != prev_budget:
+                    updates['pixelBudget'] = self.pixel_budget()
+                if updates:
+                    self.tell(**updates)
+        return True
 
     def page_uri(self):
         url = SETTINGS.get('url', '').strip()
@@ -647,6 +1017,12 @@ class Scene:
         except (ValueError, GLib.Error):
             return
         if message.get('ready'):
+            if self._governor_timer:
+                now = time.monotonic()
+                if self._gpu_meter is not None:
+                    self._gpu_meter.prime(now)
+                if self._cpu_meter is not None:
+                    self._cpu_meter.prime(now)
             self.tell(
                 fps=self.effective_fps(),
                 resting=self.is_resting(),
@@ -745,6 +1121,7 @@ class Scene:
             self.power_profiles.connect('g-properties-changed', self._on_power_profile_changed)
         if not self.preview and self.placement == 'background':
             self._watch_hyprland()
+        self._sync_governor()
         if not self.watch_battery:
             return
         # UPower says when the charger comes or goes; without it, look every
@@ -915,17 +1292,22 @@ class Scene:
 
     def _apply_ambient_state(self, state):
         updates = {}
+        state_changed = False
         if state['cursor_over_window'] != self.cursor_over_window:
             self.cursor_over_window = state['cursor_over_window']
             updates['resting'] = self.is_resting()
             updates['fps'] = self.effective_fps()
+            state_changed = True
         if state['occluded'] != self.occluded:
             self.occluded = state['occluded']
             updates['paused'] = self.is_occluded()
+            state_changed = True
         if state['visible'] != self.visible_pct:
             self.visible_pct = state['visible']
             if self._sync_pixel_budget(immediate_down=False):
                 updates['pixelBudget'] = self.pixel_budget()
+        if state_changed:
+            self._sync_governor()
         if updates:
             self.tell(**updates)
 
@@ -986,6 +1368,9 @@ class Scene:
         if self._budget_down_timer:
             GLib.source_remove(self._budget_down_timer)
             self._budget_down_timer = 0
+        if self._governor_timer:
+            GLib.source_remove(self._governor_timer)
+            self._governor_timer = 0
         if self._hypr_debounce:
             GLib.source_remove(self._hypr_debounce)
             self._hypr_debounce = 0

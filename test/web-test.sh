@@ -358,10 +358,412 @@ EOF
 cat "$scratch/host-ram.out"
 [[ $(grep -c '^ok' "$scratch/host-ram.out") == 12 ]] || failures=$((failures + 1))
 
-# ------------------------------------------------------------ the runtime
+# ------------------------------------------------------------ adaptive CPU/GPU governor & bmalloc pressure
+PYTHONPATH=$scratch/gi OMARCHY_AMBIENT_SOURCE=governor-test OMARCHY_AMBIENT_SOURCE_DIR=$scratch/scene XDG_CACHE_HOME=$scratch/cache \
+  OMARCHY_AMBIENT_POWER_SUPPLIES=$scratch/power "$real_python" - "$ROOT/web/host.py" "$scratch" >"$scratch/host-gov.out" 2>&1 <<'EOF'
+import importlib.util, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+import gi.repository as repo
+
+host_path, scratch_dir = sys.argv[1], Path(sys.argv[2])
+failures = 0
+def say(name, ok, detail=''):
+    global failures
+    print(('ok   ' if ok else 'FAIL ') + name + (f' ({detail})' if not ok and detail else ''))
+    if not ok:
+        failures += 1
+
+class MockPressure:
+    def set_memory_limit(self, *_): pass
+    def set_strict_threshold(self, *_): pass
+    def set_conservative_threshold(self, *_): pass
+    def set_kill_threshold(self, *_): pass
+    def set_poll_interval(self, *_): pass
+
+class MockContext:
+    def __init__(self, **_): pass
+    def set_cache_model(self, *_): pass
+    def register_uri_scheme(self, *_): pass
+    def get_security_manager(self):
+        return SimpleNamespace(register_uri_scheme_as_secure=lambda *_: None,
+                               register_uri_scheme_as_cors_enabled=lambda *_: None)
+
+class MockContent:
+    def add_script(self, *_): pass
+    def add_style_sheet(self, *_): pass
+    def register_script_message_handler(self, *_): pass
+    def connect(self, *_): pass
+
+class MockRGBA:
+    def parse(self, *_): return True
+
+told = []
+
+class MockView:
+    def __init__(self, **_): pass
+    def set_is_muted(self, *_): pass
+    def set_background_color(self, *_): pass
+    def connect(self, *_): pass
+    def load_uri(self, *_): pass
+    def evaluate_javascript(self, script, *_): told.append(script)
+
+class MockWindow:
+    def __init__(self, **_): pass
+    def set_decorated(self, *_): pass
+    def set_app_paintable(self, *_): pass
+    def get_screen(self): return SimpleNamespace(get_rgba_visual=lambda: 'RGBA_VISUAL')
+    def set_visual(self, *_): pass
+    def set_default_size(self, *_): pass
+    def add(self, *_): pass
+    def connect(self, *_): pass
+    def show_all(self): pass
+
+active_timers = {}
+next_timer_id = 0
+def mock_timeout_add_seconds(interval, cb):
+    global next_timer_id
+    next_timer_id += 1
+    active_timers[next_timer_id] = (interval, cb)
+    return next_timer_id
+
+def mock_source_remove(tid):
+    active_timers.pop(tid, None)
+    return True
+
+repo.GLib.Error = Exception
+repo.GLib.PRIORITY_DEFAULT = 0
+repo.GLib.IOCondition = SimpleNamespace(IN=1, HUP=2, ERR=4)
+repo.GLib.IOChannel = SimpleNamespace(unix_new=lambda fd: fd)
+repo.GLib.io_add_watch = lambda *_: 1
+repo.GLib.timeout_add_seconds = mock_timeout_add_seconds
+repo.GLib.timeout_add = lambda interval, cb: mock_timeout_add_seconds(interval, cb)
+repo.GLib.source_remove = mock_source_remove
+repo.Gio.FileMonitorFlags = SimpleNamespace(NONE=0)
+repo.Gio.File = SimpleNamespace(new_for_path=lambda _: SimpleNamespace(
+    monitor_file=lambda *_: SimpleNamespace(connect=lambda *_: None)))
+repo.Gdk.RGBA = MockRGBA
+repo.Gtk.Window = MockWindow
+repo.Gtk.main_quit = lambda: None
+repo.WebKit2.MemoryPressureSettings = SimpleNamespace(new=MockPressure)
+repo.WebKit2.WebsiteDataManager = SimpleNamespace(
+    set_memory_pressure_settings=lambda *_: None,
+    new_ephemeral=lambda: 'EPHEMERAL_DM')
+repo.WebKit2.WebContext = MockContext
+repo.WebKit2.CacheModel = SimpleNamespace(DOCUMENT_VIEWER=0)
+repo.WebKit2.UserContentManager = MockContent
+repo.WebKit2.UserScript = lambda *a: a
+repo.WebKit2.UserStyleSheet = lambda *a: a
+repo.WebKit2.UserContentInjectedFrames = SimpleNamespace(TOP_FRAME=0)
+repo.WebKit2.UserScriptInjectionTime = SimpleNamespace(START=0, END=1)
+repo.WebKit2.UserStyleLevel = SimpleNamespace(USER=0)
+repo.WebKit2.HardwareAccelerationPolicy = SimpleNamespace(ALWAYS=0)
+repo.WebKit2.Settings = lambda **kw: kw
+repo.WebKit2.WebView = MockView
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(text))
+
+def load_gov_host(mem_mb=8192, extra_env=None):
+    for key in ('Malloc', 'JSC_forceRAMSize', 'MALLOC_TRIM_THRESHOLD_', 'OMARCHY_AMBIENT_TEST_MEM_MB',
+                'OMARCHY_AMBIENT_SETTING_FPS', 'OMARCHY_AMBIENT_REFRESH', 'OMARCHY_AMBIENT_DRM_SYSFS',
+                'OMARCHY_AMBIENT_PROC_FS'):
+        os.environ.pop(key, None)
+    os.environ['OMARCHY_AMBIENT_TEST_MEM_MB'] = str(mem_mb)
+    for k, v in (extra_env or {}).items():
+        os.environ[k] = str(v)
+    active_timers.clear()
+    told.clear()
+    spec = importlib.util.spec_from_file_location('host_gov_test', host_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+h = load_gov_host(2048)
+say('local scene leaves Malloc unset so WebProcess MemoryPressureHandler installs',
+    'Malloc' not in os.environ and os.environ.get('JSC_useWasm') == '0')
+
+# 1. Ivy Bridge (mini): rc6_residency_ms=0 + rc6p_residency_ms + rc6pp_residency_ms in power/
+drm_ivb = scratch_dir / 'drm_ivb'
+write(drm_ivb / 'card0/power/rc6_residency_ms', '0\n')
+write(drm_ivb / 'card0/power/rc6p_residency_ms', '1000\n')
+write(drm_ivb / 'card0/power/rc6pp_residency_ms', '200\n')
+m_ivb = h.GpuMeter(drm_ivb)
+m_ivb.prime(0.0)
+write(drm_ivb / 'card0/power/rc6p_residency_ms', '4500\n')   # +3500 ms
+write(drm_ivb / 'card0/power/rc6pp_residency_ms', '300\n')   # +100 ms -> total +3600 ms / 5000 ms = 28% busy
+ivb_busy = m_ivb.sample(5.0)
+say('Ivy Bridge sums sibling rc6 + rc6p + rc6pp residency counters cleanly',
+    m_ivb.kind == 'rc6' and len(m_ivb.paths) == 3 and ivb_busy is not None and abs(ivb_busy - 28.0) < 1e-6, f'{ivb_busy}')
+
+# 2. Broadwell (mbp-intel): gt/gt0/rc6_residency_ms takes precedence without double-counting power/
+drm_bdw = scratch_dir / 'drm_bdw'
+write(drm_bdw / 'card0/gt/gt0/rc6_residency_ms', '1000\n')
+write(drm_bdw / 'card0/power/rc6_residency_ms', '9999\n')
+m_bdw = h.GpuMeter(drm_bdw)
+m_bdw.prime(0.0)
+write(drm_bdw / 'card0/gt/gt0/rc6_residency_ms', '3000\n')   # +2000 ms / 5000 ms = 60% busy
+bdw_busy = m_bdw.sample(5.0)
+say('Broadwell reads gt/gt0 rc6_residency_ms without double-counting power/',
+    m_bdw.kind == 'rc6' and len(m_bdw.paths) == 1 and bdw_busy is not None and abs(bdw_busy - 60.0) < 1e-6, f'{bdw_busy}')
+
+# 3. Intel Xe gtidle + 8% max baseline cap
+drm_xe = scratch_dir / 'drm_xe'
+write(drm_xe / 'card0/device/tile0/gt0/gtidle/idle_residency_ms', '0\n')
+m_xe = h.GpuMeter(drm_xe)
+m_xe.prime(0.0)
+write(drm_xe / 'card0/device/tile0/gt0/gtidle/idle_residency_ms', '2750\n')  # 45% raw busy during noisy rest
+m_xe.calibrate_from_rest(5.0)
+write(drm_xe / 'card0/device/tile0/gt0/gtidle/idle_residency_ms', '5650\n')  # +2900 ms / 5000 ms = 42% raw -> 42 - 8 = 34%
+xe_busy = m_xe.sample(10.0)
+say('Xe gtidle works and baseline cap never subtracts more than 8%',
+    abs(m_xe.baseline - 8.0) < 1e-6 and xe_busy is not None and abs(xe_busy - 34.0) < 1e-6, f'base={m_xe.baseline}, busy={xe_busy}')
+
+# 4. Frozen RC6 counter guard (ever_advanced)
+drm_frozen = scratch_dir / 'drm_frozen'
+write(drm_frozen / 'card0/gt/gt0/rc6_residency_ms', '0\n')
+m_frz = h.GpuMeter(drm_frozen)
+m_frz.prime(0.0)
+r1 = m_frz.sample(5.0)
+r2 = m_frz.sample(10.0)
+write(drm_frozen / 'card0/gt/gt0/rc6_residency_ms', '2500\n')  # advances +2500 ms / 5000 ms = 50%
+r3 = m_frz.sample(15.0)
+r4 = m_frz.sample(20.0)  # now genuinely 100% saturated after having advanced once
+say('frozen RC6 counter returns None until ever_advanced latches True',
+    r1 is None and r2 is None and m_frz.ever_advanced is True and abs(r3 - 50.0) < 1e-6 and abs(r4 - 100.0) < 1e-6,
+    f'{(r1, r2, r3, r4)}')
+
+# 5. Apple Silicon Asahi agx_stats busy_ns & AMD gpu_busy_percent
+drm_agx = scratch_dir / 'drm_agx'
+write(drm_agx / 'card1-HDMI-A-1/device/agx_stats', 'busy_ns 99999999999\n')
+write(drm_agx / 'card1/device/agx_stats', 'util1 10.0\nbusy_ns 1000000000\ntemperature_raw 2800\n')
+m_agx = h.GpuMeter(drm_agx)
+m_agx.prime(0.0)
+write(drm_agx / 'card1/device/agx_stats', 'util1 36.0\nbusy_ns 2800000000\ntemperature_raw 2900\n')
+agx_busy = m_agx.sample(5.0)  # +1.8e9 ns / 5e9 ns = 36%
+drm_amd = scratch_dir / 'drm_amd'
+write(drm_amd / 'card0/device/gpu_busy_percent', '37\n')
+m_amd = h.GpuMeter(drm_amd)
+say('Asahi agx_stats busy_ns and AMD gpu_busy_percent report exact busy %',
+    m_agx.kind == 'agx_busy_ns' and abs(agx_busy - 36.0) < 1e-6 and m_amd.sample(5.0) == 37.0, f'agx={agx_busy}')
+
+# 6. Mock /proc Process CPU meter (host.py + child WebKitWebProcess, ignoring NetworkProcess)
+proc_mock = scratch_dir / 'proc_mock'
+def make_stat(pid, comm, ppid, utime, stime):
+    zeros = ' '.join(['0'] * 30)
+    write(proc_mock / f'{pid}/stat', f'{pid} ({comm}) S {ppid} 1 1 0 -1 0 0 0 0 0 {utime} {stime} {zeros}\n')
+
+make_stat(500, 'python3', 1, 10, 5)
+make_stat(501, 'WebKitWebProces', 500, 100, 20)
+make_stat(502, 'WebKitNetworkPr', 500, 900, 900)
+cpu_m = h.ProcCpuMeter(root_pid=500, proc_root=proc_mock, clk_tck=100)
+cpu_m.prime(0.0)
+make_stat(500, 'python3', 1, 25, 10)          # +20 ticks
+make_stat(501, 'WebKitWebProces', 500, 260, 40) # +180 ticks -> total +200 ticks = 2.0s / 5.0s = 40%
+make_stat(502, 'WebKitNetworkPr', 500, 1900, 1900)
+cpu_pct = cpu_m.sample(5.0)
+say('ProcCpuMeter sums host.py + child WebKitWebProcess ticks with zero forks',
+    cpu_pct is not None and abs(cpu_pct - 40.0) < 1e-6, f'{cpu_pct}')
+
+# 7. Full Scene adaptive governor: arming/disarming, step-down, <=24fps 720p coupling, and learned['fps']
+drm_gov = scratch_dir / 'drm_gov'
+proc_gov = scratch_dir / 'proc_gov'
+write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '1000\n')
+make_stat_gov = lambda pid, comm, ppid, u, s: write(
+    proc_gov / f'{pid}/stat', f'{pid} ({comm}) S {ppid} 1 1 0 -1 0 0 0 0 0 {u} {s} ' + ' '.join(['0'] * 30) + '\n')
+my_pid = os.getpid()
+make_stat_gov(my_pid, 'python3', 1, 10, 0)
+make_stat_gov(my_pid + 100000, 'WebKitWebProces', my_pid, 20, 0)
+
+h_fixed = load_gov_host(8192, {'OMARCHY_AMBIENT_SETTING_FPS': '45', 'OMARCHY_AMBIENT_DRM_SYSFS': drm_gov, 'OMARCHY_AMBIENT_PROC_FS': proc_gov})
+s_fixed = h_fixed.Scene(None)
+s_prev = h_fixed.Scene(28)
+say('governor stays disarmed when explicit fps= is set or in preview mode',
+    s_fixed._governor_timer == 0 and s_prev._governor_timer == 0)
+
+h_48hz = load_gov_host(8192, {'OMARCHY_AMBIENT_REFRESH': '48', 'OMARCHY_AMBIENT_DRM_SYSFS': drm_gov, 'OMARCHY_AMBIENT_PROC_FS': proc_gov})
+s_48hz = h_48hz.Scene(None)
+say('governor caps initial auto level by display refresh rate (48 Hz -> 40 fps)',
+    s_48hz.effective_fps() == 40)
+
+h_auto = load_gov_host(8192, {'OMARCHY_AMBIENT_REFRESH': '60', 'OMARCHY_AMBIENT_DRM_SYSFS': drm_gov, 'OMARCHY_AMBIENT_PROC_FS': proc_gov})
+if h_auto.LEARNED.exists():
+    h_auto.LEARNED.unlink()
+s_auto = h_auto.Scene(None)
+s_auto._gpu_meter.prime(0.0)
+s_auto._cpu_meter.prime(0.0)
+armed_at_boot = s_auto._governor_timer != 0 and s_auto.effective_fps() == 60 and s_auto.pixel_budget() == 2560 * 1440
+
+# Disarms on resting (cursor_over_window) and paused (occluded), re-arms when active
+s_auto._apply_ambient_state({'cursor_over_window': True, 'occluded': False, 'visible': 100.0})
+disarmed_on_rest = s_auto._governor_timer == 0
+s_auto._apply_ambient_state({'cursor_over_window': False, 'occluded': True, 'visible': 0.0})
+disarmed_on_pause = s_auto._governor_timer == 0
+s_auto._apply_ambient_state({'cursor_over_window': False, 'occluded': False, 'visible': 100.0})
+rearmed_on_wake = s_auto._governor_timer != 0
+say('governor arms on active fps=auto and disarms when resting or paused',
+    armed_at_boot and disarmed_on_rest and disarmed_on_pause and rearmed_on_wake)
+
+# Prime at t=10.0, then step down 60 -> 40 -> 30 on >30% GPU, and 30 -> 24 on >35% CPU
+write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '1000\n')
+make_stat_gov(my_pid, 'python3', 1, 10, 0)
+make_stat_gov(my_pid + 100000, 'WebKitWebProces', my_pid, 20, 0)
+s_auto._gpu_meter.prime(10.0)
+s_auto._cpu_meter.prime(10.0)
+
+write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '4000\n')  # +3000/5000 => 40% GPU (>30%)
+s_auto._on_governor_tick(15.0)
+fps_after_1 = s_auto.effective_fps()
+budget_after_1 = s_auto.pixel_budget()
+
+write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '7200\n')  # +3200/5000 => 36% GPU (>30%)
+s_auto._on_governor_tick(20.0)
+fps_after_2 = s_auto.effective_fps()
+budget_after_2 = s_auto.pixel_budget()
+
+write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '11700\n') # +4500/5000 => 10% GPU (<=30%)
+make_stat_gov(my_pid + 100000, 'WebKitWebProces', my_pid, 220, 0) # +200 ticks / 100 Hz / 5s => 40% CPU (>35%)
+s_auto._on_governor_tick(25.0)
+fps_after_3 = s_auto.effective_fps()
+budget_after_3 = s_auto.pixel_budget()
+persisted = h_auto.read_learned('auto').get('fps')
+
+s_recalled = h_auto.Scene(None)
+say('over 30% GPU / 35% CPU steps 60->40->30->24, couples <=24fps to 720p, and persists learned fps',
+    (fps_after_1, budget_after_1) == (40, 2560 * 1440)
+    and (fps_after_2, budget_after_2) == (30, 2560 * 1440)
+    and (fps_after_3, budget_after_3) == (24, 1280 * 720)
+    and persisted == 24
+    and s_recalled.effective_fps() == 24 and s_recalled.pixel_budget() == 1280 * 720,
+    f'steps={(fps_after_1, fps_after_2, fps_after_3)}, budgets={(budget_after_1, budget_after_2, budget_after_3)}, persisted={persisted}')
+
+sys.exit(1 if failures else 0)
+EOF
+cat "$scratch/host-gov.out"
+[[ $(grep -c '^ok' "$scratch/host-gov.out") == 11 ]] || failures=$((failures + 1))
+
+# ------------------------------------------------------------ the runtime & crystal-drift
 if command -v node >/dev/null; then
   assert "runtime.js passes node syntax check" node --check "$ROOT/web/runtime.js"
+  assert "crystal-drift scene.js passes node syntax check" node --check "$ROOT/sources/crystal-drift/scene.js"
   node "$ROOT/test/web-runtime.mjs" || failures=$((failures + 1))
+  node --input-type=module - "$ROOT" <<'EOF' || failures=$((failures + 1))
+import { readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+
+const root = process.argv[2]
+const THREE = await import(pathToFileURL(`${root}/web/lib/three/three.module.js`).href)
+const sceneSrc = readFileSync(`${root}/sources/crystal-drift/scene.js`, 'utf8')
+
+let failures = 0
+const check = (name, ok, detail = '') => {
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${ok || !detail ? '' : ` (${detail})`}`)
+  if (!ok) failures++
+}
+
+check('crystal-drift de-churns Euler/Quaternion/Matrix4.compose/setMatrixAt from frame loop',
+  !sceneSrc.includes('THREE.Euler') && !sceneSrc.includes('setFromEuler') &&
+  !sceneSrc.includes('.compose(') && !sceneSrc.includes('setMatrixAt('))
+
+function makeRng(seed) {
+  let s = seed >>> 0
+  return () => ((s = (1664525 * s + 1013904223) >>> 0) / 4294967296)
+}
+
+let capturedMesh = null
+let capturedLoop = null
+class MockRenderer {
+  constructor() { this.domElement = {} }
+  setPixelRatio() {}
+  setSize() {}
+  setAnimationLoop(fn) { capturedLoop = fn }
+  render(scene) {
+    if (!capturedMesh) capturedMesh = scene.children.find(c => c.isInstancedMesh)
+  }
+}
+
+const THREE_MOCK = new Proxy(THREE, {
+  get(target, prop) { return prop === 'WebGLRenderer' ? MockRenderer : target[prop] },
+})
+
+const origRandom = Math.random
+const origNow = performance.now.bind(performance)
+Math.random = makeRng(42)
+globalThis.window = { ambient: { theme: {}, on() {} } }
+globalThis.document = { body: { style: {}, appendChild() {} } }
+globalThis.innerWidth = 1920
+globalThis.innerHeight = 1080
+globalThis.devicePixelRatio = 1
+globalThis.addEventListener = () => {}
+performance.now = () => 1000
+
+const body = sceneSrc.replace(/^import\s+\*\s+as\s+THREE\s+from\s+['"]three['"]\s*$/m, '')
+new Function('THREE', body)(THREE_MOCK)
+
+// Reference pre-Cycle-5 THREE.Euler + Quaternion.setFromEuler + Matrix4.compose pipeline
+Math.random = makeRng(42)
+// Consume identical UUID Math.random calls for Scene, Camera, 3 Lights, Geometry, Material, InstancedMesh
+new THREE.Scene()
+new THREE.PerspectiveCamera(55, 1, 0.1, 80)
+new THREE.HemisphereLight('#c0caf5', '#0b0d14', 1.1)
+new THREE.DirectionalLight('#ffffff', 1.4)
+new THREE.PointLight('#7aa2f7', 60, 16, 1.5)
+new THREE.InstancedMesh(new THREE.OctahedronGeometry(1, 0), new THREE.MeshPhongMaterial(), 90)
+
+const COUNT = 90
+const random = (low, high) => low + Math.random() * (high - low)
+const refDrift = []
+for (let i = 0; i < COUNT; i++) {
+  refDrift.push({
+    x: random(-16, 16), y: random(-11, 11), z: random(-18, 5),
+    size: random(0.2, 1), rise: random(0.12, 0.4), sway: random(0, Math.PI * 2),
+    rotation: new THREE.Euler(random(0, 6), random(0, 6), random(0, 6)),
+    spin: new THREE.Vector3(random(-0.25, 0.25), random(-0.4, 0.4), random(-0.25, 0.25)),
+  })
+}
+// Stars + pointer/aim consume remaining init randoms; sync frame RNG per step below
+const refMat = new THREE.Matrix4()
+const refQuat = new THREE.Quaternion()
+const refPos = new THREE.Vector3()
+const refScale = new THREE.Vector3()
+const refArr = new Float32Array(COUNT * 16)
+let refLast = 1000
+let maxErr = 0
+
+for (let step = 1; step <= 120; step++) {
+  const t = 1000 + step * 60
+  Math.random = makeRng(9000 + step)
+  capturedLoop(t)
+
+  Math.random = makeRng(9000 + step)
+  const dt = Math.min(0.1, (t - refLast) / 1000)
+  refLast = t
+  for (let i = 0; i < COUNT; i++) {
+    const c = refDrift[i]
+    c.y += c.rise * dt
+    if (c.y > 12) { c.y = -12; c.x = random(-16, 16) }
+    c.rotation.x += c.spin.x * dt
+    c.rotation.y += c.spin.y * dt
+    c.rotation.z += c.spin.z * dt
+    refQuat.setFromEuler(c.rotation)
+    refPos.set(c.x + Math.sin(t / 5000 + c.sway) * 0.4, c.y, c.z)
+    refScale.set(c.size * 0.55, c.size * 1.35, c.size * 0.55)
+    refMat.compose(refPos, refQuat, refScale).toArray(refArr, i * 16)
+  }
+  const actual = capturedMesh.instanceMatrix.array
+  for (let k = 0; k < actual.length; k++) {
+    const err = Math.abs(actual[k] - refArr[k])
+    if (err > maxErr) maxErr = err
+  }
+}
+
+Math.random = origRandom
+performance.now = origNow
+check('crystal-drift inline XYZ Euler+scale+translation writer matches THREE.Matrix4.compose to < 1e-6',
+  maxErr < 1e-6, `maxErr=${maxErr}`)
+process.exit(failures ? 1 : 0)
+EOF
 else
   echo "skip the runtime: no node"
 fi

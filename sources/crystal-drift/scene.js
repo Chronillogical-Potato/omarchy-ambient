@@ -39,15 +39,19 @@ const crystals = new THREE.InstancedMesh(
   COUNT,
 )
 crystals.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+const colors = palette.map(color => new THREE.Color(color))
 const drift = []
 for (let i = 0; i < COUNT; i++) {
+  const x = random(-16, 16), y = random(-11, 11), z = random(-18, 5)
+  const size = random(0.2, 1)
   drift.push({
-    x: random(-16, 16), y: random(-11, 11), z: random(-18, 5),
-    size: random(0.2, 1), rise: random(0.12, 0.4), sway: random(0, Math.PI * 2),
-    rotation: new THREE.Euler(random(0, 6), random(0, 6), random(0, 6)),
-    spin: new THREE.Vector3(random(-0.25, 0.25), random(-0.4, 0.4), random(-0.25, 0.25)),
+    x, y, z,
+    rise: random(0.12, 0.4), sway: random(0, Math.PI * 2),
+    rx: random(0, 6), ry: random(0, 6), rz: random(0, 6),
+    sx: random(-0.25, 0.25), sy: random(-0.4, 0.4), sz: random(-0.25, 0.25),
+    scaleXZ: size * 0.55, scaleY: size * 1.35,
   })
-  crystals.setColorAt(i, new THREE.Color(palette[i % palette.length]))
+  crystals.setColorAt(i, colors[i % colors.length])
 }
 scene.add(crystals)
 
@@ -81,10 +85,8 @@ addEventListener('resize', fit)
 fit()
 
 // ------------------------------------------------------------ frames
-const matrix = new THREE.Matrix4()
-const quaternion = new THREE.Quaternion()
-const position = new THREE.Vector3()
-const scale = new THREE.Vector3()
+const cos = Math.cos
+const sin = Math.sin
 let last = performance.now()
 
 renderer.setAnimationLoop(now => {
@@ -96,17 +98,37 @@ renderer.setAnimationLoop(now => {
   camera.lookAt(0, 0, -4)
   glow.position.set(aim.x * 10, aim.y * 6, 3)
 
+  const arr = crystals.instanceMatrix.array
+  const swayTime = now / 5000
   for (let i = 0; i < COUNT; i++) {
     const c = drift[i]
     c.y += c.rise * dt
     if (c.y > 12) { c.y = -12; c.x = random(-16, 16) }
-    c.rotation.x += c.spin.x * dt
-    c.rotation.y += c.spin.y * dt
-    c.rotation.z += c.spin.z * dt
-    quaternion.setFromEuler(c.rotation)
-    position.set(c.x + Math.sin(now / 5000 + c.sway) * 0.4, c.y, c.z)
-    scale.set(c.size * 0.55, c.size * 1.35, c.size * 0.55)
-    crystals.setMatrixAt(i, matrix.compose(position, quaternion, scale))
+    const rx = (c.rx += c.sx * dt)
+    const ry = (c.ry += c.sy * dt)
+    const rz = (c.rz += c.sz * dt)
+    const a = cos(rx), b = sin(rx)
+    const cy = cos(ry), dy = sin(ry)
+    const e = cos(rz), f = sin(rz)
+    const ae = a * e, af = a * f, be = b * e, bf = b * f
+    const sxz = c.scaleXZ, sy = c.scaleY
+    const base = i * 16
+    arr[base] = (cy * e) * sxz
+    arr[base + 1] = (af + be * dy) * sxz
+    arr[base + 2] = (bf - ae * dy) * sxz
+    arr[base + 3] = 0
+    arr[base + 4] = (-cy * f) * sy
+    arr[base + 5] = (ae - bf * dy) * sy
+    arr[base + 6] = (be + af * dy) * sy
+    arr[base + 7] = 0
+    arr[base + 8] = dy * sxz
+    arr[base + 9] = (-b * cy) * sxz
+    arr[base + 10] = (a * cy) * sxz
+    arr[base + 11] = 0
+    arr[base + 12] = c.x + sin(swayTime + c.sway) * 0.4
+    arr[base + 13] = c.y
+    arr[base + 14] = c.z
+    arr[base + 15] = 1
   }
   crystals.instanceMatrix.needsUpdate = true
   stars.rotation.z = now / 400000
