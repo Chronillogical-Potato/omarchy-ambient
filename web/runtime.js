@@ -28,11 +28,11 @@
   let onBattery = config.onBattery
   let powerSaver = !!config.powerSaver
   let hostResting = !!config.resting
-  let idleResting = false
   let paused = !!config.paused
   const restFpsAC = config.restFps > 0 ? config.restFps : 0
   const restFpsBattery = config.restBatteryFps > 0 ? config.restBatteryFps : 6
   const IDLE_REST_MS = 8000
+  let idleResting = config.placement === 'background' && restFpsAC > 0
   const isResting = () => hostResting || idleResting
   const effectiveCap = () => {
     let c = hostCap
@@ -228,6 +228,9 @@
     overlay.update()
   }
 
+  let lastX = null
+  let lastY = null
+
   function resetIdleTimer() {
     if (config.placement !== 'background' || !(restFpsAC > 0)) return
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0 }
@@ -242,6 +245,39 @@
         applyCap()
       }
     }, IDLE_REST_MS)
+  }
+
+  function enterIdleRest() {
+    if (config.placement !== 'background' || !(restFpsAC > 0)) return
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0 }
+    idleResting = true
+    applyCap()
+  }
+
+  function onPointerMove(event) {
+    // GTK 3 synthesizes a pointermove from wl_pointer.enter when the layer
+    // surface maps under a stationary cursor: record that starting point and
+    // wake only once real pointer motion (>= 2 px Manhattan) occurs.
+    if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+      if (lastX === null || lastY === null) {
+        lastX = event.clientX
+        lastY = event.clientY
+        return
+      }
+      if (Math.abs(event.clientX - lastX) + Math.abs(event.clientY - lastY) < 2) return
+      lastX = event.clientX
+      lastY = event.clientY
+    }
+    resetIdleTimer()
+  }
+
+  function onPointerLeave(event) {
+    // pointerleave does not bubble to window; capture catches root/document
+    // exits while ignoring transitions between inner elements of the scene.
+    if (event?.target && event.target !== window && event.target !== document && event.target !== document.documentElement) return
+    lastX = null
+    lastY = null
+    enterIdleRest()
   }
 
   // What the host says: the battery, power profile, rest/pause state, budget, limit, counter.
@@ -284,8 +320,9 @@
   }
 
   if (config.placement === 'background' && restFpsAC > 0) {
-    addEventListener('pointermove', resetIdleTimer, { passive: true })
-    resetIdleTimer()
+    addEventListener('pointermove', onPointerMove, { passive: true })
+    addEventListener('pointerleave', onPointerLeave, { capture: true, passive: true })
+    addEventListener('blur', enterIdleRest, { passive: true })
   }
 
   // A background is not a page to use: nothing to select, scroll or follow.

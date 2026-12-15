@@ -44,6 +44,59 @@ SETTINGS = {k[len('OMARCHY_AMBIENT_SETTING_'):].lower(): v
             for k, v in os.environ.items() if k.startswith('OMARCHY_AMBIENT_SETTING_')}
 
 
+PIXEL_BUDGET_HIGH = 2560 * 1440
+PIXEL_BUDGET_MID = 1920 * 1080
+PIXEL_BUDGET_LOW = 1280 * 720
+
+
+def _total_ram_mb(meminfo='/proc/meminfo'):
+    override = env('OMARCHY_AMBIENT_TEST_MEM_MB')
+    if override:
+        override = override.strip()
+        if override.isdigit() and int(override) > 0:
+            return int(override)
+    try:
+        with open(meminfo, 'r', encoding='ascii', errors='ignore') as f:
+            for line in f:
+                if line.startswith('MemTotal:'):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) // 1024
+    except OSError:
+        pass
+    return 0
+
+
+def _ram_profile(ram_mb):
+    low_ram = 0 < ram_mb <= 4096
+    very_low_ram = 0 < ram_mb <= 2560
+    if not low_ram:
+        return {
+            'low_ram': False,
+            'jsc_ram_size': '67108864',
+            'malloc_trim_threshold': None,
+            'auto_ac_fps': 60,
+            'pixel_budget_ac': PIXEL_BUDGET_HIGH,
+            'web_limit_mb': 192,
+            'network_limit_mb': 48,
+            'conservative_threshold': 0.5,
+            'strict_threshold': 0.75,
+            'poll_interval': 15.0,
+        }
+    return {
+        'low_ram': True,
+        'jsc_ram_size': '33554432',
+        'malloc_trim_threshold': '65536',
+        'auto_ac_fps': 20 if very_low_ram else 24,
+        'pixel_budget_ac': PIXEL_BUDGET_LOW,
+        'web_limit_mb': 96 if very_low_ram else 112,
+        'network_limit_mb': 24,
+        'conservative_threshold': 0.35,
+        'strict_threshold': 0.60,
+        'poll_interval': 5.0,
+    }
+
+
 def _has_wasm(root):
     try:
         for _dirpath, _dirnames, filenames in os.walk(root):
@@ -53,6 +106,10 @@ def _has_wasm(root):
         return True
     return False
 
+
+TOTAL_RAM_MB = _total_ram_mb()
+RAM_PROFILE = _ram_profile(TOTAL_RAM_MB)
+LOW_RAM = RAM_PROFILE['low_ram']
 
 # GTK 3 paints the window with GL every frame: mixing GL frames with its
 # shared-memory ones makes Mesa's explicit sync a protocol error on the layer.
@@ -72,13 +129,15 @@ os.environ.setdefault('JSC_useDFGJIT', '0')
 os.environ.setdefault('JSC_useConcurrentJIT', '0')
 os.environ.setdefault('JSC_useDOMJIT', '0')
 os.environ.setdefault('JSC_useRegExpJIT', '0')
-os.environ.setdefault('JSC_forceRAMSize', '67108864')
+os.environ.setdefault('JSC_forceRAMSize', RAM_PROFILE['jsc_ram_size'])
 # Local scenes without WebAssembly don't need Wasm or libpas page hoarding;
 # remote URLs keep Gigacage/IsoHeap isolation.
 if not SETTINGS.get('url') and not _has_wasm(ROOT):
     os.environ.setdefault('JSC_useWasm', '0')
     os.environ.setdefault('Malloc', '1')
     os.environ.setdefault('MALLOC_ARENA_MAX', '2')
+    if RAM_PROFILE['malloc_trim_threshold']:
+        os.environ.setdefault('MALLOC_TRIM_THRESHOLD_', RAM_PROFILE['malloc_trim_threshold'])
 if SETTINGS.get('jit') == '0':
     os.environ.setdefault('JSC_useJIT', '0')
 
@@ -109,15 +168,13 @@ COUNTER = CACHE / 'omarchy-ttfx-layer' / 'show-fps'
 THEME = HOME / '.local/state/omarchy/current/theme/colors.toml'
 POWER_SUPPLIES = Path(env('OMARCHY_AMBIENT_POWER_SUPPLIES') or '/sys/class/power_supply')
 BATTERY_MODE = env('OMARCHY_AMBIENT_ON_BATTERY') or '20fps'
-AUTO_AC_FPS = 60
+AUTO_AC_FPS = RAM_PROFILE['auto_ac_fps']
 BATTERY_FPS = 20
 POWER_SAVER_FPS = 15
 POWER_SAVER_BATTERY_FPS = 10
 REST_AC_FPS = 10
 REST_BATTERY_FPS = 6
-PIXEL_BUDGET_HIGH = 2560 * 1440
-PIXEL_BUDGET_MID = 1920 * 1080
-PIXEL_BUDGET_LOW = 1280 * 720
+PIXEL_BUDGET_AC = RAM_PROFILE['pixel_budget_ac']
 PIXEL_BUDGET_DOWN_HYSTERESIS_MS = 500
 PREVIEW_FPS = 30
 LEARNED_DEBOUNCE_SECONDS = 10
@@ -139,6 +196,29 @@ def parse_fps(value):
     """0 is auto: the display's own rate."""
     value = (value or '').strip()
     return int(value) if value.isdigit() and 1 <= int(value) <= 240 else 0
+
+
+def parse_rest_fps(value, default=REST_AC_FPS):
+    if value is None:
+        return default
+    value = value.strip()
+    if value == '0':
+        return 0
+    return int(value) if value.isdigit() and 1 <= int(value) <= 240 else default
+
+
+def _make_memory_pressure(limit_mb, profile=None):
+    if profile is None:
+        profile = RAM_PROFILE
+    pressure = WebKit2.MemoryPressureSettings.new()
+    pressure.set_memory_limit(limit_mb)
+    # WebKit requires strict > conservative on each call (defaults: 0.33 / 0.50),
+    # so strict must be updated before conservative.
+    pressure.set_strict_threshold(profile['strict_threshold'])
+    pressure.set_conservative_threshold(profile['conservative_threshold'])
+    pressure.set_kill_threshold(0.0)
+    pressure.set_poll_interval(profile['poll_interval'])
+    return pressure
 
 
 def parse_refresh(value):
@@ -260,6 +340,7 @@ class Scene:
         self.placement = env('OMARCHY_AMBIENT_PLACEMENT') or 'background'
         self.output = env('OMARCHY_AMBIENT_OUTPUT') or ''
         self.fps = parse_fps(SETTINGS.get('fps'))
+        self.rest_fps = parse_rest_fps(SETTINGS.get('rest_fps'))
         if self.preview:
             self.fps = min(self.fps, PREVIEW_FPS) if self.fps else PREVIEW_FPS
         self.resolution_setting = (SETTINGS.get('resolution') or 'auto').strip()
@@ -287,23 +368,14 @@ class Scene:
         self._active_pixel_budget = self._target_pixel_budget()
         self.theme = theme_colors()
 
-        def make_pressure(limit_mb):
-            pressure = WebKit2.MemoryPressureSettings.new()
-            pressure.set_memory_limit(limit_mb)
-            # strict threshold must be raised above 0.5 before setting conservative to 0.5.
-            pressure.set_strict_threshold(0.75)
-            pressure.set_conservative_threshold(0.5)
-            pressure.set_kill_threshold(0.0)
-            pressure.set_poll_interval(15.0)
-            return pressure
-
         try:
-            WebKit2.WebsiteDataManager.set_memory_pressure_settings(make_pressure(48))
+            WebKit2.WebsiteDataManager.set_memory_pressure_settings(
+                _make_memory_pressure(RAM_PROFILE['network_limit_mb']))
         except (AttributeError, TypeError):
             pass
         try:
             data_manager = WebKit2.WebsiteDataManager.new_ephemeral()
-            web_pressure = make_pressure(192)
+            web_pressure = _make_memory_pressure(RAM_PROFILE['web_limit_mb'])
             context = WebKit2.WebContext(
                 website_data_manager=data_manager,
                 memory_pressure_settings=web_pressure,
@@ -380,11 +452,13 @@ class Scene:
 
         self.window = Gtk.Window(title=f'omarchy-ambient {SOURCE}')
         self.window.set_decorated(False)
+        # Skip GTK 3's redundant full-screen Cairo-GL window background draw behind
+        # the WebView; in normal mode the opaque RGB visual + view background color cover it.
+        self.window.set_app_paintable(True)
         if self.preview:
             visual = self.window.get_screen().get_rgba_visual()
             if visual:
                 self.window.set_visual(visual)
-            self.window.set_app_paintable(True)
             self.view.connect('button-release-event', self.clicked)
             GLib.io_add_watch(GLib.IOChannel.unix_new(0), GLib.PRIORITY_DEFAULT,
                               GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR, self.stdin)
@@ -405,7 +479,8 @@ class Scene:
         self.view.load_uri(self.start_uri)
 
     def config(self):
-        idle_rest = not self.preview and self.placement == 'background'
+        rest_fps = getattr(self, 'rest_fps', REST_AC_FPS)
+        idle_rest = not self.preview and self.placement == 'background' and rest_fps > 0
         return {
             'source': SOURCE,
             'placement': self.placement,
@@ -415,8 +490,8 @@ class Scene:
             'fps': self.effective_fps(),
             'resting': self.is_resting(),
             'paused': self.is_occluded(),
-            'restFps': REST_AC_FPS if idle_rest else 0,
-            'restBatteryFps': REST_BATTERY_FPS if idle_rest else 0,
+            'restFps': rest_fps if idle_rest else 0,
+            'restBatteryFps': min(rest_fps, REST_BATTERY_FPS) if idle_rest else 0,
             'onBattery': self.battery,
             'powerSaver': self.power_saver,
             'pixelBudget': self.pixel_budget(),
@@ -440,6 +515,7 @@ class Scene:
             budget = PIXEL_BUDGET_MID
         else:
             budget = PIXEL_BUDGET_LOW
+        budget = min(budget, PIXEL_BUDGET_AC)
         if self.battery or self.power_saver:
             budget = min(budget, PIXEL_BUDGET_MID)
         return budget
@@ -486,8 +562,9 @@ class Scene:
             limit(BATTERY_FPS)
         if self.power_saver:
             limit(POWER_SAVER_BATTERY_FPS if self.battery else POWER_SAVER_FPS)
-        if self.cursor_over_window:
-            limit(REST_BATTERY_FPS if self.battery else REST_AC_FPS)
+        rest_fps = getattr(self, 'rest_fps', REST_AC_FPS)
+        if self.cursor_over_window and rest_fps > 0:
+            limit(min(rest_fps, REST_BATTERY_FPS) if self.battery else rest_fps)
         return cap
 
     def page_uri(self):

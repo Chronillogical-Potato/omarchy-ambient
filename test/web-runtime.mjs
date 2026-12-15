@@ -12,7 +12,7 @@ const check = (name, ok, detail = '') => {
 
 // One page on its own clock. `display` is the screen's rate; `slow` makes
 // every frame take that many vsyncs, as a scene too heavy for it would.
-function page({ fps = 0, resolution = { auto: true, steps: 0 }, learnedLevel = 0, dpr = 1, width = 1920, height = 1080,
+function page({ fps = 0, placement = 'background', resolution = { auto: true, steps: 0 }, learnedLevel = 0, dpr = 1, width = 1920, height = 1080,
   display = 60, onBattery = false, powerSaver = false, batteryMode = '20fps', restFps = 0, restBatteryFps = 6,
   resting = false, paused = false, pixelBudget = 0 } = {}) {
   let now = 0
@@ -37,7 +37,7 @@ function page({ fps = 0, resolution = { auto: true, steps: 0 }, learnedLevel = 0
     clearTimeout: id => { timers = timers.filter(t => t.id !== id) },
     EventTarget, CustomEvent: class extends Event { constructor(type, init) { super(type); this.detail = init?.detail } }, Event,
   }
-  const config = { source: 'test', placement: 'background', output: 'eDP-1', settings: {}, theme: {}, fps, onBattery,
+  const config = { source: 'test', placement, output: 'eDP-1', settings: {}, theme: {}, fps, onBattery,
     powerSaver, resting, paused, restFps, restBatteryFps, pixelBudget, refresh: display,
     batteryMode, resolution, learnedLevel, counter: false }
   const run = new Function(...Object.keys(sandbox), 'innerWidth', 'innerHeight', 'addEventListener', 'config',
@@ -165,19 +165,65 @@ const rate = (p, ms) => { const before = p.frames; p.run(ms); return p.frames * 
   p.run(500)
   check('unpausing resumes immediately', Math.abs(rate(p, 2000) - 30) < 1)
 }
+const pointerMove = (clientX, clientY) => Object.assign(new Event('pointermove'), { clientX, clientY })
 {
   const p = page({ fps: 30, restFps: 10, restBatteryFps: 6 })
   p.animate()
-  p.run(2000)
-  check('active background runs at its configured limit before idle rest', Math.abs(rate(p, 2000) - 30) < 1)
-  p.run(6000) // past 8 s without pointermove
-  check('8 s without pointer motion drops to restFps on AC', Math.abs(rate(p, 3000) - 10) < 1)
-  p.window.dispatchEvent(new Event('pointermove'))
+  check('background boots directly in restFps on AC without an 8 s active burst', Math.abs(rate(p, 3000) - 10) < 1)
+  p.window.dispatchEvent(pointerMove(400, 300))
   p.run(500)
-  check('pointermove wakes immediately from idle rest', Math.abs(rate(p, 2000) - 30) < 1)
+  check('initial synthetic pointermove on surface map does not wake from rest', Math.abs(rate(p, 2000) - 10) < 1)
+  p.window.dispatchEvent(pointerMove(401, 300))
+  p.run(500)
+  check('sub-2px pointer jitter does not wake from rest', Math.abs(rate(p, 2000) - 10) < 1)
+  p.window.dispatchEvent(pointerMove(402, 300))
+  p.run(500)
+  check('real pointer motion (>= 2 px) wakes immediately to active limit', Math.abs(rate(p, 2000) - 30) < 1)
+  p.run(6000) // past 8 s without pointermove
+  check('8 s without pointer motion drops back to restFps on AC', Math.abs(rate(p, 3000) - 10) < 1)
+  p.window.dispatchEvent(pointerMove(405, 300))
+  p.run(500)
+  check('real pointer motion after idle timeout wakes immediately', Math.abs(rate(p, 2000) - 30) < 1)
+
+  const innerLeave = new Event('pointerleave')
+  Object.defineProperty(innerLeave, 'target', { value: { tagName: 'CANVAS' } })
+  p.window.dispatchEvent(innerLeave)
+  p.run(300)
+  check('pointerleave from an inner element does not put the scene to rest', Math.abs(rate(p, 1500) - 30) < 1)
+
+  p.window.dispatchEvent(new Event('pointerleave'))
+  p.run(300)
+  check('pointerleave drops immediately to restFps without waiting 8 s', Math.abs(rate(p, 2000) - 10) < 1)
+  p.window.dispatchEvent(pointerMove(900, 600))
+  p.run(500)
+  check('first pointermove on re-entry after pointerleave records coords without waking', Math.abs(rate(p, 2000) - 10) < 1)
+  p.window.dispatchEvent(pointerMove(901, 601))
+  p.run(500)
+  check('real pointer motion after re-entry wakes to active limit', Math.abs(rate(p, 2000) - 30) < 1)
+
+  p.window.dispatchEvent(new Event('blur'))
+  p.run(300)
+  check('blur drops immediately to restFps', Math.abs(rate(p, 2000) - 10) < 1)
+
+  p.window.dispatchEvent(pointerMove(905, 601))
+  p.run(500)
   p.window.__ambientHost({ onBattery: true, fps: 20 })
   p.run(9000)
   check('8 s idle rest on battery drops to restBatteryFps', Math.abs(rate(p, 3000) - 6) < 1)
+}
+{
+  const batBoot = page({ fps: 20, onBattery: true, restFps: 10, restBatteryFps: 6 })
+  batBoot.animate()
+  check('background on battery boots directly in restBatteryFps', Math.abs(rate(batBoot, 3000) - 6) < 1)
+  const saver = page({ placement: 'screensaver', fps: 30, restFps: 10 })
+  saver.animate()
+  check('screensaver placement starts active even if restFps is non-zero', Math.abs(rate(saver, 2000) - 30) < 1)
+  const preview = page({ placement: 'background', fps: 30, restFps: 0 })
+  preview.animate()
+  check('preview / restFps=0 starts active at its configured limit', Math.abs(rate(preview, 2000) - 30) < 1)
+  const lowExplicit = page({ placement: 'background', fps: 5, restFps: 10 })
+  lowExplicit.animate()
+  check('explicit fps lower than restFps is never raised by boot rest', Math.abs(rate(lowExplicit, 3000) - 5) < 1)
 }
 {
   const p = page({ dpr: 2, width: 1920, height: 1080 })
