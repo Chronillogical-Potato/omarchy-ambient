@@ -10,9 +10,11 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/falloc.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <poll.h>
@@ -86,6 +88,8 @@ typedef struct {
     char layer_str[32];
     char ns_str[128];
     int user_fps; // 0 = auto
+    int rest_fps; // 0 = disabled, 1..240 = AC rest FPS (default 10)
+    bool has_custom_rest_fps;
     int battery_mode;
     char power_supplies_path[512];
     char auto_poster_path[PATH_MAX];
@@ -148,7 +152,9 @@ typedef struct {
 
     // Pointer & Physics
     bool pointer_inside;
+    bool pointer_has_pos;
     bool pointer_active;
+    double pointer_last_x, pointer_last_y;
     double last_pointer_time;
     float gaze_target_x, gaze_target_y;
     float gaze_x, gaze_y;
@@ -218,6 +224,23 @@ static int parse_fps_str(const char* s) {
     long v = strtol(s, &endp, 10);
     if (endp && *endp == '\0' && v >= 1 && v <= 240) return (int)v;
     return 0;
+}
+
+static int parse_rest_fps_str(const char* s, int fallback, bool* out_custom) {
+    if (out_custom) *out_custom = false;
+    if (!s || !*s) return fallback;
+    while (isspace((unsigned char)*s)) s++;
+    if (!*s) return fallback;
+    char* endp = NULL;
+    long v = strtol(s, &endp, 10);
+    if (!endp || endp == s) return fallback;
+    while (isspace((unsigned char)*endp)) endp++;
+    if (*endp != '\0') return fallback;
+    if (v >= 0 && v <= 240) {
+        if (out_custom) *out_custom = true;
+        return (int)v;
+    }
+    return fallback;
 }
 
 // ------------------------------------------------------------------ Power
@@ -750,24 +773,22 @@ static void pointer_enter(void* data, struct wl_pointer* ptr, uint32_t serial,
     App* app = (App*)data;
     if (surf != app->surface) return;
     app->pointer_inside = true;
-    if (!app->is_screensaver && app->logical_w > 0 && app->logical_h > 0) {
-        float nx = om_clampf((float)(wl_fixed_to_double(sx) / (double)app->logical_w) * 2.0f - 1.0f, -1.0f, 1.0f);
-        float ny = om_clampf((float)(wl_fixed_to_double(sy) / (double)app->logical_h) * 2.0f - 1.0f, -1.0f, 1.0f);
-        app->gaze_target_x = -nx * 0.025f;
-        app->gaze_target_y = -ny * 0.014f;
-        app->pointer_active = true;
-        app->last_pointer_time = now_monotonic();
-        app->need_redraw = true;
-    }
+    app->pointer_has_pos = true;
+    app->pointer_last_x = wl_fixed_to_double(sx);
+    app->pointer_last_y = wl_fixed_to_double(sy);
 }
 
 static void pointer_leave(void* data, struct wl_pointer* ptr, uint32_t serial,
                           struct wl_surface* surf) {
     (void)ptr; (void)serial; (void)surf;
     App* app = (App*)data;
+    bool was_active = app->pointer_active;
     app->pointer_inside = false;
+    app->pointer_has_pos = false;
     app->pointer_active = false;
-    app->need_redraw = true;
+    if (was_active) {
+        app->need_redraw = true;
+    }
 }
 
 static void pointer_motion(void* data, struct wl_pointer* ptr, uint32_t time_ms,
@@ -775,9 +796,22 @@ static void pointer_motion(void* data, struct wl_pointer* ptr, uint32_t time_ms,
     (void)ptr; (void)time_ms;
     App* app = (App*)data;
     if (!app->pointer_inside || app->is_screensaver) return;
+    double x = wl_fixed_to_double(sx);
+    double y = wl_fixed_to_double(sy);
+    if (!app->pointer_has_pos) {
+        app->pointer_has_pos = true;
+        app->pointer_last_x = x;
+        app->pointer_last_y = y;
+        return;
+    }
+    if (fabs(x - app->pointer_last_x) + fabs(y - app->pointer_last_y) < 2.0) {
+        return;
+    }
+    app->pointer_last_x = x;
+    app->pointer_last_y = y;
     if (app->logical_w > 0 && app->logical_h > 0) {
-        float nx = om_clampf((float)(wl_fixed_to_double(sx) / (double)app->logical_w) * 2.0f - 1.0f, -1.0f, 1.0f);
-        float ny = om_clampf((float)(wl_fixed_to_double(sy) / (double)app->logical_h) * 2.0f - 1.0f, -1.0f, 1.0f);
+        float nx = om_clampf((float)(x / (double)app->logical_w) * 2.0f - 1.0f, -1.0f, 1.0f);
+        float ny = om_clampf((float)(y / (double)app->logical_h) * 2.0f - 1.0f, -1.0f, 1.0f);
         app->gaze_target_x = -nx * 0.025f;
         app->gaze_target_y = -ny * 0.014f;
         app->pointer_active = true;
@@ -1256,6 +1290,19 @@ static bool init_egl_and_gl(App* app) {
     return true;
 }
 
+static void punch_memfd_pages(int fd, size_t* prev_punched, size_t consumed_off, size_t page_size) {
+    if (fd < 0 || page_size == 0) return;
+    size_t punch_end = (consumed_off / page_size) * page_size;
+    if (punch_end > *prev_punched) {
+        size_t len = punch_end - *prev_punched;
+        if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                      (off_t)*prev_punched, (off_t)len) != 0) {
+            // Best-effort shmem release; ignore if filesystem lacks hole punch
+        }
+        *prev_punched = punch_end;
+    }
+}
+
 static bool upload_layers_from_memfd(App* app, int memfd) {
     struct stat st;
     if (fstat(memfd, &st) != 0 || (size_t)st.st_size < sizeof(OmMemfdHeader)) {
@@ -1287,6 +1334,9 @@ static bool upload_layers_from_memfd(App* app, int memfd) {
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 
+    long pg_sys = sysconf(_SC_PAGESIZE);
+    size_t page_size = (pg_sys > 0) ? (size_t)pg_sys : 4096u;
+    size_t prev_punched = 0;
     size_t off = sizeof(hdr);
     uint32_t count = hdr.num_layers < OM_MAX_LAYERS ? hdr.num_layers : OM_MAX_LAYERS;
     app->layer_count = 0;
@@ -1334,15 +1384,34 @@ static bool upload_layers_from_memfd(App* app, int memfd) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)lh.tex_w, (GLsizei)lh.tex_h,
                      0, GL_RGBA, GL_UNSIGNED_BYTE, map + off);
         off += lh.data_bytes;
+        punch_memfd_pages(memfd, &prev_punched, off, page_size);
         app->layer_count++;
     }
 
     glBindTexture(GL_TEXTURE_2D, 0);
     munmap((void*)map, total);
+    if (total > prev_punched) {
+        size_t tail_end = ((total + page_size - 1u) / page_size) * page_size;
+        if (fallocate(memfd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                      (off_t)prev_punched, (off_t)(tail_end - prev_punched)) != 0) {
+            // Best-effort tail release before close(memfd)
+        }
+    }
     return true;
 }
 
 // ------------------------------------------------------------------ Physics & Cadence
+
+static bool pointer_input_active(const App* app, double now) {
+    if (app->is_screensaver || app->cursor_over_window || !app->pointer_active) {
+        return false;
+    }
+    if ((now - app->last_pointer_time) < 0.5) {
+        return true;
+    }
+    return fabsf(app->gaze_x - app->gaze_target_x) > 0.002f ||
+           fabsf(app->gaze_y - app->gaze_target_y) > 0.002f;
+}
 
 static bool step_physics(App* app, double now) {
     double dt_d = now - app->last_frame_time;
@@ -1373,8 +1442,10 @@ static bool step_physics(App* app, double now) {
 
     // 2. Pointer gaze & irrational 23:17 idle Lissajous drift
     float t = (float)app->anim_time;
-    bool active_gaze = (!app->is_screensaver && !app->cursor_over_window &&
-                        app->pointer_active && (now - app->last_pointer_time) < 8.0);
+    if (app->pointer_active && !pointer_input_active(app, now)) {
+        app->pointer_active = false;
+    }
+    bool active_gaze = pointer_input_active(app, now);
     float tx = 0.0f, ty = 0.0f;
     float tau = 1.40f;
 
@@ -1402,6 +1473,12 @@ static bool step_physics(App* app, double now) {
     float alpha = (dt > 0.0f) ? (1.0f - expf(-dt / tau)) : 1.0f;
     app->gaze_x += (tx - app->gaze_x) * alpha;
     app->gaze_y += (ty - app->gaze_y) * alpha;
+
+    if (active_gaze && (now - app->last_pointer_time) >= 0.5 &&
+        fabsf(app->gaze_x - app->gaze_target_x) <= 0.002f &&
+        fabsf(app->gaze_y - app->gaze_target_y) <= 0.002f) {
+        app->pointer_active = false;
+    }
 
     if (fabsf(app->gaze_x - tx) < 0.00004f && fabsf(app->gaze_y - ty) < 0.00004f) {
         app->gaze_x = tx;
@@ -1440,23 +1517,27 @@ static int compute_target_fps(App* app, double now, bool physics_active) {
     }
 
     // Background mode
-    bool active_input = (!app->cursor_over_window && app->pointer_active &&
-                         (now - app->last_pointer_time) < 8.0) ||
+    bool active_input = pointer_input_active(app, now) ||
                         (app->ws_x != app->ws_target || app->ws_v != 0.0f);
 
     if (app->on_battery && app->battery_mode == BAT_MODE_20FPS) {
-        int lim = active_input ? 20 : 6;
+        int lim = 20;
+        if (!active_input && app->rest_fps > 0) {
+            lim = app->rest_fps < 6 ? app->rest_fps : 6;
+        }
         return (cap > 0 && cap < lim) ? cap : lim;
     }
 
     // AC (or battery_mode == full)
-    if (app->cursor_over_window && app->visible_pct < 20.0f) {
-        int lim = 6;
-        return (cap > 0 && cap < lim) ? cap : lim;
-    }
-    if (!active_input) {
-        int lim = 10;
-        return (cap > 0 && cap < lim) ? cap : lim;
+    if (app->rest_fps > 0) {
+        if (app->cursor_over_window && app->visible_pct < 20.0f) {
+            int lim = app->has_custom_rest_fps ? app->rest_fps : 6;
+            return (cap > 0 && cap < lim) ? cap : lim;
+        }
+        if (!active_input) {
+            int lim = app->rest_fps;
+            return (cap > 0 && cap < lim) ? cap : lim;
+        }
     }
     return cap; // 0 => frame-callback paced 60/120 Hz
 }
@@ -1687,6 +1768,10 @@ static enum zwlr_layer_shell_v1_layer resolve_layer_enum(const App* app) {
     return ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
 }
 
+#ifdef OMARCHY_AMBIENT_SVG_UNIT_TEST
+#define main om_svg_app_main
+#endif
+
 int main(int argc, char** argv) {
     App app;
     memset(&app, 0, sizeof(app));
@@ -1709,6 +1794,7 @@ int main(int argc, char** argv) {
 
     const char* env_fps = env_or("OMARCHY_AMBIENT_FPS", env_or("OMARCHY_AMBIENT_SETTING_FPS", "auto"));
     app.user_fps = parse_fps_str(env_fps);
+    app.rest_fps = parse_rest_fps_str(getenv("OMARCHY_AMBIENT_SETTING_REST_FPS"), 10, &app.has_custom_rest_fps);
 
     const char* bat_mode = env_or("OMARCHY_AMBIENT_ON_BATTERY", "20fps");
     if (strcmp(bat_mode, "full") == 0) app.battery_mode = BAT_MODE_FULL;
@@ -1950,7 +2036,7 @@ int main(int argc, char** argv) {
 
         bool physics_active = app.has_anim ||
                               (app.ws_x != app.ws_target || app.ws_v != 0.0f) ||
-                              (app.pointer_active && !app.cursor_over_window && (now - app.last_pointer_time) < 8.0) ||
+                              pointer_input_active(&app, now) ||
                               (app.gaze_x != 0.0f || app.gaze_y != 0.0f) ||
                               ((app.is_screensaver || app.is_preview) && app.has_parallax);
 
@@ -2079,3 +2165,7 @@ int main(int argc, char** argv) {
     if (app.display) wl_display_disconnect(app.display);
     return 0;
 }
+
+#ifdef OMARCHY_AMBIENT_SVG_UNIT_TEST
+#undef main
+#endif

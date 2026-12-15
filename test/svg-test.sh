@@ -21,7 +21,7 @@ fi
 echo \$\$ >'$scratch/svg.pid'
 printf '%s\n' "\$*" "\$OMARCHY_AMBIENT_OUTPUT" "\$OMARCHY_AMBIENT_PLACEMENT" \
   "\$OMARCHY_AMBIENT_FPS" "\$OMARCHY_AMBIENT_ON_BATTERY" "\$OMARCHY_AMBIENT_SOURCE" \
-  "\$OMARCHY_AMBIENT_RECT" "\$LD_PRELOAD" >>'$scratch/svg.runs'
+  "\$OMARCHY_AMBIENT_RECT" "\$LD_PRELOAD" "\$OMARCHY_AMBIENT_SETTING_REST_FPS" >>'$scratch/svg.runs'
 exec sleep infinity
 EOF
 chmod +x "$fake_svg"
@@ -201,6 +201,19 @@ kill -TERM "$sup"
 wait "$sup" 2>/dev/null
 assert "native svg exits with supervisor" eventually bash -c "! kill -0 $(cat "$scratch/svg.pid") 2>/dev/null"
 
+# rest_fps in source/user conf propagates as OMARCHY_AMBIENT_SETTING_REST_FPS to omarchy-ambient-svg
+mkdir -p "$CONFIG_DIR"
+printf 'rest_fps=15\n' >"$CONFIG_DIR/static-ok.conf"
+: >"$scratch/svg.runs"
+"$AMBIENT" run static-ok >"$scratch/log1b" 2>&1 &
+sup=$!
+assert "supervisor launches omarchy-ambient-svg with rest_fps=15" eventually test -s "$scratch/svg.runs"
+mapfile -t srun15 <"$scratch/svg.runs"
+assert_eq "svg binary receives OMARCHY_AMBIENT_SETTING_REST_FPS=15" "${srun15[8]}" "15"
+kill -TERM "$sup"
+wait "$sup" 2>/dev/null
+rm -f "$CONFIG_DIR/static-ok.conf"
+
 if [[ -r $ROOT/build/omarchy-ambient-layer.so ]]; then
   : >"$scratch/host.runs"
   SVG_CHECK_FAIL=1 "$AMBIENT" run static-ok >"$scratch/log2" 2>&1 &
@@ -295,5 +308,175 @@ assert "svg-stage.html pauses and steps SMIL animations" bash -c "grep -q 'pause
 assert "svg-stage.html pauses and steps Web Animations" grep -q 'getAnimations' "$stage"
 assert "svg-stage.html uses overscanned translate3d parallax" bash -c "grep -q 'translate3d' '$stage' && grep -q '1.06' '$stage'"
 assert "svg-stage.html injects --om- theme CSS variables" grep -q -- '--om-' "$stage"
+
+# ------------------------------------------------------------ Real omarchy-ambient-svg binary & Cycle 3 C unit tests
+real_svg_bin=$ROOT/build/omarchy-ambient-svg
+if [[ -x $real_svg_bin ]]; then
+  assert "real omarchy-ambient-svg --check validates kyoto-nocturne" "$real_svg_bin" --check "$kyoto/scene.svg"
+  assert "real omarchy-ambient-svg --check succeeds with OMARCHY_AMBIENT_SETTING_REST_FPS=0" \
+    env OMARCHY_AMBIENT_SETTING_REST_FPS=0 "$real_svg_bin" --check "$kyoto/scene.svg"
+  assert "real omarchy-ambient-svg --check succeeds with OMARCHY_AMBIENT_SETTING_REST_FPS=15" \
+    env OMARCHY_AMBIENT_SETTING_REST_FPS=15 "$real_svg_bin" --check "$kyoto/scene.svg"
+fi
+
+if command -v cc >/dev/null && [[ -f $ROOT/build/wlr-layer-shell-unstable-v1-client.h ]]; then
+  svg_deps=(librsvg-2.0 cairo libxml-2.0 egl glesv2 wayland-client wayland-egl)
+  cat >"$scratch/svg-cycle3-unit.c" <<'EOF'
+#define OMARCHY_AMBIENT_SVG_UNIT_TEST
+#include "omarchy-ambient-svg.c"
+
+static int g_fail = 0;
+static void check(const char* name, bool ok) {
+    printf("%s %s\n", ok ? "ok  " : "FAIL", name);
+    if (!ok) g_fail++;
+}
+
+static App make_bg_app(const char* rest_env) {
+    App app;
+    memset(&app, 0, sizeof(app));
+    app.hypr_fd = -1;
+    app.timer_fd = -1;
+    app.scale_120 = 120;
+    app.int_scale = 1;
+    app.logical_w = 1280;
+    app.logical_h = 800;
+    app.visible_pct = 100.0f;
+    app.has_anim = true;
+    app.has_parallax = true;
+    app.battery_mode = BAT_MODE_20FPS;
+    app.last_pointer_time = -10.0;
+    app.rest_fps = parse_rest_fps_str(rest_env, 10, &app.has_custom_rest_fps);
+    return app;
+}
+
+int main(void) {
+    // 1. OMARCHY_AMBIENT_SETTING_REST_FPS parsing & compute_target_fps
+    App def = make_bg_app(NULL);
+    check("unset OMARCHY_AMBIENT_SETTING_REST_FPS defaults to 10 AC / 6 battery",
+          def.rest_fps == 10 && !def.has_custom_rest_fps &&
+          compute_target_fps(&def, 0.0, true) == 10);
+    def.cursor_over_window = true;
+    def.visible_pct = 10.0f;
+    check("unset rest_fps keeps 6 fps deep-rest when <20% visible",
+          compute_target_fps(&def, 0.0, true) == 6);
+    def.cursor_over_window = false;
+    def.visible_pct = 100.0f;
+    def.on_battery = true;
+    check("unset rest_fps drops to 6 fps on battery at rest",
+          compute_target_fps(&def, 0.0, true) == 6);
+
+    App r0 = make_bg_app("0");
+    check("OMARCHY_AMBIENT_SETTING_REST_FPS=0 disables AC rest clamp completely",
+          r0.rest_fps == 0 && r0.has_custom_rest_fps &&
+          compute_target_fps(&r0, 0.0, true) == 0);
+    r0.cursor_over_window = true;
+    r0.visible_pct = 5.0f;
+    check("OMARCHY_AMBIENT_SETTING_REST_FPS=0 also disables <20% deep-rest clamp",
+          compute_target_fps(&r0, 0.0, true) == 0);
+    r0.cursor_over_window = false;
+    r0.on_battery = true;
+    check("OMARCHY_AMBIENT_SETTING_REST_FPS=0 keeps 20 fps battery cap without 6 fps rest drop",
+          compute_target_fps(&r0, 0.0, true) == 20);
+
+    App r15 = make_bg_app("15");
+    check("OMARCHY_AMBIENT_SETTING_REST_FPS=15 sets 15 fps AC rest",
+          r15.rest_fps == 15 && r15.has_custom_rest_fps &&
+          compute_target_fps(&r15, 0.0, true) == 15);
+    r15.cursor_over_window = true;
+    r15.visible_pct = 10.0f;
+    check("OMARCHY_AMBIENT_SETTING_REST_FPS=15 honors 15 fps on AC over windows",
+          compute_target_fps(&r15, 0.0, true) == 15);
+    r15.cursor_over_window = false;
+    r15.on_battery = true;
+    check("OMARCHY_AMBIENT_SETTING_REST_FPS=15 still caps battery rest at 6 fps",
+          compute_target_fps(&r15, 0.0, true) == 6);
+
+    // 2. No wake on wl_pointer.enter, >=2.0px motion filter, and <0.5s gaze-settled tail
+    App p = make_bg_app(NULL);
+    struct wl_surface* fake_surf = (struct wl_surface*)(uintptr_t)0x1234;
+    p.surface = fake_surf;
+
+    pointer_enter(&p, NULL, 1, fake_surf, wl_fixed_from_double(400.0), wl_fixed_from_double(300.0));
+    check("wl_pointer.enter records position without setting pointer_active or waking",
+          p.pointer_inside && p.pointer_has_pos && !p.pointer_active &&
+          !p.need_redraw && compute_target_fps(&p, 0.0, true) == 10);
+
+    pointer_motion(&p, NULL, 10, wl_fixed_from_double(400.0), wl_fixed_from_double(300.0));
+    pointer_motion(&p, NULL, 20, wl_fixed_from_double(401.0), wl_fixed_from_double(300.5));
+    check("synthetic enter motion and <2.0px jitter do not wake from rest",
+          !p.pointer_active && !p.need_redraw && compute_target_fps(&p, 0.02, true) == 10);
+
+    double t0 = now_monotonic();
+    p.start_time = t0;
+    p.last_frame_time = t0;
+    pointer_motion(&p, NULL, 30, wl_fixed_from_double(1200.0), wl_fixed_from_double(700.0));
+    double t_move = p.last_pointer_time;
+    check("real pointer motion (>=2.0px) activates gaze and 60Hz uncapped cadence",
+          p.pointer_active && p.need_redraw && compute_target_fps(&p, t_move, true) == 0);
+
+    p.need_redraw = false;
+    double settle_dt = -1.0;
+    bool retriggered = false;
+    for (int step = 1; step <= 600; step++) {
+        double t = t_move + (double)step / 60.0;
+        bool moving = step_physics(&p, t);
+        int fps = compute_target_fps(&p, t, moving);
+        if (settle_dt < 0.0 && fps == 10) {
+            settle_dt = t - t_move;
+        } else if (settle_dt >= 0.0 && fps != 10) {
+            retriggered = true;
+        }
+    }
+    check("active tail drops back to 10 fps rest in ~0.5-1.0s once gaze converges",
+          settle_dt >= 0.5 && settle_dt < 1.0);
+    check("gaze relaxation back to idle drift never re-triggers 60 fps oscillation",
+          !retriggered && !p.pointer_active);
+
+    // 3. memfd hole punching after layer uploads preserves unread boundary headers
+    long pg_sys = sysconf(_SC_PAGESIZE);
+    size_t pg = (pg_sys > 0) ? (size_t)pg_sys : 4096u;
+    int mfd = memfd_create("svg-punch-test", MFD_CLOEXEC);
+    size_t total = pg * 5 + 320;
+    uint8_t* fill = (uint8_t*)calloc(1, total);
+    memset(fill, 0xA5, total);
+    size_t next_hdr_off = pg * 2 + 128; // Layer 2 header inside page 2 (shared with layer 1 tail!)
+    const char magic_marker[16] = "NEXT_LAYER_HDR!";
+    memcpy(fill + next_hdr_off, magic_marker, sizeof(magic_marker));
+    bool wrote = om_write_all(mfd, fill, total);
+    free(fill);
+
+    struct stat st0, st1, st2;
+    fstat(mfd, &st0);
+    const uint8_t* map = (const uint8_t*)mmap(NULL, total, PROT_READ, MAP_PRIVATE, mfd, 0);
+    size_t prev_punched = 0;
+    punch_memfd_pages(mfd, &prev_punched, next_hdr_off, pg);
+    fstat(mfd, &st1);
+    bool hdr_intact = (map != MAP_FAILED) && (memcmp(map + next_hdr_off, magic_marker, sizeof(magic_marker)) == 0);
+    if (map != MAP_FAILED) munmap((void*)map, total);
+    size_t tail_end = ((total + pg - 1u) / pg) * pg;
+    if (fallocate(mfd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                  (off_t)prev_punched, (off_t)(tail_end - prev_punched)) != 0) {}
+    fstat(mfd, &st2);
+    close(mfd);
+
+    check("memfd hole punch immediately frees consumed pages and preserves shared boundary page header",
+          wrote && prev_punched == pg * 2 && st0.st_blocks == 48 && st1.st_blocks == 32 &&
+          hdr_intact && st2.st_blocks == 0);
+
+    return g_fail ? 1 : 0;
+}
+EOF
+  cc -O2 -std=gnu11 -Wall -Wextra -I"$ROOT/svg" -I"$ROOT/build" -I"$ROOT/vendor/gtk4-layer-shell/src" \
+    $(pkg-config --cflags "${svg_deps[@]}") \
+    -o "$scratch/svg-cycle3-unit" "$scratch/svg-cycle3-unit.c" \
+    "$ROOT/build/wlr-layer-shell-unstable-v1.c" "$ROOT/build/xdg-shell.c" \
+    "$ROOT/build/fractional-scale-v1.c" "$ROOT/build/viewporter.c" \
+    $(pkg-config --libs "${svg_deps[@]}") -lm >"$scratch/svg-unit.cc.log" 2>&1
+  assert "Cycle 3 C unit test compiles with 0 warnings and 0 errors" test $? -eq 0 -a ! -s "$scratch/svg-unit.cc.log"
+  "$scratch/svg-cycle3-unit" >"$scratch/svg-unit.out" 2>&1
+  unit_rc=$?
+  cat "$scratch/svg-unit.out"
+  assert "Cycle 3 C unit assertions pass 100%" test $unit_rc -eq 0
+fi
 
 finish_tests

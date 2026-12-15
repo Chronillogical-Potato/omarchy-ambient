@@ -110,4 +110,33 @@ assert "and a loaded plugin" load_hyprland_plugin
 assert_eq "is not loaded again" "$(loads)" 1
 rm "$scratch/ambient.txt"
 
+# Tiled-coverage fallback when omarchy-hyprland-ambient is absent:
+# eDP-1 logical work area = (2560 / 2) x ((1600 / 2) - 30) = 1280 x 770 = 985600
+# DP-1  logical work area = 1920 x 1080 = 2073600
+placement=background
+battery_mode=20fps
+monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"dpmsStatus":true,"activeWorkspace":{"id":1}},{"name":"DP-1","width":1920,"height":1080,"scale":1,"reserved":[0,0,0,0],"dpmsStatus":true,"activeWorkspace":{"id":2}}]'
+workspaces '[{"id":1,"hasfullscreen":false},{"id":2,"hasfullscreen":false},{"id":3,"hasfullscreen":false}]'
+
+clients '[{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false},{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false}]'
+assert_eq "two tiled windows covering >=95% of work area hide that output without plugin" "$(visible)" "DP-1 "
+
+clients '[{"workspace":{"id":1},"size":[520,360],"floating":true,"mapped":true,"hidden":false}]'
+assert_eq "a small floating window keeps the output visible" "$(visible)" "eDP-1 DP-1 "
+
+clients '[{"workspace":{"id":1},"size":[1260,760],"floating":true,"mapped":true,"hidden":false}]'
+assert_eq "even a large floating window is not counted as tiled coverage" "$(visible)" "eDP-1 DP-1 "
+
+clients '[{"workspace":{"id":1},"size":[1260,760],"floating":false,"mapped":true,"hidden":true},{"workspace":{"id":1},"size":[1260,760],"floating":false,"mapped":false,"hidden":false}]'
+assert_eq "hidden or unmapped tiled windows do not count toward coverage" "$(visible)" "eDP-1 DP-1 "
+
+clients '[{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false},{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false}]'
+monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"dpmsStatus":true,"activeWorkspace":{"id":3}},{"name":"DP-1","width":1920,"height":1080,"scale":1,"reserved":[0,0,0,0],"dpmsStatus":true,"activeWorkspace":{"id":2}}]'
+assert_eq "switching workspace away from tiled windows makes the output visible again" "$(visible)" "eDP-1 DP-1 "
+
+monitors '[{"name":"DP-1","width":1920,"height":1080,"scale":1,"transform":1,"reserved":[0,30,0,0],"dpmsStatus":true,"activeWorkspace":{"id":2}}]'
+clients '[{"workspace":{"id":2},"size":[1060,1870],"floating":false,"mapped":true,"hidden":false}]'
+assert_eq "rotated monitor (transform % 2 == 1) swaps width/height for work area" "$(visible)" ""
+rm -f "$scratch/clients.json"
+
 finish_tests

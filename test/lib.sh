@@ -37,7 +37,10 @@ stub omarchy 'exit 1'
 # loaded it, and like Hyprland without the plugin otherwise.
 stub hyprctl '
 case "$*" in
-  *--batch*) cat "'"$scratch"'/monitors.json" "'"$scratch"'/workspaces.json" ;;
+  *--batch*)
+    cat "'"$scratch"'/monitors.json" "'"$scratch"'/workspaces.json"
+    if [ -f "'"$scratch"'/clients.json" ]; then cat "'"$scratch"'/clients.json"; fi
+    ;;
   *monitors*) cat "'"$scratch"'/monitors.json" ;;
   ambient) if [ -f "'"$scratch"'/ambient.txt" ]; then cat "'"$scratch"'/ambient.txt"; else echo "unknown request"; fi ;;
   "version -j") cat "'"$scratch"'/version.json" 2>/dev/null ;;
@@ -47,6 +50,7 @@ esac'
 
 monitors() { echo "$1" >"$scratch/monitors.json"; }
 workspaces() { echo "$1" >"$scratch/workspaces.json"; }
+clients() { echo "$1" >"$scratch/clients.json"; }
 
 # A source in its own directory: source <dir> <id> <source.conf> <run>
 make_source() {

@@ -159,4 +159,43 @@ assert "stop clears background.conf" test ! -e "$bg_conf"
 "$AMBIENT" restore
 assert "restore does nothing after stop" test ! -s "$HOME/systemd-run.calls"
 
+# Tiled-coverage fallback in the supervisor loop (without ambient.so):
+# 2 tiled windows covering >=95% pause via SIGSTOP, floating window keeps it
+# visible, and switching workspace away resumes via SIGCONT.
+: >"$scratch/log"
+: >"$scratch/runs"
+stub socat "exec cat '$events'"
+monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"focused":true,"dpmsStatus":true,"activeWorkspace":{"id":1}}]'
+workspaces '[{"id":1,"hasfullscreen":false},{"id":3,"hasfullscreen":false}]'
+clients '[{"workspace":{"id":1},"size":[480,320],"floating":true,"mapped":true,"hidden":false}]'
+exec 9<>"$events"
+"$AMBIENT" run fake mychoice >"$scratch/log" 2>&1 &
+supervisor=$!
+assert "starts visible with 1 small floating window" eventually logged "started fake mychoice on eDP-1"
+assert_eq "program stays running under floating window" "$(state_of eDP-1)" "S"
+
+clients '[{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false},{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false}]'
+echo "openwindow>>1002,1,foot,foot" >&9
+assert "opening 2nd tiled window covering >=95% pauses output on openwindow>>" eventually logged "paused on eDP-1"
+assert_eq "tiled-covered output process is stopped (SIGSTOP)" "$(state_of eDP-1)" "T"
+
+monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"focused":true,"dpmsStatus":true,"activeWorkspace":{"id":3}}]'
+echo "workspace>>3" >&9
+assert "switching workspace away from tiled windows resumes output" eventually logged "resumed on eDP-1"
+assert_eq "resumed output process is running (SIGCONT)" "$(state_of eDP-1)" "S"
+
+monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"focused":true,"dpmsStatus":true,"activeWorkspace":{"id":1}}]'
+echo "workspace>>1" >&9
+assert "switching back to tiled workspace pauses again" eventually bash -c "[[ \$(grep -cx 'paused on eDP-1' '$scratch/log') == 2 ]]"
+assert_eq "stopped again on tiled workspace" "$(state_of eDP-1)" "T"
+
+clients '[{"workspace":{"id":1},"size":[625,750],"floating":false,"mapped":true,"hidden":false},{"workspace":{"id":1},"size":[500,400],"floating":true,"mapped":true,"hidden":false}]'
+echo "changefloatingmode>>1002,1" >&9
+assert "floating one of the tiled windows drops below 95% and resumes" eventually bash -c "[[ \$(grep -cx 'resumed on eDP-1' '$scratch/log') == 2 ]]"
+assert_eq "running again after changefloatingmode>>" "$(state_of eDP-1)" "S"
+
+echo "background>>background" >&9
+assert "supervisor exits cleanly after tiled fallback checks" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
+rm -f "$scratch/clients.json"
+
 finish_tests

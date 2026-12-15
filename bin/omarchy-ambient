@@ -511,12 +511,33 @@ visible_outputs() {
     return
   fi
 
-  hyprctl -j --batch "monitors; workspaces" | jq -rs '
-    .[0] as $monitors | .[1] as $workspaces
-    | if any($monitors[]; (.solitaryBlockedBy // []) | index("LOCK")) then empty
+  hyprctl -j --batch "monitors; workspaces; clients" | jq -rs '
+    (.[0] // []) as $monitors | (.[1] // []) as $workspaces | (.[2] // []) as $clients
+    | def tiled_area($wsid; $mw; $mh):
+        [ $clients[]
+          | select((.workspace.id // null) == $wsid and (.mapped != false) and (.hidden != true) and (.floating != true))
+          | ((.size[0] // 0) as $cw | (.size[1] // 0) as $ch
+             | if $cw > 0 and $ch > 0 then
+                 ((if $cw > $mw then $mw else $cw end) * (if $ch > $mh then $mh else $ch end))
+               else 0 end)
+        ] | add // 0;
+      if any($monitors[]; (.solitaryBlockedBy // []) | index("LOCK")) then empty
       else $monitors[]
         | select(.dpmsStatus != false)
-        | select(.activeWorkspace.id as $id | any($workspaces[]; .id == $id and .hasfullscreen) | not)
+        | (.activeWorkspace.id) as $id
+        | select(any($workspaces[]; .id == $id and .hasfullscreen) | not)
+        | (if (.scale // 1) > 0 then (.scale // 1) else 1 end) as $scale
+        | (if ((.transform // 0) % 2) == 1 then ((.height // 0) / $scale) else ((.width // 0) / $scale) end) as $lw
+        | (if ((.transform // 0) % 2) == 1 then ((.width // 0) / $scale) else ((.height // 0) / $scale) end) as $lh
+        | (.reserved // [0, 0, 0, 0]) as $res
+        | ($lw - (($res[0] // 0) + ($res[2] // 0))) as $w
+        | ($lh - (($res[1] // 0) + ($res[3] // 0))) as $h
+        | ($w * $h) as $work_area
+        | (if $w > 0 and $h > 0 then tiled_area($id; $w; $h) else 0 end) as $active_tiled
+        | ((.specialWorkspace.id // 0) as $sid
+           | if $sid != 0 and $w > 0 and $h > 0 then tiled_area($sid; $w; $h) else 0 end) as $special_tiled
+        | ([ $active_tiled, $special_tiled ] | max) as $tiled
+        | select(($w > 0 and $h > 0 and $work_area > 0 and $tiled >= (0.95 * $work_area)) | not)
         | .name
       end'
 }
@@ -864,7 +885,8 @@ supervise() {
           ;;
         # The plugin follows windows and workspaces itself and says when
         # that changes what shows; without it, these are the cue to look.
-        fullscreen\>\>* | workspace\>\>* | focusedmon\>\>* | activespecial\>\>*)
+        fullscreen\>\>* | workspace\>\>* | focusedmon\>\>* | activespecial\>\>* | \
+          openwindow\>\>* | closewindow\>\>* | movewindow\>\>* | changefloatingmode\>\>*)
           if $compositor; then
             if ((SECONDS >= next_tick)); then next_tick=$((SECONDS + tick)); evaluate; fi
             continue
