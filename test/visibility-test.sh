@@ -166,6 +166,15 @@ monitors "[${edp/\"activeWorkspace\"/\"specialWorkspace\":{\"id\":-98\},\"active
 clients "[$(tiled -98 12 42 1256 746)]"
 assert_eq "tiled windows on an open special workspace hide the output too" "$(visible)" "DP-1 "
 
+# Hyprland 0.57 omits numeric id on special/named workspaces and identifies them by address
+monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"dpmsStatus":true,"activeWorkspace":{"id":1},"specialWorkspace":{"address":"special:minimized","type":"special","name":"special:minimized"}},'"$dp"']'
+clients '[{"workspace":{"address":"special:minimized","name":"special:minimized"},"at":[12,42],"size":[1256,746],"mapped":true,"hidden":false,"floating":false}]'
+assert_eq "Hyprland 0.57 id-less special workspace with covering tiled window hides the output" "$(visible)" "DP-1 "
+
+monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"dpmsStatus":true,"activeWorkspace":{"address":"named:work","name":"work"}},'"$dp"']'
+clients '[{"workspace":{"address":"special:minimized","name":"special:minimized"},"at":[12,42],"size":[1256,746],"mapped":true,"hidden":false,"floating":false}]'
+assert_eq "Hyprland 0.57 empty id-less named workspace is not falsely hidden by a hidden special workspace" "$(visible)" "eDP-1 DP-1 "
+
 monitors '[{"name":"DP-1","width":1920,"height":1080,"scale":1,"transform":1,"reserved":[0,30,0,0],"dpmsStatus":true,"activeWorkspace":{"id":2}}]'
 clients "[$(tiled 2 12 42 1056 1866)]"
 assert_eq "rotated monitor (transform % 2 == 1) swaps width/height for work area" "$(visible)" ""

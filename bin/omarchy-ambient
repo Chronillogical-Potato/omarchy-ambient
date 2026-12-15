@@ -537,32 +537,39 @@ visible_outputs() {
   # window, or a wide gaps_out, does not).
   hyprctl -j --batch "monitors; workspaces; clients" | jq -rs '
     (.[0] // []) as $monitors | (.[1] // []) as $workspaces | (.[2] // []) as $clients
-    | def tiled_covers($wsid; $mw; $mh):
-        [ $clients[]
-          | select((.workspace.id // null) == $wsid and (.mapped != false) and (.hidden != true) and (.floating != true))
-          | { x: (.at[0] // 0), y: (.at[1] // 0), w: (.size[0] // 0), h: (.size[1] // 0) }
-          | select(.w > 0 and .h > 0)
-        ] as $tiled
-        | if ($tiled | length) == 0 then false
-          else
-            (([ $tiled[] | .x + .w ] | max) - ([ $tiled[].x ] | min)) as $bw
-            | (([ $tiled[] | .y + .h ] | max) - ([ $tiled[].y ] | min)) as $bh
-            | ([ $tiled[] | (if .w > $mw then $mw else .w end) * (if .h > $mh then $mh else .h end) ] | add) as $tiled_area
-            | ($mw - $bw) <= 40 and ($mh - $bh) <= 40 and $tiled_area >= 0.85 * $bw * $bh
-          end;
+    | def ws_key:
+        if (.id? != null and .id != 0) then ("id:" + (.id | tostring))
+        elif ((.address? // "") | length) > 0 then ("addr:" + .address)
+        else null end;
+      def tiled_covers($wskey; $mw; $mh):
+        if $wskey == null then false
+        else
+          [ $clients[]
+            | select(((.workspace // {}) | ws_key) == $wskey and (.mapped != false) and (.hidden != true) and (.floating != true))
+            | { x: (.at[0] // 0), y: (.at[1] // 0), w: (.size[0] // 0), h: (.size[1] // 0) }
+            | select(.w > 0 and .h > 0)
+          ] as $tiled
+          | if ($tiled | length) == 0 then false
+            else
+              (([ $tiled[] | .x + .w ] | max) - ([ $tiled[].x ] | min)) as $bw
+              | (([ $tiled[] | .y + .h ] | max) - ([ $tiled[].y ] | min)) as $bh
+              | ([ $tiled[] | (if .w > $mw then $mw else .w end) * (if .h > $mh then $mh else .h end) ] | add) as $tiled_area
+              | ($mw - $bw) <= 40 and ($mh - $bh) <= 40 and $tiled_area >= 0.85 * $bw * $bh
+            end
+        end;
       if any($monitors[]; (.solitaryBlockedBy // []) | index("LOCK")) then empty
       else $monitors[]
         | select(.dpmsStatus != false)
-        | (.activeWorkspace.id) as $id
-        | select(any($workspaces[]; .id == $id and .hasfullscreen) | not)
+        | ((.activeWorkspace // {}) | ws_key) as $id
+        | select(($id != null and any($workspaces[]; (. | ws_key) == $id and .hasfullscreen)) | not)
         | (if (.scale // 1) > 0 then (.scale // 1) else 1 end) as $scale
         | (if ((.transform // 0) % 2) == 1 then ((.height // 0) / $scale) else ((.width // 0) / $scale) end) as $lw
         | (if ((.transform // 0) % 2) == 1 then ((.width // 0) / $scale) else ((.height // 0) / $scale) end) as $lh
         | (.reserved // [0, 0, 0, 0]) as $res
         | ($lw - (($res[0] // 0) + ($res[2] // 0))) as $w
         | ($lh - (($res[1] // 0) + ($res[3] // 0))) as $h
-        | (.specialWorkspace.id // 0) as $sid
-        | select(($w > 0 and $h > 0 and (tiled_covers($id; $w; $h) or ($sid != 0 and tiled_covers($sid; $w; $h)))) | not)
+        | ((.specialWorkspace // {}) | ws_key) as $sid
+        | select(($w > 0 and $h > 0 and (tiled_covers($id; $w; $h) or tiled_covers($sid; $w; $h))) | not)
         | .name
       end'
 }

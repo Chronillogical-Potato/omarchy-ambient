@@ -182,6 +182,7 @@ typedef struct {
     float visible_pct;
     RectI opaque_rects[MAX_DAMAGE_RECTS];
     int opaque_rect_count;
+    bool opaque_rects_overflow;
 
     // Frame timing
     int timer_fd;
@@ -464,8 +465,9 @@ static bool hypr_refresh_ambient(App* app) {
     if (v_rects && *v_rects == '[') {
         RectI new_rects[MAX_DAMAGE_RECTS];
         int new_count = 0;
+        bool overflow = false;
         const char* p = v_rects + 1;
-        while (*p && new_count < MAX_DAMAGE_RECTS) {
+        while (*p) {
             p = json_skip_ws(p);
             if (*p == ']') break;
             if (*p == ',') { p++; continue; }
@@ -483,7 +485,12 @@ static bool hypr_refresh_ambient(App* app) {
                     q = endp;
                 }
                 if (vi == 4 && vals[2] > 0 && vals[3] > 0) {
-                    new_rects[new_count++] = (RectI){ vals[0], vals[1], vals[2], vals[3] };
+                    if (new_count < MAX_DAMAGE_RECTS) {
+                        new_rects[new_count++] = (RectI){ vals[0], vals[1], vals[2], vals[3] };
+                    } else {
+                        overflow = true;
+                        break;
+                    }
                 }
             } else if (*p == '{') {
                 // {"x":..., "y":..., "w":..., "h":...}
@@ -497,19 +504,24 @@ static bool hypr_refresh_ambient(App* app) {
                     int w = (int)strtol(rw, NULL, 10);
                     int h = (int)strtol(rh, NULL, 10);
                     if (w > 0 && h > 0) {
-                        new_rects[new_count++] = (RectI){
-                            (int)strtol(rx, NULL, 10),
-                            (int)strtol(ry, NULL, 10),
-                            w, h
-                        };
+                        if (new_count < MAX_DAMAGE_RECTS) {
+                            new_rects[new_count++] = (RectI){
+                                (int)strtol(rx, NULL, 10),
+                                (int)strtol(ry, NULL, 10),
+                                w, h
+                            };
+                        } else {
+                            overflow = true;
+                            break;
+                        }
                     }
                 }
             }
             p = json_skip_value(p);
         }
 
-        bool changed = (new_count != app->opaque_rect_count);
-        if (!changed) {
+        bool changed = (overflow != app->opaque_rects_overflow) || (!overflow && new_count != app->opaque_rect_count);
+        if (!changed && !overflow) {
             for (int i = 0; i < new_count; i++) {
                 if (memcmp(&new_rects[i], &app->opaque_rects[i], sizeof(RectI)) != 0) {
                     changed = true;
@@ -518,13 +530,18 @@ static bool hypr_refresh_ambient(App* app) {
             }
         }
         if (changed) {
-            memcpy(app->opaque_rects, new_rects, (size_t)new_count * sizeof(RectI));
-            app->opaque_rect_count = new_count;
+            app->opaque_rects_overflow = overflow;
+            if (overflow) {
+                app->opaque_rect_count = 0;
+            } else {
+                memcpy(app->opaque_rects, new_rects, (size_t)new_count * sizeof(RectI));
+                app->opaque_rect_count = new_count;
+            }
             app->need_full_redraw = true;
             if (app->full_init_frames < 3) app->full_init_frames = 3;
             app->need_redraw = true;
         }
-        app->occluded = (new_count == 0);
+        app->occluded = (!overflow && new_count == 0);
     }
 
     const char* v_state = json_obj_find_key(entry, "state");
@@ -1774,6 +1791,7 @@ static void render_frame(App* app) {
     bool force_full = app->need_full_redraw || app->full_init_frames > 0;
     bool use_scissor = (!app->is_preview && !app->is_screensaver &&
                         app->hypr_plugin_active && !force_full &&
+                        !app->opaque_rects_overflow &&
                         app->opaque_rect_count > 0 && app->opaque_rect_count <= MAX_DAMAGE_RECTS &&
                         app->logical_w > 0 && app->logical_h > 0);
     if (app->full_init_frames > 0) {

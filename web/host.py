@@ -651,6 +651,8 @@ class Scene:
         self._hypr_query_inflight = False
         self._hypr_query_pending = False
         self._governor_timer = 0
+        self._governor_clean_ticks = 0
+        self._governor_gpu_over_ticks = 0
         self._rest_since = None
         self._gpu_meter = GpuMeter() if not self.fps and not self.preview else None
         self._cpu_meter = ProcCpuMeter() if not self.fps and not self.preview else None
@@ -907,23 +909,35 @@ class Scene:
     def _on_governor_tick(self, now=None):
         if not self._governor_wanted():
             self._governor_timer = 0
+            self._governor_clean_ticks = 0
+            self._governor_gpu_over_ticks = 0
             return False
         t = time.monotonic() if now is None else float(now)
         gpu_busy = self._gpu_meter.sample(t) if self._gpu_meter is not None else None
         cpu_busy = self._cpu_meter.sample(t) if self._cpu_meter is not None else None
+        # Do not mutate the AC auto ceiling while battery or power-saver caps FPS.
+        if self.battery or self.power_saver:
+            self._governor_clean_ticks = 0
+            self._governor_gpu_over_ticks = 0
+            return True
         over_gpu = gpu_busy is not None and gpu_busy > GOVERNOR_GPU_BUDGET
         over_cpu = cpu_busy is not None and cpu_busy > GOVERNOR_CPU_BUDGET
+        levels = self._allowed_governor_levels()
         if over_gpu or over_cpu:
-            levels = self._allowed_governor_levels()
-            active_cap = min(self._auto_fps, self.effective_fps())
-            lower = [l for l in levels if l < active_cap]
+            self._governor_clean_ticks = 0
+            self._governor_gpu_over_ticks = self._governor_gpu_over_ticks + 1 if over_gpu else 0
+            lower = [l for l in levels if l < self._auto_fps]
             next_fps = lower[-1] if lower else levels[0]
             if next_fps < self._auto_fps:
                 prev_eff = self.effective_fps()
                 prev_budget = self.pixel_budget()
                 self._auto_fps = next_fps
                 self._sync_pixel_budget(immediate_down=True)
-                if not self.preview and not self.battery and not self.power_saver:
+                # Persist when our own process CPU is active or GPU stays over budget across >=2 ticks.
+                should_persist = over_cpu or (
+                    over_gpu and ((cpu_busy is not None and cpu_busy >= 8.0) or self._governor_gpu_over_ticks >= 2)
+                )
+                if not self.preview and should_persist:
                     if self.learned.get('fps') != next_fps:
                         self.learned['fps'] = next_fps
                         self._learned_dirty = True
@@ -935,6 +949,33 @@ class Scene:
                     updates['pixelBudget'] = self.pixel_budget()
                 if updates:
                     self.tell(**updates)
+        else:
+            self._governor_gpu_over_ticks = 0
+            under_gpu = gpu_busy is None or gpu_busy <= GOVERNOR_GPU_BUDGET * 0.55
+            under_cpu = cpu_busy is None or cpu_busy <= GOVERNOR_CPU_BUDGET * 0.55
+            if (gpu_busy is not None or cpu_busy is not None) and under_gpu and under_cpu and self._auto_fps < levels[-1]:
+                self._governor_clean_ticks += 1
+                if self._governor_clean_ticks >= 3:
+                    self._governor_clean_ticks = 0
+                    higher = [l for l in levels if l > self._auto_fps]
+                    if higher:
+                        prev_eff = self.effective_fps()
+                        prev_budget = self.pixel_budget()
+                        self._auto_fps = higher[0]
+                        self._sync_pixel_budget(immediate_down=False)
+                        if not self.preview and isinstance(self.learned.get('fps'), (int, float)) and self.learned['fps'] < self._auto_fps:
+                            self.learned['fps'] = self._auto_fps
+                            self._learned_dirty = True
+                            self.flush_learned()
+                        updates = {}
+                        if self.effective_fps() != prev_eff:
+                            updates['fps'] = self.effective_fps()
+                        if self.pixel_budget() != prev_budget:
+                            updates['pixelBudget'] = self.pixel_budget()
+                        if updates:
+                            self.tell(**updates)
+            else:
+                self._governor_clean_ticks = 0
         return True
 
     def page_uri(self):

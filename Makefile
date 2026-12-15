@@ -60,7 +60,7 @@ $(DISMISS): $(DISMISS_SOURCES) $(call protocol_headers,$(DISMISS_XML))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(DISMISS_SOURCES) $(LDLIBS)
 
 $(SVG): $(SVG_SOURCES) svg/theme.h svg/layers.h $(call protocol_headers,$(SVG_XML))
-	$(CC) $(CFLAGS) -Wextra $(shell pkg-config --cflags $(SVG_DEPS)) $(LDFLAGS) -o $@ $(SVG_SOURCES) $(shell pkg-config --libs $(SVG_DEPS)) -lm
+	$(CC) $(CFLAGS) -Wextra $(shell pkg-config --cflags $(SVG_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(SVG_SOURCES) $(shell pkg-config --libs $(SVG_DEPS)) -lm
 
 # The GPU painter for the carousel previews. Without Qt's development files
 # and shader tools the carousel draws them with Canvas instead.

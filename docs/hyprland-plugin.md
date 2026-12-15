@@ -61,7 +61,7 @@ The rectangles are `[x, y, w, h]` in logical pixels relative to the output's top
 
 On an output with an Ambient background, the plugin also posts `ambient_rects>>OUTPUT` on socket2 when `opaque_visible_rects` or `cursor_over_window` changes. It posts at once when more of the background shows or the pointer leaves a window, and after a 50 ms pause when less shows.
 
-Ambient itself reads none of this yet. The supervisor acts only on `ambient>>OUTPUT,STATE`, and its event loop skips `ambient_rects>>` lines.
+The supervisor acts on `ambient>>OUTPUT,STATE` (and skips `ambient_rects>>`), while `omarchy-ambient-svg`, `web/host.py`, and `omarchy-ttfx-layer` consume `j/ambient` and `ambient_rects>>` for `opaque_visible_rects` damage/scissor culling, `cursor_over_window` rest throttling, and `<20%` deep-rest / pixel-budget scaling.
 
 ## Settings
 

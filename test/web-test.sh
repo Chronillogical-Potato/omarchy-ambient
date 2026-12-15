@@ -632,12 +632,13 @@ make_stat_gov(my_pid + 100000, 'WebKitWebProces', my_pid, 20, 0)
 s_auto._gpu_meter.prime(10.0)
 s_auto._cpu_meter.prime(10.0)
 
-write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '4000\n')  # +3000/5000 => 40% GPU (>30%)
+write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '4000\n')  # +3000/5000 => 40% GPU (>30%), cpu ~0%
 s_auto._on_governor_tick(15.0)
 fps_after_1 = s_auto.effective_fps()
 budget_after_1 = s_auto.pixel_budget()
+persisted_after_single_gpu_spike = h_auto.read_learned('auto').get('fps')
 
-write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '7200\n')  # +3200/5000 => 36% GPU (>30%)
+write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '7200\n')  # +3200/5000 => 36% GPU (>30%), 2nd consecutive tick
 s_auto._on_governor_tick(20.0)
 fps_after_2 = s_auto.effective_fps()
 budget_after_2 = s_auto.pixel_budget()
@@ -652,16 +653,38 @@ persisted = h_auto.read_learned('auto').get('fps')
 s_recalled = h_auto.Scene(None)
 say('over 30% GPU / 35% CPU steps 60->40->30->24, couples <=24fps to 720p, and persists learned fps',
     (fps_after_1, budget_after_1) == (40, 2560 * 1440)
+    and persisted_after_single_gpu_spike is None
     and (fps_after_2, budget_after_2) == (30, 2560 * 1440)
     and (fps_after_3, budget_after_3) == (24, 1280 * 720)
     and persisted == 24
     and s_recalled.effective_fps() == 24 and s_recalled.pixel_budget() == 1280 * 720,
-    f'steps={(fps_after_1, fps_after_2, fps_after_3)}, budgets={(budget_after_1, budget_after_2, budget_after_3)}, persisted={persisted}')
+    f'steps={(fps_after_1, fps_after_2, fps_after_3)}, budgets={(budget_after_1, budget_after_2, budget_after_3)}, p1={persisted_after_single_gpu_spike}, persisted={persisted}')
+
+# 8. Battery mode does not corrupt AC _auto_fps ceiling, and 3 clean AC ticks step back up
+s_auto.battery = True
+write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '13700\n') # 60% GPU while on battery
+s_auto._on_governor_tick(30.0)
+ac_preserved_on_battery = (s_auto._auto_fps == 24)
+s_auto.battery = False
+# 3 clean ticks (<= 16.5% GPU and <= 19.25% CPU) step 24 -> 30 and lift learned['fps']
+write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '18500\n') # 4% GPU
+s_auto._on_governor_tick(35.0)
+write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '23300\n') # 4% GPU
+s_auto._on_governor_tick(40.0)
+fps_before_3rd_clean = s_auto.effective_fps()
+write(drm_gov / 'card0/gt/gt0/rc6_residency_ms', '28100\n') # 4% GPU
+s_auto._on_governor_tick(45.0)
+fps_after_step_up = s_auto.effective_fps()
+persisted_after_step_up = h_auto.read_learned('auto').get('fps')
+say('battery leaves AC ceiling intact and 3 clean ticks step governor back up (24->30)',
+    ac_preserved_on_battery and fps_before_3rd_clean == 24
+    and fps_after_step_up == 30 and persisted_after_step_up == 30,
+    f'batt={ac_preserved_on_battery}, before3={fps_before_3rd_clean}, up={fps_after_step_up}, persisted={persisted_after_step_up}')
 
 sys.exit(1 if failures else 0)
 EOF
 cat "$scratch/host-gov.out"
-[[ $(grep -c '^ok' "$scratch/host-gov.out") == 11 ]] || failures=$((failures + 1))
+[[ $(grep -c '^ok' "$scratch/host-gov.out") == 12 ]] || failures=$((failures + 1))
 
 # ------------------------------------------------------------ the runtime & crystal-drift
 if command -v node >/dev/null; then
