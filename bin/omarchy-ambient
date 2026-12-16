@@ -65,8 +65,10 @@ BLOCKLIST_CONF=$CONFIG_DIR/blocklist
 ALWAYS_ANIMATE_FILE=$RUN_DIR/always-animate
 # Control Unix socket exposed by omarchy-ambient-video for snapshots & fades.
 VIDEO_SOCK=$RUN_DIR/video.sock
-# PID of an in-flight one-shot theme intro, so a newer switch preempts it cleanly.
+# PID of an in-flight one-shot theme intro (or "unit" when it runs in
+# INTRO_UNIT), so a newer switch preempts it cleanly.
 INTRO_PID_FILE=$RUN_DIR/intro.pid
+INTRO_UNIT=omarchy-ambient-intro
 # While Ambient is enabled it replaces OWE (owed.service) for good: the marker
 # holds what owed was before (enabled or active), a drop-in keeps systemd from
 # starting owed while the marker exists, and a path unit routes video
@@ -1165,6 +1167,9 @@ supervise() {
   while read -r output; do
     launch "$output"
   done < <(targets)
+  # The theme intro plays once, with the first launch: a program restarted
+  # later, or one for an output plugged in later, starts with the loop.
+  unset OMARCHY_AMBIENT_INTRO
   ((${#program[@]} > 0)) || exit 1
   evaluate
 
@@ -1323,11 +1328,17 @@ stop_active_intro() {
   local pid
   read -r pid 2>/dev/null <"$INTRO_PID_FILE" || return 0
   rm -f "$INTRO_PID_FILE"
+  if [[ $pid == unit ]]; then
+    systemctl --user stop "$INTRO_UNIT.service" 2>/dev/null || true
+    return 0
+  fi
   [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null || true
 }
 
+# start_unit <id> <choice> [from-still] [intro]: an intro is played once by
+# the first program the supervisor launches (vdirect: gapless into choice).
 start_unit() {
-  local id=$1 choice=$2 from_still=${3:-} rc=0
+  local id=$1 choice=$2 from_still=${3:-} intro=${4:-} rc=0
   [[ -n $from_still ]] || from_still=$(capture_outgoing_still 2>/dev/null || true)
   # A supervisor that stopped owed for its session leaves it stopped for this one.
   if systemctl --user -q is-active "$UNIT" 2>/dev/null; then
@@ -1343,6 +1354,7 @@ start_unit() {
     -E PATH="$PATH" -E WAYLAND_DISPLAY -E HYPRLAND_INSTANCE_SIGNATURE -E OMARCHY_PATH -E OMARCHY_AMBIENT_PATH \
     -E OMARCHY_AMBIENT_FROM_STILL="$from_still" -E OMARCHY_AMBIENT_FADE_MS="${OMARCHY_AMBIENT_FADE_MS:-300}" \
     -E OMARCHY_AMBIENT_VIDEO_BACKEND="${OMARCHY_AMBIENT_VIDEO_BACKEND:-auto}" \
+    -E OMARCHY_AMBIENT_INTRO="$intro" \
     "$self" supervise "$id" "$choice" || rc=$?
   # Nothing took the handed-over owed: it is not left stopped.
   if ((rc != 0)) && [[ -f $OWE_HANDOFF ]]; then
@@ -1402,8 +1414,17 @@ set_background_media() {
   fi
 
   if [[ -n $intro && -x $vbin ]]; then
-    # One-shot intro clip fading from outgoing frame into the new still (0 MiB after EOF).
     load_hyprland_plugin >/dev/null 2>&1 || true
+    # Intro and loop in vdirect: one process plays the intro and then the
+    # loop under its last frame (gapless, no still between them). Nothing
+    # here waits for the intro, so omarchy-ambient-bg.service returns at once.
+    if $want_loop && [[ $vbin != "$mpv_bin" ]]; then
+      theme_bg_set "$target" >/dev/null 2>&1 || true
+      save_background video "$loop"
+      start_unit video "$loop" "$prev" "$intro"
+      return 0
+    fi
+    # One-shot intro clip fading from outgoing frame into the new still (0 MiB after EOF).
     $want_loop || clear_background
     local intro_args=(--once --mute)
     if ! $want_loop; then
@@ -1411,9 +1432,24 @@ set_background_media() {
     fi
     intro_args+=(--layer bottom --namespace omarchy-ambient-video)
     [[ -n $prev && -r $prev ]] && intro_args+=(--from-still "$prev" --fade-ms 250)
+    mkdir -p "$RUN_DIR"
+    # An intro that ends on its still runs in a transient unit of its own:
+    # nothing waits for it, and it outlives a oneshot caller such as
+    # omarchy-ambient-bg.service (whose leftover processes systemd kills).
+    if ! $want_loop && systemd-run --user --quiet --collect --unit="$INTRO_UNIT" -p KillMode=mixed -p TimeoutStopSec=5 \
+      -E PATH="$PATH" -E WAYLAND_DISPLAY -E HYPRLAND_INSTANCE_SIGNATURE \
+      ${OMARCHY_AMBIENT_VDIRECT_FALLBACK:+-E OMARCHY_AMBIENT_VDIRECT_FALLBACK="$OMARCHY_AMBIENT_VDIRECT_FALLBACK"} \
+      "$vbin" "${intro_args[@]}" "$intro" >/dev/null 2>&1; then
+      printf 'unit\n' >"$INTRO_PID_FILE"
+      sleep 0.15
+      systemctl --user stop "$UNIT" 2>/dev/null || true
+      theme_bg_set "$target" >/dev/null 2>&1 || true
+      return 0
+    fi
+    # No user manager to run it (or the loop must wait for it, in
+    # omarchy-ambient-video): a child, waited for.
     "$vbin" "${intro_args[@]}" "$intro" </dev/null >/dev/null 2>&1 &
     local intro_pid=$!
-    mkdir -p "$RUN_DIR"
     printf '%s\n' "$intro_pid" >"$INTRO_PID_FILE"
     sleep 0.15
     systemctl --user stop "$UNIT" 2>/dev/null || true

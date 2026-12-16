@@ -92,6 +92,13 @@ if [[ -n ${OMARCHY_AMBIENT_FROM_STILL:-} && -r $OMARCHY_AMBIENT_FROM_STILL ]]; t
   args+=(--from-still "$OMARCHY_AMBIENT_FROM_STILL" --fade-ms "${OMARCHY_AMBIENT_FADE_MS:-300}")
 fi
 
+# A theme intro before its loop: vdirect plays it once and the loop after it
+# in the same process, under the intro's last frame (no still or black in
+# between). omarchy-ambient-video has no --intro: it plays the loop alone.
+if [[ -n $direct_bin && $bin == "$direct_bin" && -n ${OMARCHY_AMBIENT_INTRO:-} && -r $OMARCHY_AMBIENT_INTRO ]]; then
+  args+=(--intro "$OMARCHY_AMBIENT_INTRO")
+fi
+
 if [[ ${OMARCHY_AMBIENT_PLACEMENT:-background} == screensaver ]]; then
   args+=(--screensaver --mute)
 elif audio=${OMARCHY_AMBIENT_SETTING_AUDIO:-off} && [[ ${audio,,} != @(on|true|1) ]]; then

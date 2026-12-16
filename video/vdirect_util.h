@@ -499,13 +499,40 @@ static inline int om_vd_fallback_argv(int argc, char* const* argv, int video_idx
     out[n++] = bin;
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
-        if (strcmp(a, "--backend") == 0) {
+        if (strcmp(a, "--backend") == 0 || strcmp(a, "--intro") == 0) {
             i++;
             continue;
         }
         if (strcmp(a, "--no-fallback") == 0 || strcmp(a, "--loop") == 0 || strcmp(a, "--low-ram") == 0) continue;
         out[n++] = (i == video_idx && replace && *replace) ? (char*)replace : argv[i];
     }
+    out[n] = NULL;
+    return n;
+}
+
+// The arguments omarchy-ambient-video gets to play an --intro once before
+// the loop (it has no --intro of its own): ours minus this engine's options,
+// the playback mode, the ending, the control socket (the loop binds it) and
+// the positional loop, then --once and the intro. out has room for argc + 2
+// entries; returns how many it filled before its NULL.
+static inline int om_vd_intro_argv(int argc, char* const* argv, int video_idx, const char* intro, char* bin,
+                                   char** out) {
+    int n = 0;
+    out[n++] = bin;
+    for (int i = 1; i < argc; i++) {
+        const char* a = argv[i];
+        if (strcmp(a, "--backend") == 0 || strcmp(a, "--intro") == 0 || strcmp(a, "--socket") == 0 ||
+            strcmp(a, "--to-still") == 0 || strcmp(a, "--to-fade-ms") == 0) {
+            i++;
+            continue;
+        }
+        if (strcmp(a, "--no-fallback") == 0 || strcmp(a, "--loop") == 0 || strcmp(a, "--low-ram") == 0 ||
+            strcmp(a, "--once") == 0 || strcmp(a, "--keep-open") == 0 || i == video_idx)
+            continue;
+        out[n++] = argv[i];
+    }
+    out[n++] = (char*)"--once";
+    out[n++] = (char*)intro;
     out[n] = NULL;
     return n;
 }

@@ -36,6 +36,7 @@
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -159,6 +160,11 @@ struct App {
     int video_arg;            // argv index of the video (the one a fallback may swap for play_path)
     char play_path[PATH_MAX];  // a cached display-sized or GIF-transcoded copy actually played
     bool is_gif;
+    // --intro (or a load's "intro"): played once, then the loop at loop_path
+    // takes over in place under its last frame (media_swap).
+    char intro_path[PATH_MAX];
+    char loop_path[PATH_MAX];
+    bool in_intro;
     char output_filter[64];
     char ns[128];
     uint32_t layer;
@@ -561,10 +567,26 @@ static void fallback_exec(App* app, const char* why) {
         exit(EXIT_FALLBACK);
     }
     if (app->ipc_bound && app->socket_path[0]) unlink(app->socket_path);
-    char** argv = calloc((size_t)app->argc + 1, sizeof(char*));
+    char** argv = calloc((size_t)app->argc + 2, sizeof(char*));
     if (!argv) exit(EXIT_FALLBACK);
-    const char* swap = app->play_path[0] && om_file_is_ready(app->play_path) ? app->play_path : NULL;
-    om_vd_fallback_argv(app->argc, app->argv, app->video_arg, swap, bin, argv);
+    bool ready_copy = app->play_path[0] && om_file_is_ready(app->play_path);
+    if (app->in_intro && app->intro_path[0]) {
+        // The other engine has no --intro: it plays the intro once (from the
+        // copy made for it, if any), then the loop below.
+        om_vd_intro_argv(app->argc, app->argv, app->video_arg, ready_copy ? app->play_path : app->intro_path, bin,
+                         argv);
+        fflush(NULL);
+        pid_t pid = fork();
+        if (pid == 0) {
+            execv(bin, argv);
+            _exit(EXIT_FALLBACK);
+        }
+        int st;
+        while (pid > 0 && waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        ready_copy = false;  // the copy was the intro's, not the loop's
+    }
+    om_vd_fallback_argv(app->argc, app->argv, app->video_arg, ready_copy ? app->play_path : NULL, bin, argv);
     fflush(NULL);
     execv(bin, argv);
     fprintf(stderr, PROG ": exec %s failed: %s\n", bin, strerror(errno));
@@ -1784,7 +1806,8 @@ static const char* media_open(App* app, bool* has_audio) {
     if (app->vid_fps <= 0 || app->vid_fps > 240) app->vid_fps = 30.0;
     app->start_time = st->start_time != AV_NOPTS_VALUE ? (double)st->start_time * av_q2d(st->time_base) : 0.0;
     app->duration = app->fmt->duration > 0 ? (double)app->fmt->duration / AV_TIME_BASE : 0.0;
-    app->pc_eligible = om_vd_pkt_cache_eligible(app->loop, app->fmt->pb ? avio_size(app->fmt->pb) : -1);
+    // An intro plays once: nothing of it is kept for loops.
+    app->pc_eligible = om_vd_pkt_cache_eligible(app->loop && !app->in_intro, app->fmt->pb ? avio_size(app->fmt->pb) : -1);
     return NULL;
 }
 
@@ -1906,7 +1929,8 @@ static const char* decoder_open(App* app, double seek_raw) {
     return NULL;
 }
 
-// The next decoded frame (1), the end of a --once file (0), or an error (<0).
+// The next decoded frame (1), the end of a --once file or of an intro (0),
+// or an error (<0).
 // At the end of the demuxer with looping on, the decoder is drained, then the
 // demuxer seeks back to the first packet and the decoder is flushed: no
 // re-open, and the presentation clock keeps running. A small file whose
@@ -1927,7 +1951,7 @@ static int decode_next(App* app, AVFrame** out, double* raw, double* dur) {
             return 1;
         }
         if (r == AVERROR_EOF) {
-            if (!app->loop || ++wraps > 1) {
+            if (!app->loop || app->in_intro || ++wraps > 1) {
                 frame_put(app, &f);
                 return wraps > 1 ? AVERROR_INVALIDDATA : 0;
             }
@@ -2544,7 +2568,36 @@ static int held_frames(const App* app) {
     return om_vd_cache_held(&app->cache) + (app->pending ? 1 : 0) + app->retiring.n;
 }
 
+static const char* media_prepare(App* app, const char* path, char* play, size_t play_sz, bool* gif);
+static const char* media_swap(App* app, const char* path, const char* play, bool gif, bool intro_phase);
+
+// The intro ended: the loop takes over in place, under the intro's last
+// frame (latched on the same surfaces), due one frame duration after it, so
+// there is neither a gap nor a still in between. A loop this engine cannot
+// play goes to omarchy-ambient-video, as it would have without an intro.
+static void intro_to_loop(App* app) {
+    double dur = app->pending_dur > 0 ? app->pending_dur : 1.0 / (app->vid_fps > 0 ? app->vid_fps : 30.0);
+    double next_due = app->clock_base + app->last_pts + dur * (app->divisor > 1 ? app->divisor : 1);
+    char play[PATH_MAX];
+    bool gif = false;
+    const char* err = media_prepare(app, app->loop_path, play, sizeof(play), &gif);
+    if (!err) err = media_swap(app, app->loop_path, play, gif, false);
+    if (err) {
+        char why[PATH_MAX + 128];
+        snprintf(why, sizeof(why), "the loop after the intro cannot play here (%s)", err);
+        app->in_intro = false;
+        app->play_path[0] = '\0';
+        fallback_exec(app, why);
+    }
+    app->clock_base = next_due - app->pending_pts;
+    app->need_rebase = false;
+}
+
 static void handle_eof(App* app) {
+    if (app->in_intro) {
+        intro_to_loop(app);
+        return;
+    }
     if (app->to_still[0] && !app->to_still_started) {
         app->fade_exit_after = app->once && !app->keep_open;
         if (!begin_to_still(app, app->to_still, app->to_fade_ms)) app->quit = !app->keep_open;
@@ -2570,7 +2623,9 @@ static void video_tick(App* app) {
             double raw = 0, dur = 0;
             int r = decode_next(app, &f, &raw, &dur);
             if (r == 0) {
+                bool intro = app->in_intro;
                 handle_eof(app);
+                if (intro && app->pending) continue;  // the loop's frame 1 is ready: on schedule
                 return;
             }
             if (r < 0) {
@@ -2642,7 +2697,7 @@ static void video_tick(App* app) {
         app->stalled = false;
         app->last_pts = app->pending_pts;
         app->last_raw = app->pending_raw;
-        if (app->to_still[0] && !app->to_still_started && app->once && app->duration > 0 &&
+        if (app->to_still[0] && !app->to_still_started && app->once && !app->in_intro && app->duration > 0 &&
             app->pending_raw + app->pending_dur >= app->duration + app->start_time - app->to_fade_ms / 1000.0) {
             app->fade_exit_after = !app->keep_open;
             if (!begin_to_still(app, app->to_still, app->to_fade_ms)) app->to_still_started = true;
@@ -2908,8 +2963,10 @@ static void ipc_send(IpcClient* c, const char* line) {
 }
 
 static void status_json(App* app, char* out, size_t out_sz) {
-    char media[PATH_MAX * 2];
-    json_escape(app->video_path, media, sizeof(media));
+    // During an intro the media this process owns is the loop that follows it.
+    char media[PATH_MAX * 2], intro[PATH_MAX * 2];
+    json_escape(app->in_intro ? app->loop_path : app->video_path, media, sizeof(media));
+    json_escape(app->in_intro ? app->intro_path : "", intro, sizeof(intro));
     int outs = 0, vis = 0;
     for (Output* o = app->outputs; o; o = o->next) {
         if (!o->configured || o->closed) continue;
@@ -2924,7 +2981,8 @@ static void status_json(App* app, char* out, size_t out_sz) {
              "\"occlusion_paused\":%s,\"unloaded\":%s,\"battery_paused\":%s,\"stalled\":%s,\"eof\":%s,"
              "\"width\":%d,\"height\":%d,\"video_width\":%d,\"video_height\":%d,\"fps\":%.3f,"
              "\"pts\":%.3f,\"time_pos\":%.3f,\"loops\":%d,\"pool\":%d,\"slim_pool\":%s,\"nv12_ext\":%s,\"downscaled\":%s,"
-             "\"outputs\":%d,\"visible_outputs\":%d,\"frames\":%" PRIu64 ",\"device\":\"%s\"}",
+             "\"outputs\":%d,\"visible_outputs\":%d,\"frames\":%" PRIu64 ",\"device\":\"%s\","
+             "\"in_intro\":%s,\"intro\":\"%s\"}",
              om_vd_path_name(app->path), media, app->first_frame_shown || app->still_on_parent ? "true" : "false",
              paused ? "true" : "false", app->user_paused ? "true" : "false",
              app->still_paused || (app->battery_paused && app->battery_mode == BAT_POSTER) ? "true" : "false",
@@ -2932,7 +2990,80 @@ static void status_json(App* app, char* out, size_t out_sz) {
              app->battery_paused ? "true" : "false", app->stalled ? "true" : "false", app->eof_hold ? "true" : "false",
              app->vid_w, app->vid_h, app->vid_w, app->vid_h, fps, app->last_pts, app->last_raw, app->lclock.passes,
              app->pool_size, app->slim_pool_used ? "true" : "false", app->nv12_ext ? "true" : "false",
-             app->downscaled ? "true" : "false", outs, vis, app->presented, app->va_node);
+             app->downscaled ? "true" : "false", outs, vis, app->presented, app->va_node,
+             app->in_intro ? "true" : "false", intro);
+}
+
+// Ends a crossfade in flight, and lets go of a held still, for a load.
+static void fade_cancel(App* app) {
+    if (app->fade_kind != FADE_NONE) {
+        for (Output* o = app->outputs; o; o = o->next) sub_destroy(o);
+        app->fade_kind = FADE_NONE;
+        arm_timer_periodic(app->tfd_fade, 0);
+    }
+    // A still on the parent surface stays there until the new video's
+    // frame 1 replaces it; its buffer goes with the next still or at exit.
+    // Any other (a fade's, now gone with its sub-surfaces, or one decoded
+    // ahead for an ending) is not shown anywhere: it goes now.
+    bool still_shown = false;
+    for (Output* o = app->outputs; o; o = o->next) still_shown |= app->still.buf && o->shown == app->still.buf;
+    if (!app->still_on_parent && !still_shown && app->still.buf) still_drop(app);
+    app->still_on_parent = false;
+    app->still_paused = false;
+    app->to_still[0] = '\0';
+    app->to_still_started = false;
+    app->fade_exit_after = false;
+}
+
+// {"cmd":"load"}: another clip (after an optional intro) in this process,
+// on the same surfaces, under the frame on screen: no unit restart, no
+// black, no still. Both files are checked before anything changes; a
+// failure after the old decoder went brings the previous clip back.
+static const char* media_load(App* app, const char* path, const char* intro, bool loop) {
+    char play[PATH_MAX], intro_play[PATH_MAX];
+    bool gif = false, intro_gif = false;
+    const char* err = media_prepare(app, path, play, sizeof(play), &gif);
+    if (!err && intro[0]) err = media_prepare(app, intro, intro_play, sizeof(intro_play), &intro_gif);
+    if (err) return err;  // nothing changed: the current clip plays on
+    char prev[PATH_MAX];
+    copy_path(prev, sizeof(prev), app->in_intro ? app->loop_path : app->video_path);
+    bool prev_loop = app->loop, prev_once = app->once, prev_keep = app->keep_open;
+    fade_cancel(app);
+    app->loop = loop;
+    app->once = !loop;
+    if (!loop) app->keep_open = true;  // a loaded clip played once holds its last frame
+    if (intro[0]) {
+        copy_path(app->intro_path, sizeof(app->intro_path), intro);
+        copy_path(app->loop_path, sizeof(app->loop_path), path);
+        err = media_swap(app, intro, intro_play, intro_gif, true);
+    } else {
+        app->intro_path[0] = '\0';
+        err = media_swap(app, path, play, gif, false);
+    }
+    if (err) {
+        fprintf(stderr, PROG ": load failed (%s); back to %s\n", err, prev);
+        app->loop = prev_loop;
+        app->once = prev_once;
+        app->keep_open = prev_keep;
+        app->in_intro = false;
+        bool pgif = false;
+        if (!prev[0] || media_prepare(app, prev, play, sizeof(play), &pgif) ||
+            media_swap(app, prev, play, pgif, false))
+            fprintf(stderr, PROG ": %s cannot play again either: holding the last frame\n", prev);
+        app->need_rebase = true;
+        return err;
+    }
+    app->need_rebase = true;
+    // Paused (by the user, or on the battery poster): frame 1 still shows.
+    if (app->user_paused || app->battery_paused) {
+        bool up = app->user_paused, bp = app->battery_paused;
+        app->user_paused = app->battery_paused = false;
+        video_tick(app);
+        app->user_paused = up;
+        app->battery_paused = bp;
+        if (up || bp) app->paused_since = now_mono();
+    }
+    return NULL;
 }
 
 static void ipc_line(App* app, IpcClient* c, const char* line) {
@@ -2945,7 +3076,7 @@ static void ipc_line(App* app, IpcClient* c, const char* line) {
         return;
     }
     if (!strcmp(cmd, "status")) {
-        char reply[PATH_MAX * 2 + 1024];
+        char reply[PATH_MAX * 4 + 1024];
         status_json(app, reply, sizeof(reply));
         ipc_send(c, reply);
     } else if (!strcmp(cmd, "snapshot")) {
@@ -3002,6 +3133,30 @@ static void ipc_line(App* app, IpcClient* c, const char* line) {
         else if (app->unloaded && !app->occluded && !app->battery_paused) decoder_reload(app);
         app->tick_wanted = true;
         ipc_send(c, "{\"ok\":true,\"status\":\"ok\",\"paused\":false}");
+    } else if (!strcmp(cmd, "load")) {
+        char path[PATH_MAX], intro[PATH_MAX] = "";
+        const char* vp = json_key(root, "path");
+        if (!vp || !json_string(vp, path, sizeof(path)) || path[0] != '/' || access(path, R_OK) != 0) {
+            ipc_send(c, "{\"ok\":false,\"status\":\"error\",\"error\":\"invalid media path\"}");
+            return;
+        }
+        const char* vi = json_key(root, "intro");
+        if (vi && *json_ws(vi) == '"' &&
+            (!json_string(vi, intro, sizeof(intro)) || (intro[0] && (intro[0] != '/' || access(intro, R_OK) != 0)))) {
+            ipc_send(c, "{\"ok\":false,\"status\":\"error\",\"error\":\"invalid intro path\"}");
+            return;
+        }
+        const char* vl = json_key(root, "loop");
+        bool loop = !(vl && !strncmp(json_ws(vl), "false", 5));
+        const char* err = media_load(app, path, intro, loop);
+        if (err) {
+            char esc[1024], reply[1200];
+            json_escape(err, esc, sizeof(esc));
+            snprintf(reply, sizeof(reply), "{\"ok\":false,\"status\":\"error\",\"error\":\"%s\"}", esc);
+            ipc_send(c, reply);
+        } else {
+            ipc_send(c, "{\"ok\":true,\"status\":\"ok\"}");
+        }
     } else if (!strcmp(cmd, "quit")) {
         ipc_send(c, "{\"ok\":true,\"status\":\"ok\"}");
         app->quit = true;
@@ -3136,8 +3291,10 @@ static void usage(FILE* f) {
             "  --fade-ms <ms>            Its duration (default 300)\n"
             "  --to-still <path>         With --once: crossfade into this still at the end\n"
             "  --to-fade-ms <ms>         Its duration (default 750)\n"
+            "  --intro <path>            Play this clip once first; <video> then loops on, gapless,\n"
+            "                            under the intro's last frame (no still or black between)\n"
             "  --socket <path>           JSON-lines control socket (status, snapshot, fade-to-still,\n"
-            "                            pause, resume, quit)\n"
+            "                            pause, resume, load, quit)\n"
             "  --low-ram                 Fewer spare decode surfaces (automatic with 2.5 GiB of RAM or less)\n"
             "  --backend <auto|nv12|vpp> Presentation path (env OMARCHY_AMBIENT_VDIRECT_PATH)\n"
             "  --no-fallback             Exit 75 instead of running omarchy-ambient-video\n"
@@ -3174,6 +3331,179 @@ static void exit_interrupted(App* app) {
     app_cleanup(app);
     fflush(NULL);
     _exit(0);
+}
+
+// ------------------------------------------------------------------ Media: open, prepare, swap
+
+// On low-RAM machines (<= 2.5 GiB), decoding raw 4K (3840x2720, pool=20)
+// onto a 1080p display consumes ~450-890 MiB of RAM/Shmem/Swap and starves
+// the system. Prepare/reuse a display-sized H.264 copy in the LRU cache
+// (hardware VAAPI encode first, ~9 MiB PSS and 0 swap on playback). An
+// intro is a one-shot clip here, whatever the loop after it is. NULL, or
+// why the container that was open could not be opened again.
+static const char* maybe_downscale(App* app) {
+    if (getenv("OMARCHY_AMBIENT_VDIRECT_NO_DOWNSCALE")) return NULL;
+    bool once = app->once || app->in_intro;
+    int ow = 0, oh = 0, tw = 0, th = 0;
+    largest_output_px(app, &ow, &oh);
+    bool want = om_vd_should_downscale(app->low_ram, app->allow_4k, once, app->vid_w, app->vid_h, ow, oh, &tw, &th);
+    char cached[PATH_MAX];
+    // The source: the GIF's transcode when there is one, else the file.
+    char src[PATH_MAX];
+    copy_path(src, sizeof(src), app->play_path[0] ? app->play_path : app->video_path);
+    if (!want && app->low_ram && !app->allow_4k && once && om_vd_downscale_size(app->vid_w, app->vid_h, ow, oh, &tw, &th) &&
+        om_transcode_downscale_cache_path(src, tw, th, cached, sizeof(cached)) && om_file_is_ready(cached)) {
+        want = true;  // already cached for this intro: free 0 ms hit
+    }
+    if (!want) return NULL;
+    // h264_vaapi only where the driver encodes H.264: a decode-only one
+    // would fail it after an ffmpeg fork, before libx264 runs.
+    const char* va_hint = (app->hw_dev || open_hw_device(app)) && va_can_encode_h264(app) ? app->va_node : NULL;
+    bool stopped = false;
+    if (om_transcode_prepare_downscale_stop(src, tw, th, va_hint, app->sfd, &stopped, cached, sizeof(cached))) {
+        avformat_close_input(&app->fmt);
+        char prev[PATH_MAX];
+        copy_path(prev, sizeof(prev), app->play_path);
+        snprintf(app->play_path, sizeof(app->play_path), "%s", cached);
+        const char* reopen_err = media_open(app, NULL);
+        if (!reopen_err) {
+            app->downscaled = true;
+        } else {
+            avformat_close_input(&app->fmt);
+            copy_path(app->play_path, sizeof(app->play_path), prev);
+            if (media_open(app, NULL) != NULL) return reopen_err;
+        }
+    } else if (stopped) {
+        exit_interrupted(app);
+    }
+    return NULL;
+}
+
+// Decodes frame 1 and makes sure the compositor takes it (NV12 import, or
+// VideoProc when NV12 is refused or the clip's color needs its conversion),
+// then leaves it pending for video_tick. NULL, or why not.
+static const char* prime_first_frame(App* app, bool vpp_ok) {
+    static char why[352];
+    AVFrame* f = NULL;
+    double raw = 0, dur = 0;
+    int r = decode_next(app, &f, &raw, &dur);
+    if (r != 1 && app->slim_pool_used) {
+        app->slim_pool_failed = true;
+        decoder_close(app);
+        const char* err = decoder_open(app, 0);
+        r = err ? -1 : decode_next(app, &f, &raw, &dur);
+    }
+    if (r != 1) return "VAAPI could not decode the first frame";
+    VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
+    vaSyncSurface(app->va, sid);
+    // Hyprland samples NV12 as BT.709 limited range (BT.601 below 720p):
+    // a full-range or BT.2020 clip converts in VideoProc with its own.
+    if (app->path == OM_VD_PATH_NV12 &&
+        om_vd_prefer_vpp_for_color(app->backend_req, f->color_range == AVCOL_RANGE_JPEG,
+                                   f->colorspace == AVCOL_SPC_BT2020_NCL, vpp_ok) &&
+        vpp_init(app, true))
+        app->path = OM_VD_PATH_VPP;
+    if (app->path == OM_VD_PATH_NV12) {
+        VADRMPRIMESurfaceDescriptor d;
+        struct wl_buffer* buf = NULL;
+        if (export_surface(app, sid, &d, NULL)) {
+            buf = desc_to_buffer(app, &d, (int)d.width, (int)d.height, 0, NULL, NULL);
+            app->coded_w = (int)d.width;
+            app->coded_h = (int)d.height;
+            close_desc(&d);
+        }
+        if (buf) {
+            om_vd_cache_add(&app->cache, sid, buf);
+        } else if (app->backend_req == OM_VD_REQ_AUTO && vpp_ok && vpp_init(app, true)) {
+            fprintf(stderr, PROG ": %s; converting with VideoProc instead\n", app->diag);
+            app->path = OM_VD_PATH_VPP;
+        } else {
+            snprintf(why, sizeof(why), "the compositor did not import the decoded surface (%.255s)", app->diag);
+            frame_put(app, &f);
+            return why;
+        }
+    }
+    app->pending = f;
+    app->pending_raw = raw;
+    app->pending_dur = dur;
+    app->pending_pts = om_vd_loop_map(&app->lclock, raw, dur);
+    app->frame_index = 1;
+    return NULL;
+}
+
+// A clip about to replace the one playing, checked without touching it: a
+// GIF gets (or finds) its cached H.264 copy (play; "" otherwise), and the
+// container must hold a video stream VAAPI decodes here, silent or muted.
+static const char* media_prepare(App* app, const char* path, char* play, size_t play_sz, bool* gif) {
+    play[0] = '\0';
+    *gif = path_is_gif(path);
+    if (*gif) {
+        bool stopped = false;
+        if (!om_transcode_prepare_gif_interruptible(path, app->sfd, &stopped, play, play_sz)) {
+            if (stopped) exit_interrupted(app);
+            play[0] = '\0';
+            return "the GIF could not be transcoded";
+        }
+    }
+    AVFormatContext* fmt = NULL;
+    AVDictionary* opts = NULL;
+    av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    int rc = avformat_open_input(&fmt, play[0] ? play : path, NULL, &opts);
+    av_dict_free(&opts);
+    if (rc < 0) return "cannot open media";
+    const char* err = NULL;
+    if (!header_complete(fmt)) {
+        fmt->probesize = 256 * 1024;
+        fmt->max_analyze_duration = 500000;
+        if (avformat_find_stream_info(fmt, NULL) < 0) err = "cannot read stream info";
+    }
+    int vs = err ? -1 : av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (!err && vs < 0) err = "no video stream";
+    if (!err && !codec_supported(fmt->streams[vs]->codecpar->codec_id)) err = "codec without a VAAPI path here";
+    if (!err && !app->muted && av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) >= 0)
+        err = "the video has sound and --mute was not given";
+    avformat_close_input(&fmt);
+    return err;
+}
+
+// Plays a prepared clip from now on, in place. The frame on screen stays
+// latched (its wl_buffer an orphan the compositor keeps until frame 1 of
+// the new clip replaces it, then let go in buffer_release), the old decoder
+// closes, and the new one opens on the same VAAPI device, presentation path
+// and surfaces: no black, no still, no new process. Frame 1 is left pending;
+// the caller schedules it. Called with the old decoder still open, so every
+// failure here leaves no clip playing: NULL, or why.
+static const char* media_swap(App* app, const char* path, const char* play, bool gif, bool intro_phase) {
+    frame_put(app, &app->pending);
+    destroy_video_buffers(app, true);
+    for (Output* o = app->outputs; o; o = o->next) o->video_shown = false;  // frame 1 is damaged in full
+    decoder_close(app);
+    arm_frame(app, 0);
+    malloc_trim(0);
+    copy_path(app->video_path, sizeof(app->video_path), path);
+    copy_path(app->play_path, sizeof(app->play_path), play ? play : "");
+    app->is_gif = gif;
+    app->downscaled = false;
+    app->in_intro = intro_phase;
+    app->eof_hold = false;
+    app->stalled = false;
+    app->decode_errors = 0;
+    app->slim_pool_used = app->slim_pool_failed = false;
+    app->coded_w = app->coded_h = 0;
+    app->frame_index = 0;
+    app->last_raw = app->last_pts = 0;
+    om_vd_loop_init(&app->lclock);
+    const char* err = media_open(app, NULL);
+    if (!err) err = maybe_downscale(app);
+    if (!err) err = decoder_open(app, 0);
+    if (err) return err;
+    if (app->path == OM_VD_PATH_VPP && !vpp_init(app, true)) return "VideoProc re-init failed";
+    bool vpp_ok = fmt_advertised(app, DRMF_XRGB8888) && vpp_supported(app);
+    err = prime_first_frame(app, vpp_ok);
+    if (err) return err;
+    app->divisor = om_vd_frame_divisor(app->vid_fps, fps_cap(app));
+    app->tick_wanted = true;
+    return NULL;
 }
 
 int main(int argc, char** argv) {
@@ -3254,6 +3584,8 @@ int main(int argc, char** argv) {
             }
             if (!strcmp(a, "--fade-ms")) app->fade_ms = ms;
             else app->to_fade_ms = ms;
+        } else if (!strcmp(a, "--intro") && has) {
+            snprintf(app->intro_path, sizeof(app->intro_path), "%s", argv[++i]);
         } else if (!strcmp(a, "--to-still") && has) {
             snprintf(app->to_still, sizeof(app->to_still), "%s", argv[++i]);
         } else if (!strcmp(a, "--socket") && has) {
@@ -3308,6 +3640,18 @@ int main(int argc, char** argv) {
     av_log_set_level(getenv("OMARCHY_AMBIENT_VDIRECT_DEBUG") ? AV_LOG_VERBOSE : AV_LOG_FATAL);
 
     if (probe) return run_probe(app);
+
+    // --intro: the intro plays first, as a one-shot clip, and the video is
+    // the loop that takes over under its last frame (intro_to_loop).
+    if (app->intro_path[0]) {
+        if (access(app->intro_path, R_OK) == 0 && copy_path(app->loop_path, sizeof(app->loop_path), app->video_path) &&
+            copy_path(app->video_path, sizeof(app->video_path), app->intro_path)) {
+            app->in_intro = true;
+        } else {
+            fprintf(stderr, PROG ": intro %s is not readable; playing the loop alone\n", app->intro_path);
+            app->intro_path[0] = app->loop_path[0] = '\0';
+        }
+    }
 
     // Everything that decides between this engine and the other happens
     // before a surface exists, so a hand-over never flashes. The container
@@ -3364,48 +3708,8 @@ int main(int argc, char** argv) {
             fallback_exec(app, err);
         }
     }
-    // On low-RAM machines (<= 2.5 GiB), decoding raw 4K (3840x2720, pool=20)
-    // onto a 1080p display consumes ~450-890 MiB of RAM/Shmem/Swap and starves
-    // the system. Prepare/reuse a display-sized H.264 copy in the LRU cache
-    // (hardware VAAPI encode first, ~9 MiB PSS and 0 swap on playback).
-    if (!getenv("OMARCHY_AMBIENT_VDIRECT_NO_DOWNSCALE")) {
-        int ow = 0, oh = 0, tw = 0, th = 0;
-        largest_output_px(app, &ow, &oh);
-        bool want = om_vd_should_downscale(app->low_ram, app->allow_4k, app->once,
-                                           app->vid_w, app->vid_h, ow, oh, &tw, &th);
-        char cached[PATH_MAX];
-        // The source: the GIF's transcode when there is one, else the file.
-        char src[PATH_MAX];
-        copy_path(src, sizeof(src), app->play_path[0] ? app->play_path : app->video_path);
-        if (!want && app->low_ram && !app->allow_4k && app->once &&
-            om_vd_downscale_size(app->vid_w, app->vid_h, ow, oh, &tw, &th) &&
-            om_transcode_downscale_cache_path(src, tw, th, cached, sizeof(cached)) &&
-            om_file_is_ready(cached)) {
-            want = true;  // already cached for this intro: free 0 ms hit
-        }
-        if (want) {
-            // h264_vaapi only where the driver encodes H.264: a decode-only
-            // one would fail it after an ffmpeg fork, before libx264 runs.
-            const char* va_hint = open_hw_device(app) && va_can_encode_h264(app) ? app->va_node : NULL;
-            bool stopped = false;
-            if (om_transcode_prepare_downscale_stop(src, tw, th, va_hint, app->sfd, &stopped, cached,
-                                                    sizeof(cached))) {
-                avformat_close_input(&app->fmt);
-                char prev[PATH_MAX];
-                copy_path(prev, sizeof(prev), app->play_path);
-                snprintf(app->play_path, sizeof(app->play_path), "%s", cached);
-                const char* reopen_err = media_open(app, NULL);
-                if (!reopen_err) {
-                    app->downscaled = true;
-                } else {
-                    copy_path(app->play_path, sizeof(app->play_path), prev);
-                    if (media_open(app, NULL) != NULL) fallback_exec(app, reopen_err);
-                }
-            } else if (stopped) {
-                exit_interrupted(app);
-            }
-        }
-    }
+    err = maybe_downscale(app);
+    if (err) fallback_exec(app, err);
     err = decoder_open(app, 0);
     if (err) {
         fallback_exec(app, err);
@@ -3425,52 +3729,8 @@ int main(int argc, char** argv) {
         fallback_exec(app, why);
     }
     // Decode and import frame 1 now: a refusal still hands over cleanly.
-    {
-        AVFrame* f = NULL;
-        double raw = 0, dur = 0;
-        int r = decode_next(app, &f, &raw, &dur);
-        if (r != 1 && app->slim_pool_used) {
-            app->slim_pool_failed = true;
-            decoder_close(app);
-            err = decoder_open(app, 0);
-            r = err ? -1 : decode_next(app, &f, &raw, &dur);
-        }
-        if (r != 1) fallback_exec(app, "VAAPI could not decode the first frame");
-        VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
-        vaSyncSurface(app->va, sid);
-        // Hyprland samples NV12 as BT.709 limited range (BT.601 below 720p):
-        // a full-range or BT.2020 clip converts in VideoProc with its own.
-        if (app->path == OM_VD_PATH_NV12 &&
-            om_vd_prefer_vpp_for_color(app->backend_req, f->color_range == AVCOL_RANGE_JPEG,
-                                       f->colorspace == AVCOL_SPC_BT2020_NCL, vpp_ok) &&
-            vpp_init(app, true))
-            app->path = OM_VD_PATH_VPP;
-        if (app->path == OM_VD_PATH_NV12) {
-            VADRMPRIMESurfaceDescriptor d;
-            struct wl_buffer* buf = NULL;
-            if (export_surface(app, sid, &d, NULL)) {
-                buf = desc_to_buffer(app, &d, (int)d.width, (int)d.height, 0, NULL, NULL);
-                app->coded_w = (int)d.width;
-                app->coded_h = (int)d.height;
-                close_desc(&d);
-            }
-            if (buf) {
-                om_vd_cache_add(&app->cache, sid, buf);
-            } else if (app->backend_req == OM_VD_REQ_AUTO && vpp_ok && vpp_init(app, true)) {
-                fprintf(stderr, PROG ": %s; converting with VideoProc instead\n", app->diag);
-                app->path = OM_VD_PATH_VPP;
-            } else {
-                char why[352];
-                snprintf(why, sizeof(why), "the compositor did not import the decoded surface (%.255s)", app->diag);
-                fallback_exec(app, why);
-            }
-        }
-        app->pending = f;
-        app->pending_raw = raw;
-        app->pending_dur = dur;
-        app->pending_pts = om_vd_loop_map(&app->lclock, raw, dur);
-        app->frame_index = 1;
-    }
+    err = prime_first_frame(app, vpp_ok);
+    if (err) fallback_exec(app, err);
     app->divisor = om_vd_frame_divisor(app->vid_fps, fps_cap(app));
     if (app->from_still[0] && access(app->from_still, R_OK) == 0 && still_load(app, app->from_still))
         app->fade_kind = FADE_FROM_STILL;  // the fade starts with frame 1

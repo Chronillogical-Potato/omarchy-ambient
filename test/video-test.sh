@@ -476,6 +476,25 @@ int main(void) {
     nout = om_vd_fallback_argv(10, av, 8, "", "video", outv);
     assert(nout == 5 && !strcmp(outv[4], "/v/4k.mp4"));
 
+    // --intro is vdirect's alone: the other engine gets the loop without it.
+    char* ai[] = { "vdirect", "--mute", "--intro", "/t/intros/dawn.mp4", "--socket", "/r/v.sock", "--from-still",
+                   "/r/prev.ppm", "--loop", "/t/loops/dawn.mp4", NULL };
+    char* outi[13];
+    nout = om_vd_fallback_argv(10, ai, 9, NULL, "video", outi);
+    assert(nout == 7 && !strcmp(outi[1], "--mute") && !strcmp(outi[2], "--socket") && !strcmp(outi[3], "/r/v.sock") &&
+           !strcmp(outi[4], "--from-still") && !strcmp(outi[5], "/r/prev.ppm") && !strcmp(outi[6], "/t/loops/dawn.mp4") &&
+           outi[7] == NULL);
+    for (int i = 0; i < nout; i++) assert(strcmp(outi[i], "--intro") && strcmp(outi[i], "/t/intros/dawn.mp4"));
+    // ...and plays the intro once before it: no socket, no loop, no ending of its own.
+    nout = om_vd_intro_argv(10, ai, 9, "/t/intros/dawn.mp4", "video", outi);
+    assert(nout == 6 && !strcmp(outi[0], "video") && !strcmp(outi[1], "--mute") && !strcmp(outi[2], "--from-still") &&
+           !strcmp(outi[3], "/r/prev.ppm") && !strcmp(outi[4], "--once") && !strcmp(outi[5], "/t/intros/dawn.mp4") &&
+           outi[6] == NULL);
+    char* ao[] = { "vdirect", "--once", "--keep-open", "--to-still", "/t/dawn.jpg", "--to-fade-ms", "750",
+                   "--backend", "nv12", "--intro", "/c/intro.mp4", "/t/clip.mp4", NULL };
+    nout = om_vd_intro_argv(12, ao, 11, "/c/intro.mp4", "video", outi);
+    assert(nout == 3 && !strcmp(outi[1], "--once") && !strcmp(outi[2], "/c/intro.mp4") && outi[3] == NULL);
+
     // In-memory loop packets: small looping files only, capped at 8 MiB.
     assert(om_vd_pkt_cache_eligible(true, 2 * 1024 * 1024));
     assert(om_vd_pkt_cache_eligible(true, OM_VD_PKT_CACHE_MAX));
@@ -612,6 +631,21 @@ EOF
     assert_eq "the selector's --preview stays omarchy-ambient-video's, arguments intact" \
       "$(cat "$scratch/fallback.log")" "--output eDP-1 --preview 12 --preview-rect 0,0,320,180 --mute $scratch/vd-h264.mp4"
 
+    # --intro: before a surface exists (no display here) the hand-over plays
+    # the intro once in omarchy-ambient-video, then the loop without --intro.
+    ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=duration=0.2:size=320x180:rate=15 -pix_fmt yuv420p \
+      "$scratch/vd-intro.mp4"
+    : >"$scratch/fallback.log"
+    vdirect --mute --intro "$scratch/vd-intro.mp4" --socket "$scratch/vd.sock" --loop "$scratch/vd-h264.mp4"
+    assert_eq "--intro hands over as the intro once, then the loop alone" \
+      "$(cat "$scratch/fallback.log")" "--mute --once $scratch/vd-intro.mp4
+--mute --socket $scratch/vd.sock $scratch/vd-h264.mp4"
+
+    : >"$scratch/fallback.log"
+    vdirect --mute --intro "$scratch/missing-intro.mp4" "$scratch/vd-h264.mp4" 2>/dev/null
+    assert_eq "an unreadable --intro is dropped: the loop plays alone" \
+      "$(cat "$scratch/fallback.log")" "--mute $scratch/vd-h264.mp4"
+
     : >"$scratch/fallback.log"
     env -u OMARCHY_AMBIENT_VDIRECT_FALLBACK OMARCHY_AMBIENT_VDIRECT_FALLBACK="$scratch/missing-engine" \
       WAYLAND_DISPLAY=omarchy-ambient-test-none "$VDIRECT_BIN" --mute "$scratch/vd.gif" </dev/null 2>/dev/null
@@ -672,6 +706,18 @@ route OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect" OMARCHY_AMBIENT_SETTIN
 assert "audio=on in the source keeps the sound" bash -c "! grep -q -- '--mute' '$scratch/route.log'"
 route OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect" OMARCHY_AMBIENT_PLACEMENT=screensaver >/dev/null
 assert "the screensaver is muted once" bash -c "[ \$(grep -o -- '--mute' '$scratch/route.log' | wc -l) -eq 1 ]"
+printf 'fake-intro' >"$scratch/intro.mp4"
+route OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect" OMARCHY_AMBIENT_INTRO="$scratch/intro.mp4" >/dev/null
+assert "a theme intro goes to vdirect as --intro, before the loop it leads into" \
+  grep -q -- "^vdirect .* --intro $scratch/intro.mp4 --mute $scratch/clip.mp4\$" "$scratch/route.log"
+route OMARCHY_AMBIENT_VIDEO_BACKEND=mpv OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect" \
+  OMARCHY_AMBIENT_INTRO="$scratch/intro.mp4" >/dev/null
+assert "omarchy-ambient-video never gets --intro: it plays the loop alone" \
+  bash -c "grep -q -- '^mpv .* $scratch/clip.mp4\$' '$scratch/route.log' && ! grep -q -- '--intro' '$scratch/route.log'"
+route OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/broken-vdirect" OMARCHY_AMBIENT_INTRO="$scratch/intro.mp4" >/dev/null
+assert "nor does it when vdirect cannot load" bash -c "! grep -q -- '--intro' '$scratch/route.log'"
+route OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect" OMARCHY_AMBIENT_INTRO="$scratch/missing.mp4" >/dev/null
+assert "an unreadable intro is left out" bash -c "! grep -q -- '--intro' '$scratch/route.log'"
 
 # 3. Phase 2 CLI policies: battery poster, always-animate, blocklist, set-background routing
 mock_bin=$scratch/mock-bin
@@ -762,7 +808,17 @@ chmod +x "$mock_bin/mock-vdirect"
 : >"$scratch/mock.log"
 OMARCHY_AMBIENT_VDIRECT_BIN="$mock_bin/mock-vdirect" run_amb set-background "$scratch/theme/dawn.jpg"
 assert "set-background with theme intro runs it in vdirect, omarchy-ambient-video as its fallback" \
-  grep -q "mock-vdirect fallback=$mock_bin/mock-video --once --mute --to-still $scratch/theme/dawn.jpg --to-fade-ms 750" "$scratch/mock.log"
+  grep -q -- "-E OMARCHY_AMBIENT_VDIRECT_FALLBACK=$mock_bin/mock-video $mock_bin/mock-vdirect --once --mute --to-still $scratch/theme/dawn.jpg --to-fade-ms 750" "$scratch/mock.log"
+assert "an intro that ends on its still runs in a unit of its own: nothing waits for it" \
+  bash -c "grep -q -- '^systemd-run --user --quiet --collect --unit=omarchy-ambient-intro ' '$scratch/mock.log' &&
+    [ \"\$(cat '$scratch/run/omarchy-ambient/intro.pid')\" = unit ]"
+assert "and it still stops the live background and sets the still under it" \
+  bash -c "grep -qx 'systemctl --user stop omarchy-ambient' '$scratch/mock.log' && grep -q 'bg-set $scratch/theme/dawn.jpg' '$scratch/mock.log'"
+printf 'fake-still5' >"$scratch/theme/plain-next.png"
+: >"$scratch/mock.log"
+OMARCHY_AMBIENT_VDIRECT_BIN="$mock_bin/mock-vdirect" run_amb set-background "$scratch/theme/plain-next.png"
+assert "a newer switch stops the intro unit still playing" \
+  grep -q "systemctl --user stop omarchy-ambient-intro.service" "$scratch/mock.log"
 : >"$scratch/mock.log"
 OMARCHY_AMBIENT_VIDEO_BACKEND=mpv OMARCHY_AMBIENT_VDIRECT_BIN="$mock_bin/mock-vdirect" run_amb set-background "$scratch/theme/dawn.jpg"
 assert "OMARCHY_AMBIENT_VIDEO_BACKEND=mpv keeps the theme intro in omarchy-ambient-video" \
@@ -775,6 +831,31 @@ printf 'fake-loop' >"$scratch/theme/loops/ocean.mp4"
 run_amb set-background "$scratch/theme/ocean.jpg"
 assert "set-background with theme loop on AC launches video loop" \
   grep -q "supervise video $scratch/theme/loops/ocean.mp4" "$scratch/mock.log"
+
+# set-background routing: still + intro + loop in vdirect -> ONE unit, ONE
+# process: the intro, then the loop under its last frame. Nothing blocks on
+# the intro, and no separate intro process runs.
+printf 'fake-still4' >"$scratch/theme/dusk.jpg"
+printf 'fake-intro4' >"$scratch/theme/intros/dusk.mp4"
+printf 'fake-loop4' >"$scratch/theme/loops/dusk.mp4"
+: >"$scratch/mock.log"
+start_ns=$(date +%s%N)
+OMARCHY_AMBIENT_VDIRECT_BIN="$mock_bin/mock-vdirect" run_amb set-background "$scratch/theme/dusk.jpg"
+took_ms=$((($(date +%s%N) - start_ns) / 1000000))
+assert "intro + loop in vdirect start one unit that carries the intro" \
+  grep -q -- "-E OMARCHY_AMBIENT_INTRO=$scratch/theme/intros/dusk.mp4 .*supervise video $scratch/theme/loops/dusk.mp4" "$scratch/mock.log"
+assert_eq "intro + loop in vdirect start exactly one unit" "$(grep -c '^systemd-run' "$scratch/mock.log")" "1"
+assert "and spawn no separate intro process or intro unit" \
+  bash -c "! grep -q -- '--once' '$scratch/mock.log' && ! grep -q 'mock-vdirect' '$scratch/mock.log' && ! grep -q 'omarchy-ambient-intro' '$scratch/mock.log'"
+assert "intro + loop save the loop as the background and set the still under it" \
+  bash -c "grep -qx 'choice=$scratch/theme/loops/dusk.mp4' '$scratch/config/omarchy/ambient/background.conf' && grep -q 'bg-set $scratch/theme/dusk.jpg' '$scratch/mock.log'"
+assert "intro + loop return without waiting for the intro (${took_ms} ms)" test "$took_ms" -lt 5000
+: >"$scratch/mock.log"
+OMARCHY_AMBIENT_VIDEO_BACKEND=mpv OMARCHY_AMBIENT_VDIRECT_BIN="$mock_bin/mock-vdirect" run_amb set-background "$scratch/theme/dusk.jpg"
+assert "with OMARCHY_AMBIENT_VIDEO_BACKEND=mpv the intro plays first, then the loop's unit, without --intro" \
+  bash -c "grep -q 'mock-video --once --mute --layer bottom --namespace omarchy-ambient-video $scratch/theme/intros/dusk.mp4' '$scratch/mock.log' &&
+    grep -q -- '-E OMARCHY_AMBIENT_INTRO= .*supervise video $scratch/theme/loops/dusk.mp4' '$scratch/mock.log' &&
+    [ \"\$(grep -n mock-video '$scratch/mock.log' | head -1 | cut -d: -f1)\" -lt \"\$(grep -n 'supervise video' '$scratch/mock.log' | cut -d: -f1)\" ]"
 
 # set-background routing: plain still -> stops unit & sets still
 printf 'fake-still3' >"$scratch/theme/plain.png"
