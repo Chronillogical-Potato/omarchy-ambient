@@ -311,6 +311,22 @@ int main(void) {
     assert(om_vd_low_ram(1900, 2560) && om_vd_low_ram(2560, 2560));
     assert(!om_vd_low_ram(7800, 2560) && !om_vd_low_ram(0, 2560));
 
+    // Low-RAM cover-preserving downscale policy (4K onto 1080p).
+    int dw = 0, dh = 0;
+    assert(om_vd_downscale_size(3840, 2720, 1920, 1080, &dw, &dh) && dw == 1920 && dh == 1360);
+    assert(om_vd_downscale_size(3840, 2160, 1920, 1080, &dw, &dh) && dw == 1920 && dh == 1080);
+    assert(!om_vd_downscale_size(1920, 1080, 1920, 1080, &dw, &dh));
+    assert(!om_vd_downscale_size(1536, 1024, 1920, 1080, &dw, &dh));
+    // Loops >1.5x output pixels downscale on low RAM; high RAM or --allow-4k never do.
+    assert(om_vd_should_downscale(true, false, false, 3840, 2720, 1920, 1080, &dw, &dh) && dw == 1920 && dh == 1360);
+    assert(om_vd_should_downscale(true, false, false, 2560, 1440, 1920, 1080, &dw, &dh) && dw == 1920 && dh == 1080);
+    assert(!om_vd_should_downscale(false, false, false, 3840, 2720, 1920, 1080, &dw, &dh));
+    assert(!om_vd_should_downscale(true, true, false, 3840, 2720, 1920, 1080, &dw, &dh));
+    assert(!om_vd_should_downscale(true, false, false, 1920, 1080, 1920, 1080, &dw, &dh));
+    // One-shot intros: 1440p plays immediately; true 4K (>2.5x) downscales.
+    assert(!om_vd_should_downscale(true, false, true, 2560, 1440, 1920, 1080, &dw, &dh));
+    assert(om_vd_should_downscale(true, false, true, 3840, 2160, 1920, 1080, &dw, &dh) && dw == 1920 && dh == 1080);
+
     // One wl_buffer per surface, held until released, expired by the watchdog.
     static OmVdCache cache;
     int a = 1, b = 2, fa = 3, fb = 4;

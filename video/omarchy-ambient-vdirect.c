@@ -64,6 +64,7 @@
 // malloc arenas left behind.
 #define OM_STILL_MAX_THREADS 1
 #include "still_decode.h"
+#include "transcode.h"
 #include "vdirect_util.h"
 
 #define PROG "omarchy-ambient-vdirect"
@@ -162,6 +163,7 @@ struct App {
     int argc;
     char** argv;
     char video_path[PATH_MAX];
+    char play_path[PATH_MAX];
     char output_filter[64];
     char ns[128];
     uint32_t layer;
@@ -170,7 +172,7 @@ struct App {
     int fade_ms;
     char to_still[PATH_MAX];
     int to_fade_ms;
-    bool muted, once, keep_open, low_ram, no_fallback, loop;
+    bool muted, once, keep_open, low_ram, allow_4k, downscaled, no_fallback, loop;
     int user_fps;
     int backend_req;
     int battery_mode;
@@ -230,6 +232,7 @@ struct App {
     double pending_pts, pending_raw, pending_dur;
     AVFrame* frame_pool[FRAME_POOL];   // unreferenced AVFrames to reuse
     int n_frame_pool;
+    AVFrame* retiring_frame;           // 1-frame grace hold after wl_buffer.release
     AVFrame* last_frame;
     double last_pts, last_raw;
     double skip_until_raw;
@@ -1533,7 +1536,16 @@ static void buffer_release(void* data, struct wl_buffer* buf) {
     OmVdCacheEntry* e = om_vd_cache_find_buffer(&app->cache, buf);
     if (e) {
         if (!buffer_still_shown(app, buf)) {
-            entry_drop_frame(e, app);
+            // Compositors (Hyprland) send wl_buffer.release on CPU commit
+            // before the GPU 3D ring finishes sampling the outgoing NV12
+            // surface. Retain one retired frame so the VAAPI decoder (e.g.
+            // Intel i965 VDBOX) never overwrites a surface still in flight.
+            if (e->frame) {
+                AVFrame* f = e->frame;
+                e->frame = NULL;
+                frame_put(app, &app->retiring_frame);
+                app->retiring_frame = f;
+            }
             e->busy = false;
             if (!app->pending || app->stalled) app->tick_wanted = true;  // backpressure may have cleared
         }
@@ -1673,9 +1685,10 @@ static bool header_complete(const AVFormatContext* fmt) {
 // stream-info pass (which decodes frames in software to learn them) runs
 // only when they are missing, and then on a short leash.
 static const char* media_open(App* app, bool* has_audio) {
+    const char* open_path = app->play_path[0] ? app->play_path : app->video_path;
     AVDictionary* opts = NULL;
     av_dict_set(&opts, "protocol_whitelist", "file", 0);
-    int rc = avformat_open_input(&app->fmt, app->video_path, NULL, &opts);
+    int rc = avformat_open_input(&app->fmt, open_path, NULL, &opts);
     av_dict_free(&opts);
     if (rc < 0) return "cannot open media";
     if (!header_complete(app->fmt)) {
@@ -1705,6 +1718,7 @@ static const char* media_open(App* app, bool* has_audio) {
 
 static void decoder_close(App* app) {
     frame_put(app, &app->pending);
+    frame_put(app, &app->retiring_frame);
     frame_put(app, &app->last_frame);
     for (int i = 0; i < app->cache.count; i++) entry_drop_frame(&app->cache.e[i], app);
     if (app->dec) avcodec_free_context(&app->dec);
@@ -1932,6 +1946,7 @@ static bool vpp_convert(App* app, const AVFrame* f, int slot) {
 // ------------------------------------------------------------------ Presentation
 
 static void destroy_video_buffers(App* app, bool keep_latched) {
+    frame_put(app, &app->retiring_frame);
     for (int i = 0; i < app->cache.count; i++) {
         OmVdCacheEntry* e = &app->cache.e[i];
         if (!e->used) continue;
@@ -2252,7 +2267,7 @@ static void resume_from_still(App* app) {
 // ------------------------------------------------------------------ Video clock
 
 static int held_frames(const App* app) {
-    return om_vd_cache_held(&app->cache) + (app->pending ? 1 : 0);
+    return om_vd_cache_held(&app->cache) + (app->pending ? 1 : 0) + (app->retiring_frame ? 1 : 0);
 }
 
 static void handle_eof(App* app) {
@@ -2631,7 +2646,7 @@ static void status_json(App* app, char* out, size_t out_sz) {
              "\"ready\":%s,\"paused\":%s,\"user_paused\":%s,\"still_paused\":%s,\"occluded\":%s,"
              "\"occlusion_paused\":%s,\"unloaded\":%s,\"battery_paused\":%s,\"stalled\":%s,\"eof\":%s,"
              "\"width\":%d,\"height\":%d,\"video_width\":%d,\"video_height\":%d,\"fps\":%.3f,"
-             "\"pts\":%.3f,\"time_pos\":%.3f,\"loops\":%d,\"pool\":%d,\"slim_pool\":%s,\"nv12_ext\":%s,"
+             "\"pts\":%.3f,\"time_pos\":%.3f,\"loops\":%d,\"pool\":%d,\"slim_pool\":%s,\"nv12_ext\":%s,\"downscaled\":%s,"
              "\"outputs\":%d,\"visible_outputs\":%d,\"frames\":%" PRIu64 ",\"device\":\"%s\"}",
              om_vd_path_name(app->path), media, app->first_frame_shown || app->still_on_parent ? "true" : "false",
              paused ? "true" : "false", app->user_paused ? "true" : "false",
@@ -2639,8 +2654,8 @@ static void status_json(App* app, char* out, size_t out_sz) {
              app->occluded ? "true" : "false", app->occluded ? "true" : "false", app->unloaded ? "true" : "false",
              app->battery_paused ? "true" : "false", app->stalled ? "true" : "false", app->eof_hold ? "true" : "false",
              app->vid_w, app->vid_h, app->vid_w, app->vid_h, fps, app->last_pts, app->last_raw, app->lclock.passes,
-             app->pool_size, app->slim_pool_used ? "true" : "false", app->nv12_ext ? "true" : "false", outs, vis,
-             app->presented, app->va_node);
+             app->pool_size, app->slim_pool_used ? "true" : "false", app->nv12_ext ? "true" : "false",
+             app->downscaled ? "true" : "false", outs, vis, app->presented, app->va_node);
 }
 
 static void ipc_line(App* app, IpcClient* c, const char* line) {
@@ -2962,7 +2977,7 @@ int main(int argc, char** argv) {
             }
             app->backend_req = b;
         } else if (!strcmp(a, "--allow-4k")) {
-            // Whatever the driver decodes plays here.
+            app->allow_4k = true;
         } else if (!strcmp(a, "--preview") || !strcmp(a, "--screensaver") || !strcmp(a, "--check") ||
                    !strcmp(a, "--prepare-gif") || !strcmp(a, "--extract-poster")) {
             defer = a;
@@ -2995,8 +3010,9 @@ int main(int argc, char** argv) {
     }
     if (app->to_still[0] && !app->once) app->to_still[0] = '\0';  // only an ending has a last frame
     // A small machine (2 GiB Mac mini) runs as with --low-ram on its own.
+    // +1 extra surface covers the 1-frame wl_buffer.release retire grace hold.
     if (!app->low_ram && om_vd_low_ram(mem_total_mib(), LOW_RAM_MIB)) app->low_ram = true;
-    app->extra_surfaces = app->low_ram ? 3 : 4;
+    app->extra_surfaces = app->low_ram ? 4 : 5;
     av_log_set_level(getenv("OMARCHY_AMBIENT_VDIRECT_DEBUG") ? AV_LOG_VERBOSE : AV_LOG_FATAL);
 
     if (probe) return run_probe(app);
@@ -3032,6 +3048,37 @@ int main(int argc, char** argv) {
 
     hypr_paths(app);
     hypr_query_caps(app);
+    // On low-RAM machines (<= 2.5 GiB), decoding raw 4K (3840x2720, pool=20)
+    // onto a 1080p display consumes ~450-890 MiB of RAM/Shmem/Swap and starves
+    // the system. Prepare/reuse a display-sized H.264 copy in the LRU cache
+    // (hardware VAAPI encode first, ~9 MiB PSS and 0 swap on playback).
+    if (!getenv("OMARCHY_AMBIENT_VDIRECT_NO_DOWNSCALE")) {
+        int ow = 0, oh = 0, tw = 0, th = 0;
+        largest_output_px(app, &ow, &oh);
+        bool want = om_vd_should_downscale(app->low_ram, app->allow_4k, app->once,
+                                           app->vid_w, app->vid_h, ow, oh, &tw, &th);
+        char cached[PATH_MAX];
+        if (!want && app->low_ram && !app->allow_4k && app->once &&
+            om_vd_downscale_size(app->vid_w, app->vid_h, ow, oh, &tw, &th) &&
+            om_transcode_downscale_cache_path(app->video_path, tw, th, cached, sizeof(cached)) &&
+            om_file_is_ready(cached)) {
+            want = true;  // already cached for this intro: free 0 ms hit
+        }
+        if (want) {
+            const char* va_hint = open_hw_device(app) ? app->va_node : NULL;
+            if (om_transcode_prepare_downscale(app->video_path, tw, th, va_hint, cached, sizeof(cached))) {
+                avformat_close_input(&app->fmt);
+                snprintf(app->play_path, sizeof(app->play_path), "%s", cached);
+                const char* reopen_err = media_open(app, NULL);
+                if (!reopen_err) {
+                    app->downscaled = true;
+                } else {
+                    app->play_path[0] = '\0';
+                    if (media_open(app, NULL) != NULL) fallback_exec(app, reopen_err);
+                }
+            }
+        }
+    }
     err = decoder_open(app, 0);
     if (err) {
         fallback_exec(app, err);

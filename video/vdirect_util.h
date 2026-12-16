@@ -279,6 +279,53 @@ static inline bool om_vd_low_ram(long mem_total_mib, long threshold_mib) {
     return mem_total_mib > 0 && mem_total_mib <= threshold_mib;
 }
 
+// Cover-preserving even downscale target for a vid_w x vid_h video shown on an
+// out_w x out_h display: keeps >= 1:1 pixel density along the tighter cover
+// axis so the display never upscales, while cutting 4K decode pools and memory
+// bandwidth on low-RAM machines. Returns false when no downscale is needed.
+static inline bool om_vd_downscale_size(int vid_w, int vid_h, int out_w, int out_h, int* dst_w, int* dst_h) {
+    if (vid_w <= 0 || vid_h <= 0 || out_w <= 0 || out_h <= 0) return false;
+    double sx = (double)out_w / (double)vid_w;
+    double sy = (double)out_h / (double)vid_h;
+    double scale = sx > sy ? sx : sy;
+    if (scale >= 1.0) return false;
+    int tw = ((int)ceil((double)vid_w * scale) + 1) & ~1;
+    int th = ((int)ceil((double)vid_h * scale) + 1) & ~1;
+    if (tw < 2) tw = 2;
+    if (th < 2) th = 2;
+    // Cap extreme aspect ratios so H.264 Level 4.1 / low-RAM decode stays lean.
+    const int max_dim = 2560;
+    if (tw > max_dim || th > max_dim) {
+        double cap = (double)max_dim / (double)(tw > th ? tw : th);
+        tw = ((int)floor((double)tw * cap)) & ~1;
+        th = ((int)floor((double)th * cap)) & ~1;
+        if (tw < 2) tw = 2;
+        if (th < 2) th = 2;
+    }
+    if (tw > (vid_w & ~1)) tw = vid_w & ~1;
+    if (th > (vid_h & ~1)) th = vid_h & ~1;
+    if (tw < 2 || th < 2) return false;
+    if ((int64_t)tw * (int64_t)th >= (int64_t)vid_w * (int64_t)vid_h) return false;
+    if (dst_w) *dst_w = tw;
+    if (dst_h) *dst_h = th;
+    return true;
+}
+
+// Whether a low-RAM machine should play a cached display-sized copy instead of
+// decoding oversized video directly. Loops (>1.5x output pixels) stay resident
+// indefinitely and always benefit; one-shot intros only downscale past 2.5x
+// (true 4K) so 1440p intros start with zero wait.
+static inline bool om_vd_should_downscale(bool low_ram, bool allow_4k, bool once,
+                                          int vid_w, int vid_h, int out_w, int out_h,
+                                          int* dst_w, int* dst_h) {
+    if (!low_ram || allow_4k || vid_w <= 0 || vid_h <= 0 || out_w <= 0 || out_h <= 0) return false;
+    int64_t vid_px = (int64_t)vid_w * (int64_t)vid_h;
+    int64_t out_px = (int64_t)out_w * (int64_t)out_h;
+    int64_t num = once ? 5 : 3;
+    if (vid_px * 2 <= out_px * num) return false;
+    return om_vd_downscale_size(vid_w, vid_h, out_w, out_h, dst_w, dst_h);
+}
+
 // ------------------------------------------------------------------ wl_buffer cache
 
 // One wl_buffer per exported surface, created once and reused every time the

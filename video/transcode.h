@@ -255,8 +255,16 @@ static inline bool om_spawn_run_timeout(const char* prog,
     posix_spawn_file_actions_addclose(&fa, pipefd[0]);
     posix_spawn_file_actions_addclose(&fa, pipefd[1]);
 
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    sigset_t empty_mask;
+    sigemptyset(&empty_mask);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+    posix_spawnattr_setsigmask(&attr, &empty_mask);
+
     pid_t pid = -1;
-    int rc = posix_spawnp(&pid, prog, &fa, NULL, argv, environ);
+    int rc = posix_spawnp(&pid, prog, &fa, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&fa);
     close(pipefd[1]);
     if (rc != 0) {
@@ -537,6 +545,189 @@ static inline bool om_transcode_extract_poster(const char* media_path, char* out
 
     om_transcode_prune_cache(cached, media_path);
     return snprintf(out_png, out_sz, "%s", cached) < (int)out_sz;
+}
+
+// Content fingerprint for media files that may be copied to a transient
+// location (e.g. ~/.local/state/omarchy/current/theme/) with a fresh mtime on
+// every theme switch: hashes file size + first 64 KiB + last 64 KiB (~0.05 ms).
+static inline bool om_file_content_hash64(const char* path, off_t size, uint64_t* out_hash) {
+    if (!path || !*path || size <= 0 || !out_hash) return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint64_t h = UINT64_C(14695981039346656037);
+    uint64_t sz_u = (uint64_t)size;
+    for (int i = 0; i < 8; i++) {
+        h ^= (sz_u >> (i * 8)) & 0xffu;
+        h *= UINT64_C(1099511628211);
+    }
+    unsigned char buf[65536];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    if (n <= 0) {
+        close(fd);
+        return false;
+    }
+    for (ssize_t i = 0; i < n; i++) {
+        h ^= (uint64_t)buf[i];
+        h *= UINT64_C(1099511628211);
+    }
+    if (size > (off_t)sizeof(buf)) {
+        off_t tail_off = size - (off_t)sizeof(buf);
+        if (pread(fd, buf, sizeof(buf), tail_off) == (ssize_t)sizeof(buf)) {
+            for (size_t i = 0; i < sizeof(buf); i++) {
+                h ^= (uint64_t)buf[i];
+                h *= UINT64_C(1099511628211);
+            }
+        }
+    }
+    close(fd);
+    *out_hash = h;
+    return true;
+}
+
+static inline bool om_transcode_downscale_cache_path(const char* media_path,
+                                                     int target_w,
+                                                     int target_h,
+                                                     char* out_mp4,
+                                                     size_t out_sz) {
+    char dir_path[PATH_MAX];
+    char canon[PATH_MAX];
+    struct stat st;
+    if (target_w < 2 || target_h < 2) return false;
+    if (!om_video_cache_dir(dir_path, sizeof(dir_path))) return false;
+    if (!om_mkdir_p(dir_path)) return false;
+    if (!om_resolve_canonical_input(media_path, canon, sizeof(canon), &st)) return false;
+
+    uint64_t chash = 0;
+    char key[PATH_MAX + 256];
+    if (om_file_content_hash64(canon, st.st_size, &chash)) {
+        snprintf(key, sizeof(key), "downscale-v2|%016" PRIx64 "|%lld|w=%d|h=%d",
+                 chash, (long long)st.st_size, target_w, target_h);
+    } else {
+        snprintf(key, sizeof(key), "downscale-v1|%s|%lld|%lld|%lld|w=%d|h=%d",
+                 canon,
+                 (long long)st.st_size,
+                 (long long)st.st_mtim.tv_sec,
+                 (long long)st.st_mtim.tv_nsec,
+                 target_w, target_h);
+    }
+    return snprintf(out_mp4, out_sz, "%s/scale-%016" PRIx64 ".mp4",
+                    dir_path, om_fnv1a64(key)) < (int)out_sz;
+}
+
+// Cached display-sized H.264 copy for low-RAM machines playing oversized (e.g.
+// 4K) loops/intros on a 1080p display: -bf 0 -refs 2 -level 41 keeps the VAAPI
+// decode pool tiny (~6 surfaces, ~9 MiB PSS instead of 20 surfaces / ~105 MiB
+// PSS + 360 MiB GEM Shmem). Tries hardware VAAPI encode first when a render
+// node is supplied, then falls back to software libx264 superfast.
+static inline bool om_transcode_prepare_downscale(const char* media_path,
+                                                  int target_w,
+                                                  int target_h,
+                                                  const char* vaapi_device,
+                                                  char* out_mp4,
+                                                  size_t out_sz) {
+    char cached[PATH_MAX];
+    if (!om_transcode_downscale_cache_path(media_path, target_w, target_h, cached, sizeof(cached))) {
+        return false;
+    }
+    if (om_file_is_ready(cached)) {
+        utimensat(AT_FDCWD, cached, NULL, 0);
+        return snprintf(out_mp4, out_sz, "%s", cached) < (int)out_sz;
+    }
+
+    char tmp[PATH_MAX + 32];
+    if (om_transcode_temp_part(cached, ".mp4", tmp, sizeof(tmp)) != 0) return false;
+
+    bool ok = false;
+    char err_log[2048];
+    if (vaapi_device && *vaapi_device) {
+        char vf_va[128];
+        snprintf(vf_va, sizeof(vf_va), "scale_vaapi=w=%d:h=%d:format=nv12", target_w, target_h);
+        char* argv[32];
+        int ai = 0;
+        argv[ai++] = "ffmpeg";
+        argv[ai++] = "-y";
+        argv[ai++] = "-v";
+        argv[ai++] = "error";
+        argv[ai++] = "-nostdin";
+        argv[ai++] = "-hwaccel";
+        argv[ai++] = "vaapi";
+        argv[ai++] = "-hwaccel_device";
+        argv[ai++] = (char*)vaapi_device;
+        argv[ai++] = "-hwaccel_output_format";
+        argv[ai++] = "vaapi";
+        argv[ai++] = "-i";
+        argv[ai++] = (char*)media_path;
+        argv[ai++] = "-an";
+        argv[ai++] = "-map";
+        argv[ai++] = "0:v:0";
+        argv[ai++] = "-vf";
+        argv[ai++] = vf_va;
+        argv[ai++] = "-c:v";
+        argv[ai++] = "h264_vaapi";
+        argv[ai++] = "-qp";
+        argv[ai++] = "20";
+        argv[ai++] = "-bf";
+        argv[ai++] = "0";
+        argv[ai++] = "-refs";
+        argv[ai++] = "2";
+        argv[ai++] = "-level";
+        argv[ai++] = "41";
+        argv[ai++] = "-movflags";
+        argv[ai++] = "+faststart";
+        argv[ai++] = tmp;
+        argv[ai]   = NULL;
+        ok = om_spawn_run_timeout("ffmpeg", argv, 60000, err_log, sizeof(err_log)) && om_file_is_ready(tmp);
+        if (!ok) unlink(tmp);
+    }
+
+    if (!ok) {
+        if (om_transcode_temp_part(cached, ".mp4", tmp, sizeof(tmp)) != 0) return false;
+        long cores = sysconf(_SC_NPROCESSORS_ONLN);
+        int threads = cores > 4 ? 4 : (cores > 1 ? (int)cores : 1);
+        char threads_s[16], vf_sw[128];
+        snprintf(threads_s, sizeof(threads_s), "%d", threads);
+        snprintf(vf_sw, sizeof(vf_sw), "scale=%d:%d:flags=lanczos,format=yuv420p", target_w, target_h);
+        char* argv[32];
+        int ai = 0;
+        argv[ai++] = "ffmpeg";
+        argv[ai++] = "-y";
+        argv[ai++] = "-v";
+        argv[ai++] = "error";
+        argv[ai++] = "-nostdin";
+        argv[ai++] = "-i";
+        argv[ai++] = (char*)media_path;
+        argv[ai++] = "-an";
+        argv[ai++] = "-map";
+        argv[ai++] = "0:v:0";
+        argv[ai++] = "-vf";
+        argv[ai++] = vf_sw;
+        argv[ai++] = "-c:v";
+        argv[ai++] = "libx264";
+        argv[ai++] = "-threads";
+        argv[ai++] = threads_s;
+        argv[ai++] = "-preset";
+        argv[ai++] = "superfast";
+        argv[ai++] = "-crf";
+        argv[ai++] = "19";
+        argv[ai++] = "-bf";
+        argv[ai++] = "0";
+        argv[ai++] = "-refs";
+        argv[ai++] = "2";
+        argv[ai++] = "-level";
+        argv[ai++] = "4.1";
+        argv[ai++] = "-movflags";
+        argv[ai++] = "+faststart";
+        argv[ai++] = tmp;
+        argv[ai]   = NULL;
+        ok = om_spawn_run_timeout("ffmpeg", argv, 120000, err_log, sizeof(err_log)) && om_file_is_ready(tmp);
+    }
+
+    if (!ok || rename(tmp, cached) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    om_transcode_prune_cache(cached, media_path);
+    return snprintf(out_mp4, out_sz, "%s", cached) < (int)out_sz;
 }
 
 #endif // OMARCHY_AMBIENT_TRANSCODE_H

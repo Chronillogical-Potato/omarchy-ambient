@@ -41,7 +41,7 @@ HAVE_VIDEO := $(shell pkg-config --exists $(VIDEO_DEPS) 2>/dev/null && echo yes)
 # there instead of the system's shared libraries.
 VDIRECT_XML := $(SVG_XML) $(VDIRECT_EXTRA_XML)
 VDIRECT_SOURCES := video/omarchy-ambient-vdirect.c $(call protocol_glue,$(VDIRECT_XML))
-VDIRECT_HEADERS := video/drm_dpms.h video/still_decode.h video/vdirect_util.h
+VDIRECT_HEADERS := video/drm_dpms.h video/still_decode.h video/transcode.h video/vdirect_util.h
 VDIRECT_SYS_DEPS := libva libva-drm wayland-client
 VDIRECT_AV_DEPS := libavformat libavcodec libswscale libavutil
 SLIM_FFMPEG_DIR ?=
