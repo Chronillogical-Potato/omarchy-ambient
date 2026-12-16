@@ -17,6 +17,8 @@ and leaves a poster for a scene that has none of its own.
 
 WebKitGTK and PyGObject come with every Omarchy (Aether uses them).
 """
+import ctypes
+import gc
 import json
 import mimetypes
 import os
@@ -44,9 +46,25 @@ SETTINGS = {k[len('OMARCHY_AMBIENT_SETTING_'):].lower(): v
             for k, v in os.environ.items() if k.startswith('OMARCHY_AMBIENT_SETTING_')}
 
 
-PIXEL_BUDGET_HIGH = 2560 * 1440
-PIXEL_BUDGET_MID = 1920 * 1080
+LOCAL_NETWORK_LIMIT_MB = 10
+OCCLUDED_HIDE_DELAY_MS = 1000
+PIXEL_BUDGET_HIGH = 1920 * 1080
+PIXEL_BUDGET_MID = 1600 * 900
 PIXEL_BUDGET_LOW = 1280 * 720
+
+try:
+    _LIBC = ctypes.CDLL('libc.so.6')
+except OSError:
+    _LIBC = None
+
+
+def _trim_process_memory():
+    gc.collect()
+    if _LIBC is not None and hasattr(_LIBC, 'malloc_trim'):
+        try:
+            _LIBC.malloc_trim(0)
+        except Exception:
+            pass
 
 
 def _total_ram_mb(meminfo='/proc/meminfo'):
@@ -67,7 +85,9 @@ def _total_ram_mb(meminfo='/proc/meminfo'):
     return 0
 
 
-def _ram_profile(ram_mb):
+def _ram_profile(ram_mb, has_url=None):
+    if has_url is None:
+        has_url = bool((SETTINGS.get('url') or '').strip())
     low_ram = 0 < ram_mb <= 4096
     very_low_ram = 0 < ram_mb <= 2560
     mid_ram = 4096 < ram_mb <= 8192
@@ -80,7 +100,7 @@ def _ram_profile(ram_mb):
             'auto_ac_fps': 20 if very_low_ram else 24,
             'pixel_budget_ac': PIXEL_BUDGET_LOW,
             'web_limit_mb': 96 if very_low_ram else 112,
-            'network_limit_mb': 24,
+            'network_limit_mb': 24 if has_url else LOCAL_NETWORK_LIMIT_MB,
             'conservative_threshold': 0.35,
             'strict_threshold': 0.60,
             'poll_interval': 5.0,
@@ -94,7 +114,7 @@ def _ram_profile(ram_mb):
             'auto_ac_fps': 60,
             'pixel_budget_ac': PIXEL_BUDGET_MID,
             'web_limit_mb': 128,
-            'network_limit_mb': 32,
+            'network_limit_mb': 32 if has_url else LOCAL_NETWORK_LIMIT_MB,
             'conservative_threshold': 0.45,
             'strict_threshold': 0.70,
             'poll_interval': 10.0,
@@ -107,7 +127,7 @@ def _ram_profile(ram_mb):
         'auto_ac_fps': 60,
         'pixel_budget_ac': PIXEL_BUDGET_HIGH,
         'web_limit_mb': 192,
-        'network_limit_mb': 48,
+        'network_limit_mb': 48 if has_url else LOCAL_NETWORK_LIMIT_MB,
         'conservative_threshold': 0.5,
         'strict_threshold': 0.75,
         'poll_interval': 15.0,
@@ -154,12 +174,20 @@ os.environ.setdefault('JSC_forceRAMSize', RAM_PROFILE['jsc_ram_size'])
 # and Gigacage/IsoHeap defaults. Keep bmalloc/libpas enabled (do not set
 # Malloc=1): WebKit2GTK skips installing WebProcess MemoryPressureHandler
 # whenever bmalloc is disabled, leaving MemoryPressureSettings inert.
-if not SETTINGS.get('url') and not _has_wasm(ROOT):
+LOCAL_NON_WASM = not (SETTINGS.get('url') or '').strip() and not _has_wasm(ROOT)
+VERY_LOW_RAM = 0 < TOTAL_RAM_MB <= 2560
+FORCE_NO_JIT = env('OMARCHY_AMBIENT_FORCE_NO_JIT') == '1'
+if LOCAL_NON_WASM:
     os.environ.setdefault('JSC_useWasm', '0')
     os.environ.setdefault('MALLOC_ARENA_MAX', '2')
     if RAM_PROFILE['malloc_trim_threshold']:
         os.environ.setdefault('MALLOC_TRIM_THRESHOLD_', RAM_PROFILE['malloc_trim_threshold'])
 if SETTINGS.get('jit') == '0':
+    if LOCAL_NON_WASM and not VERY_LOW_RAM and not FORCE_NO_JIT:
+        os.environ.setdefault('JSC_jitMemoryReservationSize', '4194304')
+    else:
+        os.environ.setdefault('JSC_useJIT', '0')
+elif FORCE_NO_JIT:
     os.environ.setdefault('JSC_useJIT', '0')
 
 try:
@@ -188,6 +216,29 @@ LEARNED = CACHE / 'omarchy-ambient' / 'web' / f'{SOURCE}.json'
 COUNTER = CACHE / 'omarchy-ttfx-layer' / 'show-fps'
 THEME = HOME / '.local/state/omarchy/current/theme/colors.toml'
 POWER_SUPPLIES = Path(env('OMARCHY_AMBIENT_POWER_SUPPLIES') or '/sys/class/power_supply')
+
+
+def _resolve_platform_profile_path():
+    override = env('OMARCHY_AMBIENT_PLATFORM_PROFILE')
+    if override is not None:
+        return Path(override) if override else None
+    if env('OMARCHY_AMBIENT_POWER_SUPPLIES'):
+        return POWER_SUPPLIES / 'platform_profile'
+    return Path('/sys/firmware/acpi/platform_profile')
+
+
+PLATFORM_PROFILE = _resolve_platform_profile_path()
+
+
+def _read_platform_profile(path=None):
+    target = Path(path) if path is not None else PLATFORM_PROFILE
+    if target is None:
+        return None
+    try:
+        value = target.read_text(encoding='ascii', errors='ignore').strip().lower()
+    except OSError:
+        return None
+    return value if value else None
 BATTERY_MODE = env('OMARCHY_AMBIENT_ON_BATTERY') or '20fps'
 AUTO_AC_FPS = RAM_PROFILE['auto_ac_fps']
 BATTERY_FPS = 20
@@ -677,6 +728,9 @@ class Scene:
         self._rest_since = None
         self._window_shown = False
         self._show_timer = 0
+        self._occluded_hide_timer = 0
+        self._view_hidden = False
+        self._sysfs_platform_profile = False
         self._gpu_meter = GpuMeter() if not self.fps and not self.preview else None
         self._cpu_meter = ProcCpuMeter() if not self.fps and not self.preview else None
         self._auto_fps = self._initial_auto_fps()
@@ -753,16 +807,20 @@ class Scene:
         self.view = WebKit2.WebView(web_context=context, user_content_manager=content, settings=settings)
         self.view.set_is_muted(True)
         background = Gdk.RGBA()
+        bg_hex = self.theme.get('background', '#000000')
         if self.preview:
             # See-through until the page paints, and outside the slice's shape.
             background.parse('rgba(0,0,0,0)')
-        elif not background.parse(self.theme.get('background', '#000000')):
-            background.parse('#000000')
+        elif not background.parse(bg_hex):
+            bg_hex = '#000000'
+            background.parse(bg_hex)
         self.view.set_background_color(background)
         self.view.connect('decide-policy', self.decide)
         self.view.connect('context-menu', lambda *_: True)
         self.view.connect('permission-request', lambda _view, request: request.deny() or True)
         self.view.connect('create', lambda *_: None)
+        if hasattr(WebKit2, 'LoadEvent'):
+            self.view.connect('load-changed', self._on_load_changed)
         self.view.connect('load-failed', self.load_failed)
         self.view.connect('web-process-terminated', self.terminated)
 
@@ -770,7 +828,16 @@ class Scene:
         self.window.set_decorated(False)
         # Skip GTK 3's redundant full-screen Cairo-GL window background draw behind
         # the WebView; in normal mode the opaque RGB visual + view background color cover it.
+        # Keep the theme background CSS attached so window stays themed when view.hide() runs while occluded.
         self.window.set_app_paintable(True)
+        if not self.preview and hasattr(Gtk, 'CssProvider') and hasattr(self.window, 'get_style_context'):
+            try:
+                css = Gtk.CssProvider()
+                css.load_from_data(f'window {{ background-color: {bg_hex}; }}'.encode('utf-8'))
+                self.window.get_style_context().add_provider(
+                    css, getattr(Gtk, 'STYLE_PROVIDER_PRIORITY_APPLICATION', 600))
+            except Exception:
+                pass
         if self.preview:
             visual = self.window.get_screen().get_rgba_visual()
             if visual:
@@ -801,7 +868,15 @@ class Scene:
         if not getattr(self, '_window_shown', False):
             self._window_shown = True
             if getattr(self, 'window', None) is not None:
-                self.window.show_all()
+                if getattr(self, '_view_hidden', False) and hasattr(self.window, 'show'):
+                    self.window.show()
+                else:
+                    self.window.show_all()
+
+    def _on_load_changed(self, _view, event):
+        load_event = getattr(WebKit2, 'LoadEvent', None)
+        if load_event is not None and event == getattr(load_event, 'FINISHED', None):
+            _trim_process_memory()
 
     def _on_show_timeout(self):
         self._show_timer = 0
@@ -1111,6 +1186,7 @@ class Scene:
                 pixelBudget=self.pixel_budget(),
                 counter=COUNTER.exists(),
             )
+            _trim_process_memory()
         if 'learned' in message and isinstance(message['learned'], dict):
             prev_level = self.learned.get('level')
             changed = False
@@ -1160,6 +1236,13 @@ class Scene:
 
     # -------------------------------------------------------------- watching
     def _init_power_profiles(self):
+        self._sysfs_platform_profile = False
+        profile = _read_platform_profile()
+        if profile is not None:
+            self._sysfs_platform_profile = True
+            self.power_profiles = None
+            self.power_saver = profile in ('low-power', 'power-saver')
+            return
         try:
             bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
             proxy = Gio.DBusProxy.new_sync(
@@ -1175,6 +1258,17 @@ class Scene:
                 self.power_saver = prop.unpack() == 'power-saver'
         except (GLib.Error, AttributeError, TypeError):
             self.power_profiles = None
+
+    def _refresh_sysfs_platform_profile(self, *_):
+        profile = _read_platform_profile()
+        if profile is None:
+            return
+        saver = profile in ('low-power', 'power-saver')
+        if saver == self.power_saver:
+            return
+        self.power_saver = saver
+        self._sync_pixel_budget(immediate_down=True)
+        self.tell(powerSaver=saver, fps=self.effective_fps(), pixelBudget=self.pixel_budget())
 
     def _on_power_profile_changed(self, proxy, changed, _invalidated):
         try:
@@ -1196,7 +1290,14 @@ class Scene:
         COUNTER.parent.mkdir(parents=True, exist_ok=True)
         self.counter_monitor = Gio.File.new_for_path(str(COUNTER)).monitor_file(Gio.FileMonitorFlags.NONE, None)
         self.counter_monitor.connect('changed', lambda *_: self.tell(counter=COUNTER.exists()))
-        if self.power_profiles:
+        if getattr(self, '_sysfs_platform_profile', False) and PLATFORM_PROFILE is not None:
+            try:
+                self.profile_monitor = Gio.File.new_for_path(str(PLATFORM_PROFILE)).monitor_file(
+                    Gio.FileMonitorFlags.NONE, None)
+                self.profile_monitor.connect('changed', self._refresh_sysfs_platform_profile)
+            except (GLib.Error, AttributeError, TypeError):
+                self.profile_monitor = None
+        elif self.power_profiles:
             self.power_profiles.connect('g-properties-changed', self._on_power_profile_changed)
         if not self.preview and self.placement == 'background':
             self._watch_hyprland()
@@ -1400,6 +1501,36 @@ class Scene:
                 return {'cursor_over_window': over, 'occluded': occluded, 'visible': visible}
         return None
 
+    def _on_occluded_hide_timeout(self):
+        self._occluded_hide_timer = 0
+        if self.occluded and not self.preview and not getattr(self, '_view_hidden', False):
+            self._view_hidden = True
+            if getattr(self, 'window', None) is not None and hasattr(self.window, 'set_app_paintable'):
+                self.window.set_app_paintable(False)
+            if getattr(self, 'view', None) is not None and hasattr(self.view, 'hide'):
+                self.view.hide()
+            _trim_process_memory()
+        return False
+
+    def _sync_occluded_view(self):
+        if self.preview:
+            return
+        if self.occluded:
+            _trim_process_memory()
+            if not getattr(self, '_view_hidden', False) and not getattr(self, '_occluded_hide_timer', 0):
+                self._occluded_hide_timer = GLib.timeout_add(
+                    OCCLUDED_HIDE_DELAY_MS, self._on_occluded_hide_timeout)
+        else:
+            if getattr(self, '_occluded_hide_timer', 0):
+                GLib.source_remove(self._occluded_hide_timer)
+                self._occluded_hide_timer = 0
+            if getattr(self, '_view_hidden', False):
+                self._view_hidden = False
+                if getattr(self, 'window', None) is not None and hasattr(self.window, 'set_app_paintable'):
+                    self.window.set_app_paintable(True)
+                if getattr(self, 'view', None) is not None and hasattr(self.view, 'show'):
+                    self.view.show()
+
     def _apply_ambient_state(self, state):
         updates = {}
         state_changed = False
@@ -1412,6 +1543,7 @@ class Scene:
             self.occluded = state['occluded']
             updates['paused'] = self.is_occluded()
             state_changed = True
+            self._sync_occluded_view()
         if state['visible'] != self.visible_pct:
             self.visible_pct = state['visible']
             if self._sync_pixel_budget(immediate_down=False):
@@ -1478,6 +1610,9 @@ class Scene:
         if getattr(self, '_show_timer', 0):
             GLib.source_remove(self._show_timer)
             self._show_timer = 0
+        if getattr(self, '_occluded_hide_timer', 0):
+            GLib.source_remove(self._occluded_hide_timer)
+            self._occluded_hide_timer = 0
         if self._budget_down_timer:
             GLib.source_remove(self._budget_down_timer)
             self._budget_down_timer = 0

@@ -111,7 +111,7 @@ const rate = (p, ms) => { const before = p.frames; p.run(ms); return p.frames * 
   const p = page({ dpr: 1 })
   check('a 1080p screen draws at its own scale', p.window.devicePixelRatio === 1, `${p.window.devicePixelRatio}`)
   const hidpi = page({ dpr: 2, width: 1920, height: 1080 })
-  check('a 4K screen is kept to about the pixels of 1440p', Math.abs(hidpi.window.devicePixelRatio - 2 * Math.sqrt(2560 * 1440 / (3840 * 2160))) < 1e-9,
+  check('a 4K screen is kept to about the pixels of 1080p', Math.abs(hidpi.window.devicePixelRatio - 2 * Math.sqrt(1920 * 1080 / (3840 * 2160))) < 1e-9,
     `${hidpi.window.devicePixelRatio}`)
   const lower = page({ dpr: 1, resolution: { auto: true, steps: -2 } })
   check('auto-2 draws at half the scale', lower.window.devicePixelRatio === 0.5, `${lower.window.devicePixelRatio}`)
@@ -231,9 +231,9 @@ const pointerMove = (clientX, clientY) => Object.assign(new Event('pointermove')
   check('coarse pixelBudget rescales devicePixelRatio',
     Math.abs(p.window.devicePixelRatio - 2 * Math.sqrt((1280 * 720) / (3840 * 2160))) < 1e-9,
     `${p.window.devicePixelRatio}`)
-  p.window.__ambientHost({ powerSaver: true, pixelBudget: 2560 * 1440 })
-  check('powerSaver caps pixelBudget at 1080p',
-    Math.abs(p.window.devicePixelRatio - 2 * Math.sqrt((1920 * 1080) / (3840 * 2160))) < 1e-9,
+  p.window.__ambientHost({ powerSaver: true, pixelBudget: 1920 * 1080 })
+  check('powerSaver caps pixelBudget at 900p',
+    Math.abs(p.window.devicePixelRatio - 2 * Math.sqrt((1600 * 900) / (3840 * 2160))) < 1e-9,
     `${p.window.devicePixelRatio}`)
 }
 {

@@ -8,7 +8,7 @@
 //   due never wake the page: it sleeps on a timer until one vsync before the
 //   next one.
 // - devicePixelRatio is the scale the scene draws at. resolution=auto keeps
-//   a 4K screen to about the pixels of a 1440p one and lowers the scale while
+//   a 4K screen to about the pixels of a 1080p one and lowers the scale while
 //   the scene can't hold its frame rate, raising it again when it has room;
 //   auto+N and auto-N set it by hand, in steps of a factor of the square root
 //   of 2. Canvas and WebGL scenes that size themselves by devicePixelRatio,
@@ -111,10 +111,10 @@
 
   // ------------------------------------------------------------ resolution
   const LOWEST = -4 // a quarter of the scale it may reach
-  // About the pixels of a 1440p screen on AC, and 1080p on battery or
+  // About the pixels of a 1080p screen on AC, and 900p on battery or
   // power-saver: more than that costs power and shows little on a background.
-  const PIXEL_BUDGET_AC = 2560 * 1440
-  const PIXEL_BUDGET_LOW = 1920 * 1080
+  const PIXEL_BUDGET_AC = 1920 * 1080
+  const PIXEL_BUDGET_LOW = 1600 * 900
   let hostPixelBudget = config.pixelBudget > 0 ? config.pixelBudget : 0
   const pixelBudget = () => {
     const powerCap = onBattery || powerSaver ? PIXEL_BUDGET_LOW : PIXEL_BUDGET_AC

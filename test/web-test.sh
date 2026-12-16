@@ -263,12 +263,17 @@ class MockRGBA:
     def parse(self, c): self.color = c; return True
 
 class MockView:
-    def __init__(self, **_): self.bg = None
+    def __init__(self, **_):
+        self.bg = None
+        self.hidden = 0
+        self.shown = 0
     def set_is_muted(self, *_): pass
     def set_background_color(self, rgba): self.bg = rgba.color
     def connect(self, *_): pass
     def load_uri(self, *_): pass
     def evaluate_javascript(self, *_): pass
+    def hide(self): self.hidden += 1
+    def show(self): self.shown += 1
 
 class MockWindow:
     def __init__(self, **_):
@@ -326,8 +331,12 @@ repo.WebKit2.Settings = lambda **kw: kw
 repo.WebKit2.WebView = MockView
 
 def load_host(mem_mb=None, extra_env=None):
-    for key in ('JSC_forceRAMSize', 'MALLOC_TRIM_THRESHOLD_', 'OMARCHY_AMBIENT_TEST_MEM_MB',
-                'OMARCHY_AMBIENT_SETTING_FPS', 'OMARCHY_AMBIENT_SETTING_REST_FPS', 'OMARCHY_AMBIENT_SETTING_URL'):
+    for key in ('JSC_forceRAMSize', 'JSC_useJIT', 'JSC_jitMemoryReservationSize',
+                'JSC_useFTLJIT', 'JSC_useDFGJIT', 'JSC_useConcurrentJIT', 'JSC_useDOMJIT', 'JSC_useRegExpJIT',
+                'MALLOC_TRIM_THRESHOLD_', 'OMARCHY_AMBIENT_TEST_MEM_MB',
+                'OMARCHY_AMBIENT_SETTING_FPS', 'OMARCHY_AMBIENT_SETTING_REST_FPS',
+                'OMARCHY_AMBIENT_SETTING_URL', 'OMARCHY_AMBIENT_SETTING_JIT',
+                'OMARCHY_AMBIENT_FORCE_NO_JIT', 'OMARCHY_AMBIENT_PLATFORM_PROFILE'):
         os.environ.pop(key, None)
     if mem_mb is not None:
         os.environ['OMARCHY_AMBIENT_TEST_MEM_MB'] = str(mem_mb)
@@ -349,8 +358,8 @@ say('<= 2560 MiB sets JSC_forceRAMSize=32MB and MALLOC_TRIM_THRESHOLD_=64KB',
     os.environ.get('JSC_forceRAMSize') == '33554432' and os.environ.get('MALLOC_TRIM_THRESHOLD_') == '65536')
 say('<= 2560 MiB selects AUTO_AC_FPS=20 and PIXEL_BUDGET_LOW (720p)',
     h_2g.AUTO_AC_FPS == 20 and s_2g.effective_fps() == 20 and s_2g.pixel_budget() == 1280 * 720)
-say('<= 2560 MiB sets WebProcess=96MB, NetworkProcess=24MB, conservative=0.35, strict=0.60, poll=5s',
-    recorded['web_pressure'].limit == 96 and recorded['net_pressure'].limit == 24
+say('<= 2560 MiB sets WebProcess=96MB, local NetworkProcess=10MB, conservative=0.35, strict=0.60, poll=5s',
+    recorded['web_pressure'].limit == 96 and recorded['net_pressure'].limit == 10
     and recorded['web_pressure'].conservative == 0.35 and recorded['web_pressure'].strict == 0.60
     and recorded['web_pressure'].poll == 5.0)
 
@@ -360,32 +369,38 @@ say('explicit user fps= overrides low-RAM AUTO_AC_FPS ceiling', s_2g_override.ef
 
 h_4g = load_host(4096)
 s_4g = h_4g.Scene(None)
-say('<= 4096 MiB selects AUTO_AC_FPS=24, PIXEL_BUDGET_LOW (720p), WebProcess=112MB, NetworkProcess=24MB',
+say('<= 4096 MiB selects AUTO_AC_FPS=24, PIXEL_BUDGET_LOW (720p), WebProcess=112MB, local NetworkProcess=10MB',
     h_4g.AUTO_AC_FPS == 24 and s_4g.effective_fps() == 24 and s_4g.pixel_budget() == 1280 * 720
-    and recorded['web_pressure'].limit == 112 and recorded['net_pressure'].limit == 24
+    and recorded['web_pressure'].limit == 112 and recorded['net_pressure'].limit == 10
     and recorded['web_pressure'].conservative == 0.35 and recorded['web_pressure'].strict == 0.60
     and recorded['web_pressure'].poll == 5.0)
 
 h_4g_url = load_host(4096, {'OMARCHY_AMBIENT_SETTING_URL': 'https://example.com'})
-say('remote URL scene skips MALLOC_TRIM_THRESHOLD_ when Malloc=1 path does not apply',
-    os.environ.get('JSC_forceRAMSize') == '33554432' and 'MALLOC_TRIM_THRESHOLD_' not in os.environ)
+s_4g_url = h_4g_url.Scene(None)
+say('remote URL scene skips MALLOC_TRIM_THRESHOLD_ and keeps 24MB NetworkProcess limit',
+    os.environ.get('JSC_forceRAMSize') == '33554432' and 'MALLOC_TRIM_THRESHOLD_' not in os.environ
+    and recorded['net_pressure'].limit == 24)
 
 h_8g = load_host(8192)
 s_8g = h_8g.Scene(None)
-say('<= 8192 MiB (mid_ram) caps pixel budget to 1080p and WebProcess memory limit to 128MB',
+say('<= 8192 MiB (mid_ram) caps pixel budget to 900p, WebProcess=128MB, and local NetworkProcess=10MB',
     h_8g.MID_RAM is True and h_8g.LOW_RAM is False
-    and h_8g.AUTO_AC_FPS == 60 and s_8g.effective_fps() == 60 and s_8g.pixel_budget() == 1920 * 1080
-    and recorded['web_pressure'].limit == 128 and recorded['net_pressure'].limit == 32)
+    and h_8g.AUTO_AC_FPS == 60 and s_8g.effective_fps() == 60 and s_8g.pixel_budget() == 1600 * 900
+    and recorded['web_pressure'].limit == 128 and recorded['net_pressure'].limit == 10)
 
 h_16g = load_host(16384)
 s_16g = h_16g.Scene(None)
-say('> 8192 MiB keeps JSC=64MB, no MALLOC_TRIM_THRESHOLD_, AUTO_AC_FPS=60, PIXEL_BUDGET_HIGH (1440p)',
+say('> 8192 MiB keeps JSC=64MB, no MALLOC_TRIM_THRESHOLD_, AUTO_AC_FPS=60, PIXEL_BUDGET_HIGH (1080p)',
     os.environ.get('JSC_forceRAMSize') == '67108864' and 'MALLOC_TRIM_THRESHOLD_' not in os.environ
-    and h_16g.AUTO_AC_FPS == 60 and s_16g.effective_fps() == 60 and s_16g.pixel_budget() == 2560 * 1440)
-say('> 8192 MiB keeps WebProcess=192MB, NetworkProcess=48MB, conservative=0.5, strict=0.75, poll=15s',
-    recorded['web_pressure'].limit == 192 and recorded['net_pressure'].limit == 48
+    and h_16g.AUTO_AC_FPS == 60 and s_16g.effective_fps() == 60 and s_16g.pixel_budget() == 1920 * 1080)
+say('> 8192 MiB keeps WebProcess=192MB, local NetworkProcess=10MB, conservative=0.5, strict=0.75, poll=15s',
+    recorded['web_pressure'].limit == 192 and recorded['net_pressure'].limit == 10
     and recorded['web_pressure'].conservative == 0.5 and recorded['web_pressure'].strict == 0.75
     and recorded['web_pressure'].poll == 15.0)
+h_16g_url = load_host(16384, {'OMARCHY_AMBIENT_SETTING_URL': 'https://example.com'})
+_ = h_16g_url.Scene(None)
+say('remote URL scene on > 8192 MiB keeps 48MB NetworkProcess limit',
+    recorded['net_pressure'].limit == 48)
 say('normal background sets app_paintable(True) with opaque visual and theme background',
     s_16g.window.app_paintable is True and s_16g.window.visual is None and s_16g.view.bg == '#000000')
 
@@ -415,10 +430,90 @@ h_norest = load_host(16384, {'OMARCHY_AMBIENT_SETTING_REST_FPS': '0'})
 s_norest = h_norest.Scene(None)
 say('rest_fps=0 disables idle rest cleanly in config', s_norest.config()['restFps'] == 0)
 
+# Bounded Baseline-JIT (4 MiB) on > 2560 MiB local non-Wasm jit=0 vs strict JSC_useJIT=0 on <= 2560 MiB / FORCE_NO_JIT / URL
+_ = load_host(2560, {'OMARCHY_AMBIENT_SETTING_JIT': '0'})
+say('jit=0 on <= 2560 MiB keeps strict JSC_useJIT=0 without JIT reservation',
+    os.environ.get('JSC_useJIT') == '0' and 'JSC_jitMemoryReservationSize' not in os.environ)
+
+_ = load_host(4096, {'OMARCHY_AMBIENT_SETTING_JIT': '0'})
+say('jit=0 on > 2560 MiB local non-Wasm uses bounded 4 MiB Baseline-JIT with upper JITs disabled',
+    'JSC_useJIT' not in os.environ
+    and os.environ.get('JSC_jitMemoryReservationSize') == '4194304'
+    and os.environ.get('JSC_useFTLJIT') == '0'
+    and os.environ.get('JSC_useDFGJIT') == '0'
+    and os.environ.get('JSC_useConcurrentJIT') == '0'
+    and os.environ.get('JSC_useDOMJIT') == '0'
+    and os.environ.get('JSC_useRegExpJIT') == '0')
+
+_ = load_host(16384, {'OMARCHY_AMBIENT_SETTING_JIT': '0', 'OMARCHY_AMBIENT_FORCE_NO_JIT': '1'})
+say('OMARCHY_AMBIENT_FORCE_NO_JIT=1 forces strict JSC_useJIT=0 even on > 2560 MiB',
+    os.environ.get('JSC_useJIT') == '0' and 'JSC_jitMemoryReservationSize' not in os.environ)
+
+_ = load_host(16384, {'OMARCHY_AMBIENT_SETTING_JIT': '0', 'OMARCHY_AMBIENT_SETTING_URL': 'https://example.com'})
+say('jit=0 on remote URL scene keeps strict JSC_useJIT=0',
+    os.environ.get('JSC_useJIT') == '0' and 'JSC_jitMemoryReservationSize' not in os.environ)
+
+# gc.collect() + malloc_trim(0) on ready & occluded + 1.0s debounced view.hide() / immediate view.show()
+h_diet = load_host(16384)
+trim_calls = {'gc': 0, 'trim': 0}
+orig_gc_collect = h_diet.gc.collect
+h_diet.gc.collect = lambda *a: (trim_calls.__setitem__('gc', trim_calls['gc'] + 1), orig_gc_collect(*a))[1]
+h_diet._LIBC = SimpleNamespace(malloc_trim=lambda _: trim_calls.__setitem__('trim', trim_calls['trim'] + 1))
+
+s_diet = h_diet.Scene(None)
+s_diet.message(None, SimpleNamespace(get_js_value=lambda: SimpleNamespace(to_string=lambda: '{"ready":true}')))
+trimmed_on_ready = (trim_calls['gc'] == 1 and trim_calls['trim'] == 1)
+
+# Brief occlusion (< 1.0s) trims immediately, schedules 1000ms hide timer, and cancels cleanly if visible returns early
+s_diet._apply_ambient_state({'cursor_over_window': False, 'occluded': True, 'visible': 0.0})
+trimmed_on_occlude = (trim_calls['gc'] == 2 and trim_calls['trim'] == 2)
+hide_tid = s_diet._occluded_hide_timer
+debounced_pending = (hide_tid in show_timers and show_timers[hide_tid][0] == 1000
+                     and s_diet.view.hidden == 0 and s_diet.window.app_paintable is True)
+s_diet._apply_ambient_state({'cursor_over_window': False, 'occluded': False, 'visible': 100.0})
+cancelled_before_1s = (s_diet._occluded_hide_timer == 0 and hide_tid not in show_timers and s_diet.view.hidden == 0)
+
+# Sustained occlusion (>= 1.0s) hides view while keeping window themed, and visible immediately re-shows view
+s_diet._apply_ambient_state({'cursor_over_window': False, 'occluded': True, 'visible': 0.0})
+hide_tid2 = s_diet._occluded_hide_timer
+_, hide_cb = show_timers.pop(hide_tid2)
+hide_ret = hide_cb()
+hidden_after_1s = (hide_ret is False and s_diet.view.hidden == 1 and s_diet._view_hidden is True
+                   and s_diet.window.app_paintable is False and trim_calls['trim'] == 4)
+s_diet._apply_ambient_state({'cursor_over_window': False, 'occluded': False, 'visible': 100.0})
+shown_immediately = (s_diet.view.shown == 1 and s_diet._view_hidden is False and s_diet.window.app_paintable is True)
+say('gc.collect()+malloc_trim(0) run on ready/occluded and 1.0s debounced view.hide()/immediate view.show() work',
+    trimmed_on_ready and trimmed_on_occlude and debounced_pending and cancelled_before_1s
+    and hidden_after_1s and shown_immediately)
+
+# Direct /sys/firmware/acpi/platform_profile read preferred over Gio.DBusProxy
+prof_file = os.path.join(os.path.dirname(meminfo_3g), 'platform_profile')
+with open(prof_file, 'w') as f:
+    f.write('low-power\n')
+dbus_calls = 0
+def forbidden_bus_get(*_):
+    global dbus_calls
+    dbus_calls += 1
+    raise RuntimeError('DBus should not be queried when platform_profile sysfs exists')
+repo.Gio.bus_get_sync = forbidden_bus_get
+h_prof = load_host(16384, {'OMARCHY_AMBIENT_PLATFORM_PROFILE': prof_file})
+s_prof = h_prof.Scene(None)
+sysfs_low_power_ok = (dbus_calls == 0 and s_prof._sysfs_platform_profile is True
+                      and s_prof.power_profiles is None and s_prof.power_saver is True
+                      and s_prof.effective_fps() == 15 and s_prof.pixel_budget() == 1600 * 900)
+with open(prof_file, 'w') as f:
+    f.write('balanced\n')
+s_prof._refresh_sysfs_platform_profile()
+sysfs_balanced_ok = (dbus_calls == 0 and s_prof.power_saver is False
+                     and s_prof.effective_fps() == 60 and s_prof.pixel_budget() == 1920 * 1080)
+del repo.Gio.bus_get_sync
+say('sysfs platform_profile is read directly without spawning Gio.DBusProxy and updates live',
+    sysfs_low_power_ok and sysfs_balanced_ok)
+
 sys.exit(1 if failures else 0)
 EOF
 cat "$scratch/host-ram.out"
-[[ $(grep -c '^ok' "$scratch/host-ram.out") == 14 ]] || failures=$((failures + 1))
+[[ $(grep -c '^ok' "$scratch/host-ram.out") == 21 ]] || failures=$((failures + 1))
 
 # ------------------------------------------------------------ adaptive CPU/GPU governor & bmalloc pressure
 PYTHONPATH=$scratch/gi OMARCHY_AMBIENT_SOURCE=governor-test OMARCHY_AMBIENT_SOURCE_DIR=$scratch/scene XDG_CACHE_HOME=$scratch/cache \
@@ -655,7 +750,7 @@ if h_auto.LEARNED.exists():
 s_auto = h_auto.Scene(None)
 s_auto._gpu_meter.prime(0.0)
 s_auto._cpu_meter.prime(0.0)
-armed_at_boot = s_auto._governor_timer != 0 and s_auto.effective_fps() == 60 and s_auto.pixel_budget() == 2560 * 1440
+armed_at_boot = s_auto._governor_timer != 0 and s_auto.effective_fps() == 60 and s_auto.pixel_budget() == 1920 * 1080
 
 # Disarms on resting (cursor_over_window) and paused (occluded), re-arms when active
 s_auto._apply_ambient_state({'cursor_over_window': True, 'occluded': False, 'visible': 100.0})
@@ -694,9 +789,9 @@ persisted = h_auto.read_learned('auto').get('fps')
 
 s_recalled = h_auto.Scene(None)
 say('over 30% GPU / 35% CPU steps 60->40->30->24, couples <=24fps to 720p, and persists learned fps',
-    (fps_after_1, budget_after_1) == (40, 2560 * 1440)
+    (fps_after_1, budget_after_1) == (40, 1920 * 1080)
     and persisted_after_single_gpu_spike is None
-    and (fps_after_2, budget_after_2) == (30, 2560 * 1440)
+    and (fps_after_2, budget_after_2) == (30, 1920 * 1080)
     and (fps_after_3, budget_after_3) == (24, 1280 * 720)
     and persisted == 24
     and s_recalled.effective_fps() == 24 and s_recalled.pixel_budget() == 1280 * 720,
