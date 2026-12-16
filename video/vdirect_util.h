@@ -888,4 +888,24 @@ static inline bool om_vd_caps_flag(const char* reply, const char* key) {
     return false;
 }
 
+// Logical dimensions passed to linux-dmabuf for a decoded NV12/P010 surface.
+// Macroblock-aligned allocations (e.g. 1920x1080 coded as 1920x1088) carry
+// zero-filled padding rows (Y=0, U=0, V=0 -> green) past the visible bottom
+// edge. When there is no top/left crop, importing the visible even-rounded
+// size makes GL_CLAMP_TO_EDGE clamp inside valid pixels instead of blending
+// row 1079 with the green padding row 1080 under GL_LINEAR filtering.
+static inline void om_vd_dmabuf_dims(int coded_w, int coded_h, OmVdRect visible, int* out_w, int* out_h) {
+    int w = coded_w;
+    int h = coded_h;
+    if (coded_w > 0 && coded_h > 0 && visible.x <= 0.0 && visible.y <= 0.0 &&
+        visible.w >= 2.0 && visible.h >= 2.0) {
+        int vw = ((int)visible.w + 1) & ~1;
+        int vh = ((int)visible.h + 1) & ~1;
+        if (vw > 0 && vw <= coded_w) w = vw;
+        if (vh > 0 && vh <= coded_h) h = vh;
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
 #endif // OMARCHY_AMBIENT_VDIRECT_UTIL_H

@@ -395,6 +395,21 @@ int main(void) {
     // (and scales) into 1080p surfaces; a video smaller than the output keeps its size.
     om_vd_vpp_target_size(3840, 2160, 1920, 1080, &dw, &dh);
     assert(dw == 1920 && dh == 1080);
+
+    // NV12/P010 dmabuf logical dimensions: trim macroblock padding (1088 -> 1080)
+    // when top/left crop is zero so GL_CLAMP_TO_EDGE never samples green padding rows.
+    int bw = 0, bh = 0;
+    om_vd_dmabuf_dims(1920, 1088, (OmVdRect){ 0, 0, 1920, 1080 }, &bw, &bh);
+    assert(bw == 1920 && bh == 1080);
+    // Odd visible dimensions round up to even (4:2:0 invariant), clamped to coded size.
+    om_vd_dmabuf_dims(1920, 1088, (OmVdRect){ 0, 0, 1919, 1079 }, &bw, &bh);
+    assert(bw == 1920 && bh == 1080);
+    // Non-zero top/left crop preserves coded dimensions for wp_viewport source cropping.
+    om_vd_dmabuf_dims(1920, 1088, (OmVdRect){ 8, 4, 1904, 1072 }, &bw, &bh);
+    assert(bw == 1920 && bh == 1088);
+    // Exact-size surfaces pass through unchanged.
+    om_vd_dmabuf_dims(3840, 2160, (OmVdRect){ 0, 0, 3840, 2160 }, &bw, &bh);
+    assert(bw == 3840 && bh == 2160);
     om_vd_vpp_target_size(3840, 2720, 1920, 1080, &dw, &dh);
     assert(dw == 1920 && dh == 1360);  // cover: the wider axis keeps 1:1
     om_vd_vpp_target_size(1280, 720, 1920, 1080, &dw, &dh);

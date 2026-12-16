@@ -2510,9 +2510,11 @@ static int present_frame(App* app, AVFrame* f) {
                          (unsigned)sid);
                 return -1;
             }
-            struct wl_buffer* buf = desc_to_buffer(app, &d, (int)d.width, (int)d.height, 0, NULL, NULL);
-            if ((int)d.width > app->coded_w) app->coded_w = (int)d.width;
-            if ((int)d.height > app->coded_h) app->coded_h = (int)d.height;
+            int bw = (int)d.width, bh = (int)d.height;
+            om_vd_dmabuf_dims((int)d.width, (int)d.height, content, &bw, &bh);
+            struct wl_buffer* buf = desc_to_buffer(app, &d, bw, bh, 0, NULL, NULL);
+            if (bw > app->coded_w) app->coded_w = bw;
+            if (bh > app->coded_h) app->coded_h = bh;
             close_desc(&d);
             if (!buf) return -1;
             e = om_vd_cache_add(&app->cache, sid, buf);
@@ -3664,9 +3666,11 @@ static const char* prime_first_frame(App* app, bool vpp_ok) {
         VADRMPRIMESurfaceDescriptor d;
         struct wl_buffer* buf = NULL;
         if (export_surface(app, sid, &d, NULL)) {
-            buf = desc_to_buffer(app, &d, (int)d.width, (int)d.height, 0, NULL, NULL);
-            app->coded_w = (int)d.width;
-            app->coded_h = (int)d.height;
+            int bw = (int)d.width, bh = (int)d.height;
+            om_vd_dmabuf_dims((int)d.width, (int)d.height, vis, &bw, &bh);
+            buf = desc_to_buffer(app, &d, bw, bh, 0, NULL, NULL);
+            app->coded_w = bw;
+            app->coded_h = bh;
             close_desc(&d);
         }
         if (buf) {
