@@ -27,6 +27,7 @@ if [[ -d $root/sources ]]; then
   dismiss_helper=$root/build/omarchy-ambient-dismiss
   web_host=$root/web/host.py
   svg_host=$root/build/omarchy-ambient-svg
+  gl_host=$root/build/omarchy-ambient-gl
   video_host=$root/build/omarchy-ambient-video
   vdirect_host=$root/build/omarchy-ambient-vdirect
 else
@@ -35,6 +36,7 @@ else
   dismiss_helper=$root/lib/omarchy-ambient/omarchy-ambient-dismiss
   web_host=$root/lib/omarchy-ambient/web/host.py
   svg_host=$root/lib/omarchy-ambient/svg/omarchy-ambient-svg
+  gl_host=$root/lib/omarchy-ambient/gl/omarchy-ambient-gl
   video_host=$root/lib/omarchy-ambient/video/omarchy-ambient-video
   vdirect_host=$root/lib/omarchy-ambient/video/omarchy-ambient-vdirect
 fi
@@ -79,6 +81,14 @@ VIDEO_CHOICE_FILE=$RUN_DIR/video-choice
 # INTRO_UNIT), so a newer switch preempts it cleanly.
 INTRO_PID_FILE=$RUN_DIR/intro.pid
 INTRO_UNIT=omarchy-ambient-intro
+# The compositor session Omarchy's omarchy-theme-bg-boot-intro last answered
+# for. While Ambient replaces OWE it is written here (session_intro_consume),
+# so that script never waits five seconds for an owed that will not start.
+BOOT_INTRO_MARKER=$STATE_DIR/background-intro.session-id
+BOOT_INTRO_LOCK=$STATE_DIR/background-intro.lock
+# The compositor session whose login Ambient already answered for (its theme
+# intro played, or there was none to play): once per session.
+LOGIN_INTRO_MARKER=$STATE_DIR/ambient-login-intro.session-id
 # While Ambient is enabled it replaces OWE (owed.service) for good: the marker
 # holds what owed was before (enabled or active), a drop-in keeps systemd from
 # starting owed while the marker exists, and a path unit routes video
@@ -232,6 +242,64 @@ svg_bin() {
     [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
   done
   return 1
+}
+
+# Locates omarchy-ambient-gl, the native GLES 3.0 renderer of the scenes in
+# GL_SCENES (no WebKit).
+gl_bin() {
+  if [[ -n ${OMARCHY_AMBIENT_GL_BIN+x} ]]; then
+    [[ -n $OMARCHY_AMBIENT_GL_BIN && -x $OMARCHY_AMBIENT_GL_BIN ]] && echo "$OMARCHY_AMBIENT_GL_BIN" && return 0
+    return 1
+  fi
+  local candidate
+  for candidate in ${OMARCHY_AMBIENT_LIB:+"$OMARCHY_AMBIENT_LIB/gl/omarchy-ambient-gl"} "$gl_host" \
+    "$HOME/.local/lib/omarchy-ambient/gl/omarchy-ambient-gl" /usr/lib/omarchy-ambient/gl/omarchy-ambient-gl \
+    /usr/local/lib/omarchy-ambient/gl/omarchy-ambient-gl "$root/build/omarchy-ambient-gl"; do
+    [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
+  done
+  return 1
+}
+
+# The bundled Three.js scenes omarchy-ambient-gl draws natively. Their
+# index.html and scene.js stay as the WebKit fallback.
+GL_SCENES=" crystal-drift signal-field "
+
+# gl_scene <id> <dir>: the scene is one omarchy-ambient-gl draws, and it can
+# here. Not with OMARCHY_AMBIENT_FORCE_WEB=1 or engine=web, not for a source
+# of the same name the user put in place of the bundled one (the renderer
+# draws the bundled scene, not their page), and not when the renderer is
+# missing or fails its own headless check (a shared library it lacks, say):
+# WebKit draws the scene then.
+gl_scene() {
+  local id=$1 dir=$2 page engine bin
+  [[ $GL_SCENES == *" $id "* ]] || return 1
+  [[ ${OMARCHY_AMBIENT_FORCE_WEB:-0} != 1 ]] || return 1
+  [[ $dir -ef $builtin_sources/$id ]] || return 1
+  engine=$(setting "$id" "$dir" engine)
+  [[ ${engine,,} != web ]] || return 1
+  [[ -z $(setting "$id" "$dir" url) ]] || return 1
+  page=$(scene_page "$id" "$dir")
+  [[ ${page,,} == *.html && -f $dir/$page ]] || return 1
+  bin=$(gl_bin) || return 1
+  "$bin" --check --scene "$id" >/dev/null 2>&1
+}
+
+# gl_command <id> <dir> <output> [preview-rect [skew]]: fills gl_run with the
+# renderer's command line. The scene's settings reach it as
+# OMARCHY_AMBIENT_SETTING_* (export_source_env).
+gl_command() {
+  local id=$1 dir=$2 output=$3 rect=${4:-} skew=${5:-0} bin fps
+  bin=$(gl_bin) || return 1
+  fps=$(setting "$id" "$dir" fps auto)
+  [[ $fps == auto || ($fps =~ ^[0-9]+$ && fps -ge 1 && fps -le 240) ]] || fps=auto
+  gl_run=("$bin" --scene "$id")
+  [[ -z $output ]] || gl_run+=(--output "$output")
+  gl_run+=(--layer "${OMARCHY_AMBIENT_LAYER:-bottom}" --namespace "${OMARCHY_AMBIENT_NAMESPACE:-omarchy-ambient-$id}" --fps "$fps")
+  if [[ -n $rect ]]; then
+    gl_run+=(--preview "$skew" --preview-rect "$rect")
+  else
+    gl_run+=(--fade-in "${OMARCHY_AMBIENT_FADE_MS:-300}")
+  fi
 }
 
 # Locates the native Wayland/EGL video renderer binary (libmpv).
@@ -454,14 +522,19 @@ set_always_animate() {
   esac
 }
 
-# Classifies a scene source as "svg" (native omarchy-ambient-svg) or "web"
-# (WebKitGTK), or returns nothing for sources with their own run script.
+# Classifies a scene source as "svg" (native omarchy-ambient-svg), "gl"
+# (native omarchy-ambient-gl) or "web" (WebKitGTK), or returns nothing for
+# sources with their own run script.
 # Only runs at start/run/preview/check, never during list.
 scene_engine() {
   local id=$1 dir=$2 page engine bin
   web_source "$id" "$dir" || return 1
   if [[ -n $(setting "$id" "$dir" url) ]]; then
     echo web
+    return 0
+  fi
+  if gl_scene "$id" "$dir"; then
+    echo gl
     return 0
   fi
   page=$(scene_page "$id" "$dir")
@@ -752,6 +825,19 @@ load_hyprland_plugin() {
   hyprctl plugin load "$HYPRLAND_PLUGIN" &>/dev/null && compositor_view >/dev/null
 }
 
+# Why an installed plugin is not loaded: it was built for a Hyprland other
+# than the one running (an upgrade of Hyprland without a rebuild of
+# omarchy-hyprland-ambient), so every background is back on the hyprctl
+# fallback. Prints the reason, with both commits; fails when that is not it.
+hyprland_plugin_mismatch() {
+  local built= running
+  [[ -r $HYPRLAND_PLUGIN ]] || return 1
+  read -r built 2>/dev/null <"${HYPRLAND_PLUGIN%/*}/hyprland-commit" || true
+  running=$(hyprctl version -j 2>/dev/null | jq -r '.commit // empty' 2>/dev/null)
+  [[ -n $built && -n $running && $built != "$running" ]] || return 1
+  echo "skipped (ambient.so was built for Hyprland ${built:0:12}, this session runs ${running:0:12}: rebuild omarchy-hyprland-ambient, or log in again after a Hyprland upgrade)"
+}
+
 # Populates ambient_state[OUT]=STATE from `hyprctl ambient` so the supervisor
 # can answer visibility queries from socket2 `ambient>>` events with zero forks.
 sync_ambient_state() {
@@ -971,7 +1057,7 @@ targets() {
 }
 
 launch() {
-  local output=$1 width= height= scale= refresh= work run svg_exec
+  local output=$1 width= height= scale= refresh= work run svg_exec gl_run=()
 
   if [[ $output != '*' ]]; then
     read -r width height scale refresh < <(hyprctl -j monitors | jq -r --arg output "$output" '.[] | select(.name == $output) | "\(.width) \(.height) \(.scale) \(.refreshRate // "")"')
@@ -989,6 +1075,12 @@ launch() {
       OMARCHY_AMBIENT_OUTPUT=${output#\*} OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
       OMARCHY_AMBIENT_SCALE=$scale OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_RUNTIME=$work OMARCHY_AMBIENT_CHOICE=$choice \
       setsid "${run[@]}" </dev/null 8>&- &
+  elif [[ ${scene_kind:-} == gl ]] && gl_command "$id" "$dir" "${output#\*}"; then
+    OMARCHY_AMBIENT_FPS=$(setting "$id" "$dir" fps auto) \
+      OMARCHY_AMBIENT_FADE_MS=${OMARCHY_AMBIENT_FADE_MS:-300} \
+      OMARCHY_AMBIENT_OUTPUT=${output#\*} OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
+      OMARCHY_AMBIENT_SCALE=$scale OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_RUNTIME=$work OMARCHY_AMBIENT_CHOICE=$choice \
+      setsid "${gl_run[@]}" </dev/null 8>&- &
   else
     run=("$dir/run")
     web_source "$id" "$dir" && run=("$self" web)
@@ -1609,11 +1701,74 @@ set_background_media() {
   theme_bg_set "$target"
 }
 
+# The compositor session this runs in: what Omarchy's shell and its
+# omarchy-theme-bg-boot-intro call it. A unit started before the session's
+# environment reached systemd finds the one Hyprland running instead.
+session_id() {
+  local id=${OMARCHY_SESSION_ID:-${HYPRLAND_INSTANCE_SIGNATURE:-}} dirs
+  if [[ -z $id ]]; then
+    dirs=("${XDG_RUNTIME_DIR:-/run/user/$UID}"/hypr/*/.socket.sock)
+    [[ ${#dirs[@]} -eq 1 && -S ${dirs[0]} ]] && id=${dirs[0]%/.socket.sock} && id=${id##*/}
+  fi
+  [[ -n $id ]] && echo "$id"
+}
+
+# write_session_marker <file>: records this session in the file, whole (a
+# staged rename: the shell reads Omarchy's marker as it starts). Fails when
+# it already names this session, or there is no session to name. The lock is
+# the one omarchy-theme-bg-boot-intro holds for the same check, so the two
+# never answer for one login both.
+write_session_marker() {
+  local marker=$1 id rc=0
+  id=$(session_id) || return 1
+  mkdir -p "$STATE_DIR"
+  (
+    flock -w 5 6 2>/dev/null || true
+    [[ -f $marker && $(<"$marker") == "$id" ]] && exit 1
+    printf '%s\n' "$id" >"$marker.ambient-staged" && mv -f "$marker.ambient-staged" "$marker"
+  ) 6>"$BOOT_INTRO_LOCK" || rc=$?
+  return "$rc"
+}
+
+# While Ambient replaces OWE, Omarchy's boot intro has nobody to play it:
+# omarchy-theme-bg-boot-intro would poll `owe status` for five seconds, with
+# the shell's startup cover up, before giving in. With the session in its
+# marker it ends at once, and the shell starts as it does after a restart.
+session_intro_consume() {
+  [[ -f $OWE_TAKEOVER_MARKER ]] || return 0
+  write_session_marker "$BOOT_INTRO_MARKER" || true
+}
+
+# What a login brings back: the saved live background, and, while Ambient
+# replaces OWE, the theme intro of the current still, once per session, as
+# owed would have played it. A still whose loop is what was saved gets intro
+# and loop from one vdirect (gapless); a still with an intro and no loop gets
+# the intro alone, ending on the still. Nothing plays over a live scene or a
+# video the user picked, for a loop the user stopped, or with intros or
+# animations off.
 restore_background() {
-  local id choice
+  local id= choice= first_login=false target= intro= loop= vbin
+  if [[ -f $OWE_TAKEOVER_MARKER ]]; then
+    session_intro_consume
+    write_session_marker "$LOGIN_INTRO_MARKER" && first_login=true
+  fi
   systemctl --user -q is-active "$UNIT" && return 0
-  id=$(background_selected) || return 0
-  choice=$(background_choice)
+  id=$(background_selected) || id=
+  [[ -z $id ]] || choice=$(background_choice)
+  if $first_login && target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) &&
+    [[ -f $target ]] && ! is_video_path "$target" && intro=$(find_theme_intro "$target") &&
+    vbin=$(video_play_bin 2>/dev/null) && hypr_animations_enabled; then
+    loop=$(find_theme_loop "$target" || true)
+    if [[ -z $id && -z $loop ]]; then
+      set_background_media "$target"
+      return 0
+    elif [[ $id == video && -n $loop && $choice == "$loop" && $vbin != "$(video_bin 2>/dev/null)" ]]; then
+      load_hyprland_plugin >/dev/null 2>&1 || true
+      start_unit video "$loop" "" "$intro"
+      return
+    fi
+  fi
+  [[ -n $id ]] || return 0
   start_unit "$id" "$choice"
 }
 
@@ -1783,6 +1938,10 @@ owe_takeover() {
       printf '%s\n' "$cur_t|$cur_s" >"$BG_LINK_SIG"
     fi
   fi
+  # This session's login is behind it: nothing waits for owed's intro after
+  # a shell restart, and enabling Ambient plays no login intro.
+  session_intro_consume
+  write_session_marker "$LOGIN_INTRO_MARKER" || true
   write_if_changed "$OWE_DROPIN" "$(owe_dropin_content)" && changed=true
   write_if_changed "$BG_WATCH_PATH" "$(bg_watch_path_content)" && changed=true
   write_if_changed "$BG_WATCH_SERVICE" "$(bg_watch_service_content)" && changed=true
@@ -1826,7 +1985,7 @@ owe_restore() {
   # owed and a live background of Ambient's never run side by side.
   systemctl --user stop "$UNIT" >/dev/null 2>&1
   read -r prior 2>/dev/null <"$OWE_TAKEOVER_MARKER"
-  rm -f "$OWE_TAKEOVER_MARKER" "$OWE_STOPPED"
+  rm -f "$OWE_TAKEOVER_MARKER" "$OWE_STOPPED" "$LOGIN_INTRO_MARKER"
   systemctl --user daemon-reload >/dev/null 2>&1
   if [[ $prior == enabled ]] && ! owe_is_enabled; then
     systemctl --user enable --now "$OWE_SERVICE" >/dev/null 2>&1
@@ -2050,25 +2209,28 @@ status_id() {
 }
 
 # status --verbose, for people: what runs and what draws it, who answers for
-# what shows (the compositor plugin, or hyprctl as the fallback), what the
-# battery does to it, and each output with its program. The plain status
+# what shows (the compositor plugin, or hyprctl as the fallback; and a
+# plugin= line when the installed plugin is skipped because it was built for
+# another Hyprland), what the battery does to it, and each output with its
+# program. The plain status
 # stays one line, which the selector reads.
 status_verbose() {
-  local id= choice= dir engine=run compositor=fallback view shown main pid out st percent state on_battery=no
+  local id= choice= dir engine=run compositor=fallback view shown main pid out st percent state on_battery=no skipped=
   local -A programs=()
 
   if systemctl --user -q is-active "$UNIT" && [[ -f $LIVE_FILE ]]; then
     read -r id choice <"$LIVE_FILE"
   fi
   view=$(compositor_view) && compositor=plugin
+  [[ $compositor == plugin ]] || ! skipped=$(hyprland_plugin_mismatch) || skipped="plugin=$skipped"$'\n'
   if [[ -z $id ]] || ! dir=$(source_dir "$id"); then
-    printf 'source=%s\ncompositor=%s\nbattery_mode=%s\n' "${id:-none}" "$compositor" "$(battery_choice || echo 20fps)"
+    printf 'source=%s\ncompositor=%s\n%sbattery_mode=%s\n' "${id:-none}" "$compositor" "$skipped" "$(battery_choice || echo 20fps)"
     return
   fi
   web_source "$id" "$dir" && engine=$(scene_engine "$id" "$dir")
   on_battery && on_battery=yes
-  printf 'source=%s\nchoice=%s\nengine=%s\ncompositor=%s\nbattery_mode=%s\non_battery=%s\n' \
-    "$id" "$choice" "$engine" "$compositor" "$(battery_mode "$id" "$dir")" "$on_battery"
+  printf 'source=%s\nchoice=%s\nengine=%s\ncompositor=%s\n%sbattery_mode=%s\non_battery=%s\n' \
+    "$id" "$choice" "$engine" "$compositor" "$skipped" "$(battery_mode "$id" "$dir")" "$on_battery"
 
   # The supervisor's programs, by the output each was started for.
   main=$(systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null)
@@ -2612,7 +2774,12 @@ case $1 in
     shift
     [[ -r $web_host ]] || fail "The HTML scene host is not installed with this omarchy-ambient"
     [[ -r $layer_lib ]] || fail "The layer library is not built; run make in $root"
-    LD_PRELOAD="$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}" OMARCHY_AMBIENT_LAYER_LIB=$layer_lib exec python3 "$web_host" "$@"
+    # glibc reads its malloc limits when the process starts: two arenas and
+    # early trimming have to be in the environment before Python is, or
+    # WebKit's threads each keep an arena of their own.
+    MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2} MALLOC_TRIM_THRESHOLD_=${MALLOC_TRIM_THRESHOLD_:-65536} \
+      MALLOC_MMAP_THRESHOLD_=${MALLOC_MMAP_THRESHOLD_:-131072} \
+      LD_PRELOAD="$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}" OMARCHY_AMBIENT_LAYER_LIB=$layer_lib exec python3 "$web_host" "$@"
     ;;
   # The selector's live preview of an HTML scene: a box at x,y,width,height
   # on the output, over the carousel, slanted by skew pixels like its slices.
@@ -2638,10 +2805,20 @@ case $1 in
         OMARCHY_AMBIENT_FPS=$(setting "$id" "$dir" fps auto) \
         exec "$svg_exec" "$dir/$page" --preview "${5:-0}"
     fi
+    if [[ $engine == gl ]]; then
+      export_source_env "$id" "$dir"
+      export OMARCHY_AMBIENT_LAYER=overlay OMARCHY_AMBIENT_KEYBOARD=none OMARCHY_AMBIENT_NAMESPACE=omarchy-ambient-selector-web
+      if gl_command "$id" "$dir" "$3" "$4" "${5:-0}"; then
+        OMARCHY_AMBIENT_OUTPUT=$3 OMARCHY_AMBIENT_RECT=$4 OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
+          OMARCHY_AMBIENT_SCALE=1 OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_ON_BATTERY=20fps \
+          OMARCHY_AMBIENT_FPS=$(setting "$id" "$dir" fps auto) \
+          exec "${gl_run[@]}"
+      fi
+    fi
     # A WebKitGTK preview is a second browser of some 234 MB beside the one
     # that may already draw the background: on a machine short of memory the
-    # carousel keeps the scene's poster instead. The native SVG renderer
-    # above costs a fraction of that and is never held back.
+    # carousel keeps the scene's poster instead. The native SVG and GL
+    # renderers above cost a fraction of that and are never held back.
     mem_available=$(mem_available_kb)
     if ((mem_available > 0 && mem_available < PREVIEW_MIN_AVAILABLE_KB)); then
       echo "Not enough free memory for a live preview of $id ($((mem_available / 1024)) MB available): its poster stays" >&2

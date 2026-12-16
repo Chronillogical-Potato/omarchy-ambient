@@ -475,6 +475,137 @@ assert "and an intro child of set-background" eventually bash -c "! ps -o stat= 
 wait "$intro_child" 2>/dev/null
 owed_systemd both
 
+# ------------------------------------------------------------ the login intro
+# Omarchy's omarchy-theme-bg-boot-intro polls `owe status` for five seconds
+# when its marker does not name the session. While Ambient replaces OWE the
+# marker is Ambient's to write, and the intro Ambient's to play, once a login.
+intro_marker=$HOME/.local/state/omarchy/background-intro.session-id
+login_marker=$HOME/.local/state/omarchy/ambient-login-intro.session-id
+conf=$XDG_CONFIG_HOME/omarchy/ambient/background.conf
+runs=$HOME/systemd-run.calls
+stub omarchy-theme-bg-set 'echo "bg-set $*" >>"$HOME/bg-set.calls"; ln -sfn "$1" "$HOME/.local/state/omarchy/current/background"'
+stub vdirect-engine 'exit 0'
+login_theme=$scratch/login-theme/backgrounds
+mkdir -p "$login_theme/intros" "$login_theme/loops"
+printf 'png' >"$login_theme/dawn.png"
+printf 'mp4' >"$login_theme/intros/dawn.mp4"
+printf 'png' >"$login_theme/plain.png"
+printf 'png' >"$login_theme/tide.png"
+printf 'mp4' >"$login_theme/intros/tide.mp4"
+printf 'mp4' >"$login_theme/loops/tide.mp4"
+set_link() { ln -sfn "$1" "$HOME/.local/state/omarchy/current/background"; }
+new_login() { export HYPRLAND_INSTANCE_SIGNATURE=$1; reset_calls; }
+unset OMARCHY_SESSION_ID
+"$AMBIENT" owe-takeover off
+owed_systemd both
+rm -f "$intro_marker" "$login_marker" "$conf"
+set_link "$login_theme/dawn.png"
+
+new_login session-1
+"$AMBIENT" restore
+assert "without the takeover a login leaves Omarchy's intro marker to Omarchy" test ! -e "$intro_marker" -a ! -e "$login_marker"
+assert "and plays no intro: owed does" test ! -s "$runs"
+
+"$AMBIENT" owe-takeover on
+assert_eq "taking over names the session in Omarchy's intro marker" "$(cat "$intro_marker" 2>/dev/null)" "session-1"
+assert "written whole: nothing staged is left behind" bash -c "! ls '$intro_marker'.* >/dev/null 2>&1"
+reset_calls
+"$AMBIENT" restore
+assert "enabling in the middle of a session plays no login intro" test ! -s "$runs"
+
+new_login session-2
+"$AMBIENT" restore
+assert_eq "a login under the takeover names the new session, so nothing waits for owed" "$(cat "$intro_marker" 2>/dev/null)" "session-2"
+assert "and plays the still's theme intro in its own unit" grep -q -- "--unit=omarchy-ambient-intro .*--once --mute --to-still $login_theme/dawn.png .*$login_theme/intros/dawn.mp4\$" "$runs"
+assert "the still stays the background" grep -qxF "bg-set $login_theme/dawn.png" "$HOME/bg-set.calls"
+reset_calls
+"$AMBIENT" restore
+assert "the intro plays once per session" test ! -s "$runs"
+assert_eq "the marker still names the session" "$(cat "$intro_marker")" "session-2"
+
+new_login session-3
+OMARCHY_SESSION_ID=shell-3 "$AMBIENT" restore
+assert_eq "the session is the one Omarchy's shell names" "$(cat "$intro_marker")" "shell-3"
+
+# The marker is taken under the lock omarchy-theme-bg-boot-intro holds: what
+# Omarchy wrote for this session first is not written again, and the intro
+# still plays, as Ambient has not played it.
+new_login session-4
+echo session-4 >"$intro_marker"
+before=$(stat -c %i "$intro_marker")
+"$AMBIENT" restore
+assert_eq "a marker Omarchy already wrote for the session is left as it is" "$(stat -c %i "$intro_marker")" "$before"
+assert "and Ambient still plays the intro owed could not" grep -q -- "--unit=omarchy-ambient-intro .*intros/dawn.mp4\$" "$runs"
+
+new_login session-5
+mkdir -p "$HOME/.local/state/omarchy/toggles"
+: >"$HOME/.local/state/omarchy/toggles/background-intros-off"
+"$AMBIENT" restore
+assert_eq "with intros off the session is still named" "$(cat "$intro_marker")" "session-5"
+assert "and nothing plays" test ! -s "$runs"
+rm -f "$HOME/.local/state/omarchy/toggles/background-intros-off"
+
+new_login session-6
+set_link "$login_theme/plain.png"
+"$AMBIENT" restore
+assert "a still without an intro plays nothing" test ! -s "$runs"
+
+# A still whose loop was saved: intro and loop from one vdirect, gapless.
+set_link "$login_theme/tide.png"
+make_source "$scratch/sources" video $'name=Video\noutputs=all' 'exec sleep infinity'
+mkdir -p "${conf%/*}"
+printf 'source=video\nchoice=%s\n' "$login_theme/loops/tide.mp4" >"$conf"
+new_login session-7
+OMARCHY_AMBIENT_VDIRECT_BIN=$scratch/stubs/vdirect-engine "$AMBIENT" restore
+assert "a saved theme loop comes back behind its intro, in one unit" grep -q -- "--unit=omarchy-ambient .*-E OMARCHY_AMBIENT_INTRO=$login_theme/intros/tide.mp4 .*supervise video $login_theme/loops/tide.mp4\$" "$runs"
+assert "and no separate intro unit" bash -c "! grep -q -- '--unit=omarchy-ambient-intro' '$runs'"
+reset_calls
+OMARCHY_AMBIENT_VDIRECT_BIN=$scratch/stubs/vdirect-engine "$AMBIENT" restore
+assert "later in the session the loop comes back without its intro" grep -q -- "-E OMARCHY_AMBIENT_INTRO= .*supervise video $login_theme/loops/tide.mp4\$" "$runs"
+
+new_login session-8
+"$AMBIENT" restore
+assert "without vdirect the loop comes back alone: no gapless intro there" grep -q -- "-E OMARCHY_AMBIENT_INTRO= .*supervise video $login_theme/loops/tide.mp4\$" "$runs"
+
+# A loop the user stopped stays stopped, and a live scene covers the still.
+new_login session-9
+rm -f "$conf"
+OMARCHY_AMBIENT_VDIRECT_BIN=$scratch/stubs/vdirect-engine "$AMBIENT" restore
+assert "a login starts no loop the user stopped, nor its intro" test ! -s "$runs"
+new_login session-10
+make_source "$scratch/sources" fake $'name=Fake' 'exec sleep infinity'
+printf 'source=fake\n' >"$conf"
+set_link "$login_theme/dawn.png"
+"$AMBIENT" restore
+assert "a saved live scene comes back without the intro of the still under it" grep -q -- "-E OMARCHY_AMBIENT_INTRO= .*supervise fake \$" "$runs"
+assert "and no intro unit" bash -c "! grep -q -- '--unit=omarchy-ambient-intro' '$runs'"
+rm -f "$conf"
+
+"$AMBIENT" owe-takeover off
+assert "handing OWE back forgets which login Ambient answered for" test ! -e "$login_marker"
+unset HYPRLAND_INSTANCE_SIGNATURE
+
+# ------------------------------------------------------------ a plugin built for another Hyprland
+# After a Hyprland upgrade ambient.so is not loaded until it is rebuilt:
+# status --verbose says so, instead of a silent fallback to hyprctl.
+mkdir -p "$scratch/plugin"
+: >"$scratch/plugin/ambient.so"
+export OMARCHY_AMBIENT_HYPRLAND_PLUGIN=$scratch/plugin/ambient.so
+echo 11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947 >"$scratch/plugin/hyprland-commit"
+echo '{"commit":"efb50993780079460b0cbed1363e2166a2de1d9f"}' >"$scratch/version.json"
+rm -f "$scratch/ambient.txt"
+assert_eq "status --verbose names a plugin skipped for its Hyprland commit" "$("$AMBIENT" status --verbose)" \
+  $'source=none\ncompositor=fallback\nplugin=skipped (ambient.so was built for Hyprland 11cbc6c577b8, this session runs efb509937800: rebuild omarchy-hyprland-ambient, or log in again after a Hyprland upgrade)\nbattery_mode=20fps'
+echo '{"commit":"11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947"}' >"$scratch/version.json"
+assert_eq "a plugin built for this Hyprland is not reported" "$("$AMBIENT" status --verbose)" $'source=none\ncompositor=fallback\nbattery_mode=20fps'
+echo '{"commit":"efb50993780079460b0cbed1363e2166a2de1d9f"}' >"$scratch/version.json"
+echo "eDP-1 visible 100.00" >"$scratch/ambient.txt"
+assert "nor one that is loaded, whatever it says it was built for" bash -c "! '$AMBIENT' status --verbose | grep -q '^plugin='"
+rm -f "$scratch/ambient.txt" "$scratch/version.json" "$scratch/plugin/hyprland-commit"
+assert "nor one that does not say what it was built for" bash -c "! '$AMBIENT' status --verbose | grep -q '^plugin='"
+unset OMARCHY_AMBIENT_HYPRLAND_PLUGIN
+owed_systemd both
+
 # ------------------------------------------------------------ install and remove
 stub omarchy 'exit 1'
 export OMARCHY_PATH=$scratch/no-omarchy

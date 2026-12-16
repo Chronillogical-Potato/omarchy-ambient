@@ -30,6 +30,11 @@ SOURCES := layer/omarchy-ambient-layer.c $(wildcard $(VENDOR)/src/*.c) $(call pr
 DISMISS_SOURCES := dismiss/omarchy-ambient-dismiss.c $(call protocol_glue,$(DISMISS_XML))
 SVG_SOURCES := svg/omarchy-ambient-svg.c $(call protocol_glue,$(SVG_XML))
 SVG_DEPS := librsvg-2.0 cairo libxml-2.0 egl glesv2 wayland-client wayland-egl
+# The native GLES 3.0 renderer of crystal-drift and signal-field: no WebKit,
+# GTK, librsvg or cairo.
+GL_XML := $(SVG_XML)
+GL_SOURCES := gl/omarchy-ambient-gl.c $(call protocol_glue,$(GL_XML))
+GL_DEPS := egl glesv2 wayland-client wayland-egl
 VIDEO_XML := $(SVG_XML)
 VIDEO_SOURCES := video/omarchy-ambient-video.c $(call protocol_glue,$(VIDEO_XML))
 VIDEO_HEADERS := video/drm_dpms.h video/source_res.h video/still_decode.h video/transcode.h
@@ -72,6 +77,7 @@ LDLIBS := $(shell pkg-config --libs wayland-client)
 LAYER := $(BUILD)/omarchy-ambient-layer.so
 DISMISS := $(BUILD)/omarchy-ambient-dismiss
 SVG := $(BUILD)/omarchy-ambient-svg
+GL := $(BUILD)/omarchy-ambient-gl
 VIDEO := $(BUILD)/omarchy-ambient-video
 VDIRECT := $(BUILD)/omarchy-ambient-vdirect
 
@@ -83,7 +89,7 @@ QT_LIBEXEC ?= /usr/lib/qt6
 HAVE_QT := $(shell pkg-config --exists $(QT_MODULES) 2>/dev/null && [ -x $(QT_LIBEXEC)/moc ] && [ -x $(QT_LIBEXEC)/rcc ] && [ -x $(QT_LIBEXEC)/bin/qsb ] && echo yes)
 PLUGIN_DIR = $(DESTDIR)$(PREFIX)/share/omarchy-ambient/plugin
 
-all: $(LAYER) $(DISMISS) $(SVG) video vdirect native
+all: $(LAYER) $(DISMISS) $(SVG) $(GL) video vdirect native
 
 $(BUILD):
 	mkdir -p $@
@@ -102,6 +108,9 @@ $(DISMISS): $(DISMISS_SOURCES) $(call protocol_headers,$(DISMISS_XML))
 
 $(SVG): $(SVG_SOURCES) svg/theme.h svg/layers.h video/drm_dpms.h $(call protocol_headers,$(SVG_XML))
 	$(CC) $(CFLAGS) -Wextra -Ivideo $(shell pkg-config --cflags $(SVG_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(SVG_SOURCES) $(shell pkg-config --libs $(SVG_DEPS)) -lm
+
+$(GL): $(GL_SOURCES) svg/theme.h video/drm_dpms.h $(call protocol_headers,$(GL_XML))
+	$(CC) $(CFLAGS) -Wextra -Isvg -Ivideo $(shell pkg-config --cflags $(GL_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(GL_SOURCES) $(shell pkg-config --libs $(GL_DEPS)) -lm
 
 ifeq ($(HAVE_VIDEO),yes)
 video: $(VIDEO)
@@ -144,11 +153,12 @@ $(NATIVE): $(NATIVE_SRC)/cellpreview.cpp $(NATIVE_SRC)/cells.vert $(NATIVE_SRC)/
 
 install: install-core install-selector
 
-install-core: $(LAYER) $(DISMISS) $(SVG) video vdirect
+install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) video vdirect
 	install -Dm755 bin/omarchy-ambient $(DESTDIR)$(PREFIX)/bin/omarchy-ambient
 	install -Dm755 $(LAYER) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-layer.so
 	install -Dm755 $(DISMISS) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-dismiss
 	install -Dm755 $(SVG) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/svg/omarchy-ambient-svg
+	install -Dm755 $(GL) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/gl/omarchy-ambient-gl
 	if [ -x $(VIDEO) ]; then \
 		install -Dm755 $(VIDEO) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/video/omarchy-ambient-video; \
 	fi
