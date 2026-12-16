@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 typedef struct {
@@ -736,14 +737,134 @@ static inline int om_vd_choose_path(int req, bool nv12_ext, bool compositor_nv12
 }
 
 // Hyprland's NV12 sampling assumes BT.709 limited range (BT.601 below 720p):
-// a full-range or BT.2020 clip goes through VideoProc when it can, which
-// converts with the clip's own range and matrix. Only for --backend auto.
+// without `ambient yuv` overrides, a full-range or BT.2020 clip goes through
+// VideoProc when it can, which converts with the clip's own range and matrix.
+// Only for --backend auto.
 static inline bool om_vd_prefer_vpp_for_color(int req, bool full_range, bool bt2020, bool vpp_ok) {
     return req == OM_VD_REQ_AUTO && vpp_ok && (full_range || bt2020);
 }
 
+// With `yuv_overrides` in `hyprctl ambient caps`, ambient.so imports YUV
+// dmabufs directly with BT.601/BT.709/BT.2020 and narrow/full range, so
+// full-range and BT.2020 clips stay on the zero-copy NV12/P010 path.
+static inline bool om_vd_prefer_vpp_for_yuv(int req, bool full_range, bool bt2020, bool vpp_ok, bool yuv_overrides) {
+    return !yuv_overrides && om_vd_prefer_vpp_for_color(req, full_range, bt2020, vpp_ok);
+}
+
 static inline const char* om_vd_path_name(int path) {
     return path == OM_VD_PATH_NV12 ? "vaapi-nv12" : path == OM_VD_PATH_VPP ? "vaapi-vpp" : "none";
+}
+
+// ------------------------------------------------------------------ YUV color hints and caps
+
+// ISO/IEC 23091-2 / ITU-T H.273 values matching FFmpeg's AVColorSpace and
+// AVColorRange (_Static_assert-checked in omarchy-ambient-vdirect.c).
+#define OM_VD_COL_SPC_RGB 0
+#define OM_VD_COL_SPC_BT709 1
+#define OM_VD_COL_SPC_UNSPECIFIED 2
+#define OM_VD_COL_SPC_BT470BG 5
+#define OM_VD_COL_SPC_SMPTE170M 6
+#define OM_VD_COL_SPC_BT2020_NCL 9
+#define OM_VD_COL_SPC_BT2020_CL 10
+
+#define OM_VD_COL_RANGE_UNSPECIFIED 0
+#define OM_VD_COL_RANGE_MPEG 1
+#define OM_VD_COL_RANGE_JPEG 2
+
+// Maps a frame's FFmpeg AVColorSpace and AVColorRange to the matrix and range
+// tokens `hyprctl ambient yuv <OUTPUT> <matrix> <range>` expects.
+static inline void om_vd_yuv_hint_for_frame(int colorspace, int color_range, int width, int height,
+                                            const char** out_matrix, const char** out_range) {
+    (void)width;
+    (void)height;
+    const char* matrix = "auto";
+    switch (colorspace) {
+        case OM_VD_COL_SPC_BT470BG:
+        case OM_VD_COL_SPC_SMPTE170M: matrix = "bt601"; break;
+        case OM_VD_COL_SPC_BT709: matrix = "bt709"; break;
+        case OM_VD_COL_SPC_BT2020_NCL:
+        case OM_VD_COL_SPC_BT2020_CL: matrix = "bt2020"; break;
+        default: matrix = "auto"; break;
+    }
+    const char* range = "auto";
+    switch (color_range) {
+        case OM_VD_COL_RANGE_MPEG: range = "narrow"; break;
+        case OM_VD_COL_RANGE_JPEG: range = "full"; break;
+        default: range = "auto"; break;
+    }
+    if (out_matrix) *out_matrix = matrix;
+    if (out_range) *out_range = range;
+}
+
+static inline bool om_vd_valid_yuv_matrix(const char* m) {
+    return m && (strcmp(m, "auto") == 0 || strcmp(m, "bt601") == 0 ||
+                 strcmp(m, "bt709") == 0 || strcmp(m, "bt2020") == 0);
+}
+
+static inline bool om_vd_valid_yuv_range(const char* r) {
+    return r && (strcmp(r, "auto") == 0 || strcmp(r, "narrow") == 0 || strcmp(r, "full") == 0);
+}
+
+// Formats the Hyprland socket1 dispatch `ambient yuv <OUTPUT> <matrix> <range>`
+// (matching `ambient caps` over .socket.sock, zero fork).
+static inline bool om_vd_format_yuv_cmd(const char* output, const char* matrix, const char* range,
+                                        char* buf, size_t buf_sz) {
+    if (!output || !*output || !buf || buf_sz == 0) return false;
+    for (const char* p = output; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') return false;
+    }
+    if (!om_vd_valid_yuv_matrix(matrix) || !om_vd_valid_yuv_range(range)) return false;
+    int n = snprintf(buf, buf_sz, "ambient yuv %s %s %s", output, matrix, range);
+    return n > 0 && (size_t)n < buf_sz;
+}
+
+// Per-output deduplication state for `ambient yuv`. Zero-initialized = "auto"/"auto".
+typedef struct {
+    char matrix[8];
+    char range[8];
+} OmVdYuvState;
+
+static inline const char* om_vd_yuv_cur_matrix(const OmVdYuvState* s) {
+    return s && s->matrix[0] ? s->matrix : "auto";
+}
+
+static inline const char* om_vd_yuv_cur_range(const OmVdYuvState* s) {
+    return s && s->range[0] ? s->range : "auto";
+}
+
+static inline bool om_vd_yuv_needs_send(const OmVdYuvState* s, const char* matrix, const char* range, bool force) {
+    if (!s || !om_vd_valid_yuv_matrix(matrix) || !om_vd_valid_yuv_range(range)) return false;
+    if (force) return true;
+    return strcmp(om_vd_yuv_cur_matrix(s), matrix) != 0 || strcmp(om_vd_yuv_cur_range(s), range) != 0;
+}
+
+static inline void om_vd_yuv_record_sent(OmVdYuvState* s, const char* matrix, const char* range) {
+    if (!s || !om_vd_valid_yuv_matrix(matrix) || !om_vd_valid_yuv_range(range)) return;
+    snprintf(s->matrix, sizeof(s->matrix), "%s", matrix);
+    snprintf(s->range, sizeof(s->range), "%s", range);
+}
+
+static inline bool om_vd_yuv_dedup(OmVdYuvState* s, const char* matrix, const char* range, bool force) {
+    if (!om_vd_yuv_needs_send(s, matrix, range, force)) return false;
+    om_vd_yuv_record_sent(s, matrix, range);
+    return true;
+}
+
+// True when a `hyprctl ambient caps` reply names `key` as a whole token
+// (`key=...` or `"key":...`), whatever its value (e.g. `yuv_overrides=none`).
+static inline bool om_vd_caps_has_key(const char* reply, const char* key) {
+    if (!reply || !key || !*key) return false;
+    size_t kl = strlen(key);
+    for (const char* p = strstr(reply, key); p; p = strstr(p + 1, key)) {
+        bool start_ok = p == reply || !(p[-1] == '_' || (p[-1] >= 'a' && p[-1] <= 'z') ||
+                                        (p[-1] >= 'A' && p[-1] <= 'Z') || (p[-1] >= '0' && p[-1] <= '9'));
+        if (!start_ok) continue;
+        const char* q = p + kl;
+        if (*q == '"') q++;
+        while (*q == ' ') q++;
+        if (*q == '=' || *q == ':') return true;
+    }
+    return false;
 }
 
 // True when a `hyprctl ambient caps` reply carries key=1 (or "key":1 / true)

@@ -555,12 +555,76 @@ int main(void) {
     assert(!om_vd_pkt_cache_eligible_cap(true, 1000, 0));  // OMARCHY_AMBIENT_VDIRECT_PKT_CACHE_MIB=0: off
     assert(!om_vd_pkt_cache_fits(2u * 1024u * 1024u - 999, 1000, om_vd_pkt_cache_budget(false)));
 
-    // Color routing: NV12 for ordinary narrow clips, VideoProc for full range / BT.2020.
+    // Color routing: NV12 for ordinary narrow clips, VideoProc for full range / BT.2020
+    // unless ambient.so supports `ambient yuv` overrides (`yuv_overrides`).
     assert(!om_vd_prefer_vpp_for_color(OM_VD_REQ_AUTO, false, false, true));
     assert(om_vd_prefer_vpp_for_color(OM_VD_REQ_AUTO, true, false, true));
     assert(om_vd_prefer_vpp_for_color(OM_VD_REQ_AUTO, false, true, true));
     assert(!om_vd_prefer_vpp_for_color(OM_VD_REQ_AUTO, true, true, false));  // no VideoProc: NV12 anyway
     assert(!om_vd_prefer_vpp_for_color(OM_VD_REQ_NV12, true, true, true));   // an explicit --backend wins
+    assert(om_vd_prefer_vpp_for_yuv(OM_VD_REQ_AUTO, true, false, true, false));
+    assert(om_vd_prefer_vpp_for_yuv(OM_VD_REQ_AUTO, false, true, true, false));
+    assert(!om_vd_prefer_vpp_for_yuv(OM_VD_REQ_AUTO, true, true, true, true));  // yuv_overrides keeps zero-copy NV12
+
+    // Exact YUV matrix & range hints from FFmpeg colorspace/range.
+    const char *ym = NULL, *yr = NULL;
+    om_vd_yuv_hint_for_frame(OM_VD_COL_SPC_BT470BG, OM_VD_COL_RANGE_MPEG, 640, 480, &ym, &yr);
+    assert(!strcmp(ym, "bt601") && !strcmp(yr, "narrow"));
+    om_vd_yuv_hint_for_frame(OM_VD_COL_SPC_SMPTE170M, OM_VD_COL_RANGE_MPEG, 1920, 1080, &ym, &yr);
+    assert(!strcmp(ym, "bt601") && !strcmp(yr, "narrow"));  // explicit BT.601 even at 1080p
+    om_vd_yuv_hint_for_frame(OM_VD_COL_SPC_BT709, OM_VD_COL_RANGE_MPEG, 640, 360, &ym, &yr);
+    assert(!strcmp(ym, "bt709") && !strcmp(yr, "narrow"));  // sub-720p BT.709 overrides size heuristic
+    om_vd_yuv_hint_for_frame(OM_VD_COL_SPC_BT709, OM_VD_COL_RANGE_JPEG, 960, 540, &ym, &yr);
+    assert(!strcmp(ym, "bt709") && !strcmp(yr, "full"));
+    om_vd_yuv_hint_for_frame(OM_VD_COL_SPC_BT2020_NCL, OM_VD_COL_RANGE_MPEG, 3840, 2160, &ym, &yr);
+    assert(!strcmp(ym, "bt2020") && !strcmp(yr, "narrow"));
+    om_vd_yuv_hint_for_frame(OM_VD_COL_SPC_BT2020_CL, OM_VD_COL_RANGE_JPEG, 3840, 2160, &ym, &yr);
+    assert(!strcmp(ym, "bt2020") && !strcmp(yr, "full"));
+    om_vd_yuv_hint_for_frame(OM_VD_COL_SPC_UNSPECIFIED, OM_VD_COL_RANGE_UNSPECIFIED, 1920, 1080, &ym, &yr);
+    assert(!strcmp(ym, "auto") && !strcmp(yr, "auto"));
+    om_vd_yuv_hint_for_frame(OM_VD_COL_SPC_RGB, 99, 0, 0, &ym, &yr);
+    assert(!strcmp(ym, "auto") && !strcmp(yr, "auto"));
+    om_vd_yuv_hint_for_frame(OM_VD_COL_SPC_BT709, OM_VD_COL_RANGE_JPEG, 640, 360, NULL, NULL);
+
+    // Caps key detection (`yuv_overrides=none` vs boolean flags).
+    assert(om_vd_caps_has_key("nv12_ext=1\nyuv_bt2020=0\nyuv_overrides=none\n", "yuv_overrides"));
+    assert(om_vd_caps_has_key("{\"yuv_overrides\":\"eDP-1=bt2020/full\"}", "yuv_overrides"));
+    assert(om_vd_caps_has_key("nv12_ext=1 yuv_bt2020=0", "yuv_bt2020"));
+    assert(!om_vd_caps_has_key("no_yuv_overrides=none", "yuv_overrides"));
+    assert(!om_vd_caps_has_key("unknown request", "yuv_overrides"));
+    assert(!om_vd_caps_has_key(NULL, "yuv_overrides"));
+
+    // Per-output deduplication: sends only when (matrix, range) changes.
+    OmVdYuvState ys = { { 0 }, { 0 } };
+    assert(!om_vd_yuv_dedup(&ys, "auto", "auto", false));   // clean output starts at auto/auto
+    assert(om_vd_yuv_dedup(&ys, "auto", "auto", true));     // force cleans stale override
+    assert(om_vd_yuv_dedup(&ys, "bt709", "narrow", false));
+    assert(!om_vd_yuv_dedup(&ys, "bt709", "narrow", false)); // duplicate suppressed
+    assert(om_vd_yuv_dedup(&ys, "bt709", "full", false));    // range change sends
+    assert(!om_vd_yuv_dedup(&ys, "bt709", "full", false));
+    assert(om_vd_yuv_dedup(&ys, "bt2020", "full", false));   // matrix change sends
+    assert(om_vd_yuv_dedup(&ys, "auto", "auto", false));     // exit reset sends once
+    assert(!om_vd_yuv_dedup(&ys, "auto", "auto", false));    // second reset suppressed
+    assert(!om_vd_yuv_dedup(&ys, "bogus", "narrow", true));
+    assert(!om_vd_yuv_dedup(&ys, "bt709", "limited", true));
+
+    // Hyprland socket1 `ambient yuv` wire command formatting.
+    char cmd[64];
+    assert(om_vd_format_yuv_cmd("eDP-1", "bt709", "narrow", cmd, sizeof(cmd)) &&
+           !strcmp(cmd, "ambient yuv eDP-1 bt709 narrow"));
+    assert(om_vd_format_yuv_cmd("DP-2", "bt2020", "full", cmd, sizeof(cmd)) &&
+           !strcmp(cmd, "ambient yuv DP-2 bt2020 full"));
+    assert(om_vd_format_yuv_cmd("HDMI-A-1", "auto", "auto", cmd, sizeof(cmd)) &&
+           !strcmp(cmd, "ambient yuv HDMI-A-1 auto auto"));
+    assert(om_vd_format_yuv_cmd("*", "bt601", "narrow", cmd, sizeof(cmd)) &&
+           !strcmp(cmd, "ambient yuv * bt601 narrow"));
+    assert(!om_vd_format_yuv_cmd("", "bt709", "narrow", cmd, sizeof(cmd)));
+    assert(!om_vd_format_yuv_cmd(NULL, "bt709", "narrow", cmd, sizeof(cmd)));
+    assert(!om_vd_format_yuv_cmd("DP 1", "bt709", "narrow", cmd, sizeof(cmd)));
+    assert(!om_vd_format_yuv_cmd("DP-1\n", "bt709", "narrow", cmd, sizeof(cmd)));
+    assert(!om_vd_format_yuv_cmd("DP-1", "bt470", "narrow", cmd, sizeof(cmd)));
+    assert(!om_vd_format_yuv_cmd("DP-1", "bt709", "limited", cmd, sizeof(cmd)));
+    assert(!om_vd_format_yuv_cmd("eDP-1", "bt2020", "narrow", cmd, 16));  // truncated buffer rejected
     return 0;
 }
 EOF
@@ -734,6 +798,39 @@ if ((${#glue[@]} == 7)) && ((${#av_libs[@]} > 0)) && pkg-config --exists libva l
 #include "omarchy-ambient-vdirect.c"
 #undef main
 #include <assert.h>
+#include <pthread.h>
+
+typedef struct {
+    int listen_fd;
+    char log[2048];
+    int yuv_cmds;
+} MockHypr;
+
+static void* mock_hypr_thread(void* arg) {
+    MockHypr* m = arg;
+    for (;;) {
+        int c = accept(m->listen_fd, NULL, NULL);
+        if (c < 0) break;
+        char req[256] = { 0 };
+        ssize_t n = recv(c, req, sizeof(req) - 1, 0);
+        if (n > 0) {
+            req[n] = '\0';
+            if (!strcmp(req, "ambient caps")) {
+                const char* caps = "nv12_ext=1\np010_ext=1\nyuv_import=create_immed\nyuv_bt2020=0\nyuv_overrides=none\n";
+                (void)send(c, caps, strlen(caps), MSG_NOSIGNAL);
+            } else if (!strncmp(req, "ambient yuv ", 12)) {
+                size_t cur = strlen(m->log);
+                snprintf(m->log + cur, sizeof(m->log) - cur, "%s\n", req);
+                m->yuv_cmds++;
+                (void)send(c, "ok", 2, MSG_NOSIGNAL);
+            } else {
+                (void)send(c, "unknown request", 15, MSG_NOSIGNAL);
+            }
+        }
+        close(c);
+    }
+    return NULL;
+}
 
 // Sends `line` in two pieces (the first without its newline) and returns the reply.
 static void roundtrip(App* app, const char* line, char* reply, size_t sz) {
@@ -757,7 +854,7 @@ static void roundtrip(App* app, const char* line, char* reply, size_t sz) {
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 3);
+    assert(argc == 4);
     static App st;
     App* app = &st;
     g_app = app;
@@ -768,8 +865,9 @@ int main(int argc, char** argv) {
     for (int i = 0; i < MAX_IPC_CLIENTS; i++) app->clients[i].fd = -1;
     app->pc_budget = om_vd_pkt_cache_budget(false);
     av_log_set_level(AV_LOG_QUIET);
-    const char* notmedia = argv[1];  // exists, > 1100 bytes, no media
-    const char* missing = argv[2];   // as long, does not exist
+    const char* notmedia = argv[1];   // exists, > 1100 bytes, no media
+    const char* missing = argv[2];    // as long, does not exist
+    const char* hypr_sock = argv[3];  // short AF_UNIX path for mock .socket.sock
     assert(strlen(notmedia) > 1100 && strlen(missing) > 1100);
     static char line[4 * PATH_MAX + 256], esc1[2 * PATH_MAX], esc2[2 * PATH_MAX], reply[PATH_MAX * 4 + 1024];
 
@@ -790,6 +888,97 @@ int main(int argc, char** argv) {
     assert(strstr(reply, "\"backend\":\"vdirect\""));
     assert(strstr(reply, "\"pc_bytes\":0,\"pc_budget\":2097152,\"pc_complete\":false"));
     assert(strstr(reply, "\"retire_slots\":2"));
+    assert(strstr(reply, "\"yuv_matrix\":\"auto\",\"yuv_range\":\"auto\""));
+
+    // Zero-fork Hyprland .socket.sock `ambient yuv` lifecycle: caps discovery,
+    // sub-720p BT.709 sync, deduplication, BT.2020/full swap, hotplug/unplug
+    // (including wl_wake_wanted before wl_output.done), and auto/auto exit reset.
+    MockHypr mh = { .listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    assert(mh.listen_fd >= 0);
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    unlink(hypr_sock);
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", hypr_sock);
+    assert(bind(mh.listen_fd, (struct sockaddr*)&addr, sizeof(addr)) == 0 && listen(mh.listen_fd, 8) == 0);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, mock_hypr_thread, &mh) == 0);
+
+    snprintf(app->hypr_sock, sizeof(app->hypr_sock), "%s", hypr_sock);
+    hypr_query_caps(app);
+    assert(app->nv12_ext && app->p010_ext && app->yuv_create_immed && app->yuv_overrides && !app->hypr_yuv_dirty);
+
+    Output o1 = { .app = app, .named = true, .wl_done = true, .configured = true, .mapped = true };
+    Output o2 = { .app = app, .named = true, .wl_done = true, .configured = true, .mapped = true };
+    snprintf(o1.name, sizeof(o1.name), "eDP-1");
+    snprintf(o2.name, sizeof(o2.name), "DP-1");
+    o1.next = &o2;
+    app->outputs = &o1;
+    app->surfaces_enabled = true;
+    app->path = OM_VD_PATH_NV12;
+    app->extra_surfaces = 5;
+    app->first_frame_shown = true;
+    app->armed_due = now_mono() + 0.040;
+    assert(!wl_wake_wanted(app));  // steady lazy playback sleeps through Wayland releases
+
+    // Stream open with sub-720p BT.709 narrow -> sends once per output, deduplicates repeat.
+    app_update_yuv_hint(app, AVCOL_SPC_BT709, AVCOL_RANGE_MPEG, 640, 360);
+    hypr_sync_yuv(app);
+    assert(mh.yuv_cmds == 2);
+    assert(strstr(mh.log, "ambient yuv eDP-1 bt709 narrow\n") && strstr(mh.log, "ambient yuv DP-1 bt709 narrow\n"));
+    hypr_sync_yuv(app);  // e.g. intro -> loop with identical color
+    assert(mh.yuv_cmds == 2);
+    roundtrip(app, "{\"cmd\":\"status\"}", reply, sizeof(reply));
+    assert(strstr(reply, "\"yuv_matrix\":\"bt709\",\"yuv_range\":\"narrow\""));
+
+    // Swap to 10-bit BT.2020 full-range -> sends updated hint to both outputs.
+    app_update_yuv_hint(app, AVCOL_SPC_BT2020_NCL, AVCOL_RANGE_JPEG, 3840, 2160);
+    hypr_sync_yuv(app);
+    assert(mh.yuv_cmds == 4);
+    assert(strstr(mh.log, "ambient yuv eDP-1 bt2020 full\n") && strstr(mh.log, "ambient yuv DP-1 bt2020 full\n"));
+    roundtrip(app, "{\"cmd\":\"status\"}", reply, sizeof(reply));
+    assert(strstr(reply, "\"yuv_matrix\":\"bt2020\",\"yuv_range\":\"full\""));
+
+    // Hotplug HDMI-A-1 during steady lazy playback: before wl_output.done,
+    // wl_wake_wanted forces Wayland socket wakeups so configure is never missed.
+    Output o3 = { .app = app, .named = true, .wl_done = false };
+    snprintf(o3.name, sizeof(o3.name), "HDMI-A-1");
+    o2.next = &o3;
+    app->armed_due = now_mono() + 0.040;
+    assert(wl_wake_wanted(app));
+    o3.wl_done = true;
+    hypr_sync_yuv(app);  // only HDMI-A-1 gets a command; eDP-1 & DP-1 are deduplicated
+    assert(mh.yuv_cmds == 5 && strstr(mh.log, "ambient yuv HDMI-A-1 bt2020 full\n"));
+
+    // Unplug HDMI-A-1 -> resets HDMI-A-1 to auto auto immediately.
+    hypr_reset_output_yuv(app, &o3);
+    o2.next = NULL;
+    assert(mh.yuv_cmds == 6 && strstr(mh.log, "ambient yuv HDMI-A-1 auto auto\n"));
+
+    // VPP format-depth check: 8-bit YUV420P/NV12 keeps the ring; 8-bit <-> 10-bit P010 rebuilds it.
+    assert(pix_fmt_bit_depth(AV_PIX_FMT_NV12) == 8 && pix_fmt_bit_depth(AV_PIX_FMT_YUV420P) == 8);
+    assert(pix_fmt_bit_depth(AV_PIX_FMT_P010) == 10 && pix_fmt_bit_depth(AV_PIX_FMT_YUV420P10LE) == 10);
+
+    // Path switch NV12 -> VPP resets YUV overrides to auto auto; switching back restores them.
+    app_update_yuv_hint(app, AVCOL_SPC_BT2020_CL, AVCOL_RANGE_JPEG, 3840, 2160);
+    hypr_sync_yuv(app);
+    assert(mh.yuv_cmds == 6);   // BT2020_CL + JPEG is still bt2020/full: deduplicated!
+    app->path = OM_VD_PATH_VPP;
+    hypr_sync_yuv(app);
+    assert(mh.yuv_cmds == 8);   // both outputs reset to auto auto on BGRX VPP path
+    app->path = OM_VD_PATH_NV12;
+    hypr_sync_yuv(app);
+    assert(mh.yuv_cmds == 10);
+
+    // Clean exit -> resets remaining outputs to auto auto once.
+    app_cleanup(app);
+    assert(mh.yuv_cmds == 12);
+    assert(strstr(mh.log, "ambient yuv eDP-1 auto auto\n") && strstr(mh.log, "ambient yuv DP-1 auto auto\n"));
+    app_cleanup(app);
+    assert(mh.yuv_cmds == 12);
+
+    shutdown(mh.listen_fd, SHUT_RDWR);
+    close(mh.listen_fd);
+    pthread_join(th, NULL);
+    unlink(hypr_sock);
     return 0;
 }
 EOC
@@ -802,8 +991,8 @@ EOC
     cc -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror -I"$ROOT/build" -I"$ROOT/video" "${av_cflags[@]}" \
     $(pkg-config --cflags libva libva-drm wayland-client) -o "$scratch/test_vdirect_ipc" "$scratch/test_vdirect_ipc.c" \
     "${glue[@]}" "${av_libs[@]}" $(pkg-config --libs libva libva-drm wayland-client) -lpthread -lm
-  assert "a load line of two long paths (> 2 KiB) is read whole, and status reports pc_bytes/pc_budget/retire_slots" \
-    "$scratch/test_vdirect_ipc" "$long_dir/not-media.mp4" "$long_dir/missing-intro.mp4"
+  assert "a load line of two long paths (> 2 KiB), status yuv_matrix/yuv_range, and zero-fork ambient yuv socket lifecycle" \
+    "$scratch/test_vdirect_ipc" "$long_dir/not-media.mp4" "$long_dir/missing-intro.mp4" "$scratch/hypr.sock"
 else
   echo "skip vdirect IPC harness: protocol glue (make build/omarchy-ambient-vdirect) or libav*/libva/wayland-client missing"
 fi

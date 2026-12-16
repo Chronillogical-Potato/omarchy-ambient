@@ -69,6 +69,19 @@
 #include "transcode.h"
 #include "vdirect_util.h"
 
+_Static_assert(OM_VD_COL_SPC_RGB == (int)AVCOL_SPC_RGB &&
+               OM_VD_COL_SPC_BT709 == (int)AVCOL_SPC_BT709 &&
+               OM_VD_COL_SPC_UNSPECIFIED == (int)AVCOL_SPC_UNSPECIFIED &&
+               OM_VD_COL_SPC_BT470BG == (int)AVCOL_SPC_BT470BG &&
+               OM_VD_COL_SPC_SMPTE170M == (int)AVCOL_SPC_SMPTE170M &&
+               OM_VD_COL_SPC_BT2020_NCL == (int)AVCOL_SPC_BT2020_NCL &&
+               OM_VD_COL_SPC_BT2020_CL == (int)AVCOL_SPC_BT2020_CL,
+               "OM_VD_COL_SPC_* must match FFmpeg AVColorSpace");
+_Static_assert(OM_VD_COL_RANGE_UNSPECIFIED == (int)AVCOL_RANGE_UNSPECIFIED &&
+               OM_VD_COL_RANGE_MPEG == (int)AVCOL_RANGE_MPEG &&
+               OM_VD_COL_RANGE_JPEG == (int)AVCOL_RANGE_JPEG,
+               "OM_VD_COL_RANGE_* must match FFmpeg AVColorRange");
+
 #define PROG "omarchy-ambient-vdirect"
 #define EXIT_FALLBACK 75
 
@@ -105,7 +118,7 @@ typedef struct Output {
     int32_t scale;
     uint32_t frac120;
     int mode_w, mode_h;
-    bool named;
+    bool named, wl_done;
 
     struct wl_surface* surface;
     struct zwlr_layer_surface_v1* layer;
@@ -135,6 +148,8 @@ typedef struct Output {
     OmVdIRect rects[MAX_RECTS];
     int rect_count;
     bool rects_valid;
+    OmVdYuvState yuv;
+    bool yuv_synced;
 
     struct Output* next;
 } Output;
@@ -263,6 +278,8 @@ struct App {
     bool vpp_ready;
     bool vpp_linear;  // the tiled BGRX surfaces did not import: LINEAR ones from now on
     int vpp_w, vpp_h;
+    enum AVPixelFormat vpp_sw_fmt;
+    bool vpp_sw_valid;
     char diag[256];   // why the last presentation step failed (sync, convert, export, import)
     struct wl_buffer* current_buf;
     int current_buf_w, current_buf_h;
@@ -301,7 +318,13 @@ struct App {
     size_t hypr_len;
     bool nv12_ext;
     bool yuv_create_immed;
-    bool p010_ext;  // the plugin samples P010 as well
+    bool p010_ext;       // the plugin samples P010 as well
+    bool yuv_overrides;  // the plugin accepts `ambient yuv <OUTPUT> <matrix> <range>`
+    bool hypr_yuv_dirty; // `ambient caps` reported an active override != "none" at start
+    int yuv_colorspace;
+    int yuv_color_range;
+    char yuv_matrix[8];
+    char yuv_range[8];
     bool hypr_plugin;
     bool hypr_ambient_events;  // the plugin sends ambient>> itself
     double hypr_retry_at;
@@ -554,12 +577,15 @@ static bool find_fallback_bin(char* out, size_t out_sz) {
     return false;
 }
 
+static void hypr_reset_all_yuv(App* app);
+
 // Execs omarchy-ambient-video with the original arguments minus the options
 // only this engine knows. A cached copy this engine already made (a
 // display-sized downscale, a GIF's H.264 transcode) is what it gets to play,
 // so it never decodes raw 4K or transcodes again. Never returns.
 static void fallback_exec(App* app, const char* why) {
     fprintf(stderr, PROG ": %s; handing over to omarchy-ambient-video\n", why);
+    hypr_reset_all_yuv(app);
     if (app->no_fallback) exit(EXIT_FALLBACK);
     sigset_t none;
     sigemptyset(&none);
@@ -643,14 +669,67 @@ static void hypr_paths(App* app) {
         app->hypr_sock[0] = app->hypr_sock2[0] = '\0';
 }
 
+static bool output_wanted(App* app, Output* o);
+
 static void hypr_query_caps(App* app) {
     char buf[4096];
     if (hypr_query(app->hypr_sock, "ambient caps", buf, sizeof(buf))) {
         app->nv12_ext = om_vd_caps_flag(buf, "nv12_ext");
         app->yuv_create_immed = strstr(buf, "yuv_import=create_immed") != NULL;
         app->p010_ext = om_vd_caps_flag(buf, "p010_ext") || om_vd_caps_flag(buf, "p010");
+        app->yuv_overrides = app->nv12_ext &&
+                             (om_vd_caps_has_key(buf, "yuv_overrides") || om_vd_caps_has_key(buf, "yuv_bt2020"));
+        app->hypr_yuv_dirty = app->yuv_overrides && !strstr(buf, "yuv_overrides=none") &&
+                              !strstr(buf, "\"yuv_overrides\":\"none\"");
         if (!strstr(buf, "unknown request")) app->hypr_plugin = true;
     }
+}
+
+static void app_update_yuv_hint(App* app, int colorspace, int color_range, int width, int height) {
+    const char *m = "auto", *r = "auto";
+    om_vd_yuv_hint_for_frame(colorspace, color_range, width, height, &m, &r);
+    app->yuv_colorspace = colorspace;
+    app->yuv_color_range = color_range;
+    snprintf(app->yuv_matrix, sizeof(app->yuv_matrix), "%s", m);
+    snprintf(app->yuv_range, sizeof(app->yuv_range), "%s", r);
+}
+
+static void hypr_send_output_yuv(App* app, Output* o, const char* matrix, const char* range, bool force) {
+    if (!app->yuv_overrides || !app->hypr_sock[0] || !o->named || !o->name[0]) return;
+    if (!om_vd_yuv_needs_send(&o->yuv, matrix, range, force)) {
+        o->yuv_synced = true;
+        return;
+    }
+    char cmd[128], reply[128];
+    if (!om_vd_format_yuv_cmd(o->name, matrix, range, cmd, sizeof(cmd))) return;
+    if (hypr_query(app->hypr_sock, cmd, reply, sizeof(reply)) && strncmp(reply, "ok", 2) == 0) {
+        om_vd_yuv_record_sent(&o->yuv, matrix, range);
+        o->yuv_synced = true;
+    }
+}
+
+static void hypr_sync_output_yuv(App* app, Output* o) {
+    if (!app->surfaces_enabled || o->closed || !output_wanted(app, o)) return;
+    // VideoProc hands the compositor BGRX surfaces: only the YUV path overrides YUV import.
+    const char* m = (app->path == OM_VD_PATH_NV12 && app->yuv_matrix[0]) ? app->yuv_matrix : "auto";
+    const char* r = (app->path == OM_VD_PATH_NV12 && app->yuv_range[0]) ? app->yuv_range : "auto";
+    bool force = !o->yuv_synced && app->hypr_yuv_dirty;
+    hypr_send_output_yuv(app, o, m, r, force);
+}
+
+static void hypr_sync_yuv(App* app) {
+    if (!app->yuv_overrides || !app->surfaces_enabled) return;
+    for (Output* o = app->outputs; o; o = o->next) hypr_sync_output_yuv(app, o);
+}
+
+static void hypr_reset_output_yuv(App* app, Output* o) {
+    bool force = !o->yuv_synced && app->hypr_yuv_dirty && output_wanted(app, o);
+    hypr_send_output_yuv(app, o, "auto", "auto", force);
+}
+
+static void hypr_reset_all_yuv(App* app) {
+    if (!app->yuv_overrides || !app->hypr_sock[0]) return;
+    for (Output* o = app->outputs; o; o = o->next) hypr_reset_output_yuv(app, o);
 }
 
 static const char* json_find_named(const char* json, const char* name) {
@@ -782,6 +861,8 @@ static void hypr_event(App* app, const char* line, bool* refresh) {
         *refresh = true;
     } else if (!strncmp(line, "dpms>>", 6)) {
         for (Output* o = app->outputs; o; o = o->next) o->dpms_off = om_drm_output_is_dpms_off_force(o->name);
+        *refresh = true;
+    } else if (!strncmp(line, "monitoradded", 12) || !strncmp(line, "monitorremoved", 14)) {
         *refresh = true;
     } else if (app->hypr_plugin && !app->hypr_ambient_events) {
         // A plugin that sends ambient>> when coverage changes makes the
@@ -1379,30 +1460,52 @@ static bool sub_create(App* app, Output* o, double alpha) {
     return true;
 }
 
+static void vpp_drop_ring(App* app);
+static bool vpp_init(App* app, bool wrap_buffers);
+
 static void layer_configure(void* data, struct zwlr_layer_surface_v1* ls, uint32_t serial, uint32_t w, uint32_t h) {
     Output* o = data;
     App* app = o->app;
     zwlr_layer_surface_v1_ack_configure(ls, serial);
     if (w == 0 || h == 0) return;
+    bool first_cfg = !o->configured;
     bool resized = (int)w != o->lw || (int)h != o->lh;
     o->lw = (int)w;
     o->lh = (int)h;
     if (resized) o->region_dirty = true;
-    if (!o->configured) o->configured_at = now_mono();
+    if (first_cfg) o->configured_at = now_mono();
     o->configured = true;
     if (resized) o->vp_valid = false;
+    hypr_sync_output_yuv(app, o);
+    if (resized && app->path == OM_VD_PATH_VPP && app->vpp_ready && app->vid_w > 0 && app->vid_h > 0) {
+        int ow = 0, oh = 0, tw = 0, th = 0;
+        largest_output_px(app, &ow, &oh);
+        om_vd_vpp_target_size(app->vid_w, app->vid_h, ow, oh, &tw, &th);
+        if (tw != app->vpp_w || th != app->vpp_h) {
+            vpp_drop_ring(app);
+            vpp_init(app, true);
+        }
+    }
     show_current(app, o);
     if (o->sub_surface) sub_set_alpha(app, o, -1, true);
+    if (first_cfg) {
+        if (app->hypr_plugin) hypr_refresh(app);
+        else update_visibility(app);
+        app->house_wanted = true;
+    }
     app->tick_wanted = true;  // a first frame may have waited for this output
 }
 
 static void output_destroy_surfaces(Output* o);
+static bool buffer_still_shown(App* app, struct wl_buffer* buf);
 
 static void layer_closed(void* data, struct zwlr_layer_surface_v1* ls) {
     Output* o = data;
     o->closed = true;
     output_destroy_surfaces(o);
     update_visibility(o->app);
+    o->app->house_wanted = true;
+    o->app->tick_wanted = true;
 }
 
 static const struct zwlr_layer_surface_v1_listener layer_listener = {
@@ -1419,6 +1522,7 @@ static const struct wp_fractional_scale_v1_listener fscale_listener = { .preferr
 
 static void output_create_surfaces(App* app, Output* o) {
     if (o->surface || o->closed || !app->surfaces_enabled || !app->layer_shell || !output_wanted(app, o)) return;
+    hypr_sync_output_yuv(app, o);
     o->surface = wl_compositor_create_surface(app->comp);
     o->viewport = wp_viewporter_get_viewport(app->viewporter, o->surface);
     if (app->fscale_mgr) {
@@ -1440,6 +1544,7 @@ static void output_create_surfaces(App* app, Output* o) {
 }
 
 static void output_destroy_surfaces(Output* o) {
+    struct wl_buffer* prev_shown = o->shown;
     sub_destroy(o);
     if (o->frame_cb) wl_callback_destroy(o->frame_cb);
     o->frame_cb = NULL;
@@ -1456,6 +1561,16 @@ static void output_destroy_surfaces(Output* o) {
     o->shown = NULL;
     o->video_shown = false;
     o->vp_valid = false;
+    if (prev_shown && o->app) {
+        App* app = o->app;
+        for (int i = 0; i < app->n_orphans; i++) {
+            if (app->orphans[i] == prev_shown && !buffer_still_shown(app, prev_shown)) {
+                wl_buffer_destroy(prev_shown);
+                app->orphans[i] = app->orphans[--app->n_orphans];
+                break;
+            }
+        }
+    }
 }
 
 static void out_geometry(void* d, struct wl_output* w, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sp,
@@ -1471,7 +1586,9 @@ static void out_mode(void* d, struct wl_output* w, uint32_t flags, int32_t mw, i
 
 static void out_done(void* d, struct wl_output* w) {
     Output* o = d;
+    o->wl_done = true;
     output_create_surfaces(o->app, o);
+    hypr_sync_output_yuv(o->app, o);
 }
 
 static void out_scale(void* d, struct wl_output* w, int32_t s) {
@@ -1482,6 +1599,7 @@ static void out_name(void* d, struct wl_output* w, const char* name) {
     Output* o = d;
     snprintf(o->name, sizeof(o->name), "%s", name);
     o->named = true;
+    if (o->surface) hypr_sync_output_yuv(o->app, o);
 }
 
 static void out_desc(void* d, struct wl_output* w, const char* desc) {}
@@ -1543,6 +1661,7 @@ static void reg_global(void* data, struct wl_registry* reg, uint32_t name, const
         o->reg_name = name;
         o->scale = 1;
         o->visible_pct = -1;
+        o->wl_done = ver < 2;
         o->wl_output = wl_registry_bind(reg, name, &wl_output_interface, ver < 4 ? ver : 4);
         wl_output_add_listener(o->wl_output, &output_listener, o);
         o->next = app->outputs;
@@ -1557,11 +1676,14 @@ static void reg_remove(void* data, struct wl_registry* reg, uint32_t name) {
         Output* o = *pp;
         if (o->reg_name != name) continue;
         output_destroy_surfaces(o);
+        hypr_reset_output_yuv(app, o);
         if (wl_output_get_version(o->wl_output) >= 3) wl_output_release(o->wl_output);
         else wl_output_destroy(o->wl_output);
         *pp = o->next;
         free(o);
         update_visibility(app);
+        app->house_wanted = true;
+        app->tick_wanted = true;
         return;
     }
 }
@@ -1618,8 +1740,10 @@ static void buffer_release(void* data, struct wl_buffer* buf) {
     }
     for (int i = 0; i < app->n_orphans; i++) {
         if (app->orphans[i] == buf) {
-            wl_buffer_destroy(buf);
-            app->orphans[i] = app->orphans[--app->n_orphans];
+            if (!buffer_still_shown(app, buf)) {
+                wl_buffer_destroy(buf);
+                app->orphans[i] = app->orphans[--app->n_orphans];
+            }
             return;
         }
     }
@@ -1833,6 +1957,7 @@ static const char* media_inspect(App* app, bool* has_audio) {
     app->level = par->level;
     app->vid_w = par->width;
     app->vid_h = par->height;
+    app_update_yuv_hint(app, par->color_space, par->color_range, par->width, par->height);
     app->tb = st->time_base;
     if (app->tb.num <= 0 || app->tb.den <= 0) return "no time base";
     AVRational fr = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
@@ -2079,6 +2204,7 @@ static void vpp_destroy(App* app, bool keep_latched) {
         vaDestroyConfig(app->va, app->vpp_cfg);
     }
     app->vpp_ready = false;
+    app->vpp_sw_valid = false;
 }
 
 static bool vpp_supported(App* app) {
@@ -2209,6 +2335,16 @@ static bool vpp_init(App* app, bool wrap_buffers) {
     return true;
 }
 
+static enum AVPixelFormat frame_sw_format(const AVFrame* f) {
+    if (f && f->hw_frames_ctx) return ((const AVHWFramesContext*)f->hw_frames_ctx->data)->sw_format;
+    return f ? (enum AVPixelFormat)f->format : AV_PIX_FMT_NONE;
+}
+
+static int pix_fmt_bit_depth(enum AVPixelFormat fmt) {
+    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(fmt);
+    return d && d->nb_components > 0 ? d->comp[0].depth : 0;
+}
+
 static bool vpp_convert(App* app, const AVFrame* f, int slot) {
     VASurfaceID src = (VASurfaceID)(uintptr_t)f->data[3];
     OmVdRect vis = om_vd_visible_rect(f->width, f->height, f->crop_left, f->crop_top);
@@ -2245,8 +2381,7 @@ static bool vpp_convert(App* app, const AVFrame* f, int slot) {
     if (st == VA_STATUS_SUCCESS) st = vaEndPicture(app->va, app->vpp_ctx);
     vaDestroyBuffer(app->va, buf);
     if (st != VA_STATUS_SUCCESS) {
-        enum AVPixelFormat sw = f->hw_frames_ctx ? ((AVHWFramesContext*)f->hw_frames_ctx->data)->sw_format
-                                                 : (enum AVPixelFormat)f->format;
+        enum AVPixelFormat sw = frame_sw_format(f);
         const char* swn = av_get_pix_fmt_name(sw);
         snprintf(app->diag, sizeof(app->diag), "convert: VideoProc %s %dx%d -> BGRX %dx%d failed: %s",
                  swn ? swn : "?", (int)vis.w, (int)vis.h, app->vpp_w, app->vpp_h, vaErrorStr(st));
@@ -2257,6 +2392,8 @@ static bool vpp_convert(App* app, const AVFrame* f, int slot) {
         snprintf(app->diag, sizeof(app->diag), "sync: VideoProc output: %s", vaErrorStr(st));
         return false;
     }
+    app->vpp_sw_fmt = frame_sw_format(f);
+    app->vpp_sw_valid = app->vpp_sw_fmt != AV_PIX_FMT_NONE;
     return true;
 }
 
@@ -2359,6 +2496,11 @@ static int present_frame(App* app, AVFrame* f) {
         frame_put(app, &app->last_frame);
         app->last_frame = f;  // ownership moves: the converted copy is on screen
     } else {
+        if (!app->yuv_matrix[0] || (int)f->colorspace != app->yuv_colorspace ||
+            (int)f->color_range != app->yuv_color_range) {
+            app_update_yuv_hint(app, (int)f->colorspace, (int)f->color_range, (int)content.w, (int)content.h);
+            hypr_sync_yuv(app);
+        }
         OmVdCacheEntry* e = om_vd_cache_find(&app->cache, sid);
         if (!e) {
             // First sight of this pool surface: export it once, wrap it once.
@@ -2742,6 +2884,7 @@ static void video_tick(App* app) {
             if (!app->first_frame_shown && app->path == OM_VD_PATH_NV12 && app->backend_req == OM_VD_REQ_AUTO &&
                 vpp_init(app, true)) {
                 app->path = OM_VD_PATH_VPP;  // NV12 import refused: BGRX instead
+                hypr_sync_yuv(app);
                 continue;
             }
             char why[352];
@@ -2775,7 +2918,7 @@ static bool wl_wake_wanted(const App* app) {
     bool cb = false, unmapped = false;
     for (const Output* o = app->outputs; o; o = o->next) {
         cb |= o->frame_cb || o->sub_frame_cb;
-        unmapped |= o->surface && !o->closed && (!o->configured || !o->mapped);
+        unmapped |= !o->wl_done || (o->surface && !o->closed && (!o->configured || !o->mapped));
     }
     bool blocked = app->path == OM_VD_PATH_NV12 ? held_frames(app) >= app->extra_surfaces : false;
     if (app->path == OM_VD_PATH_VPP && app->vpp_ready) {
@@ -3068,7 +3211,7 @@ static void status_json(App* app, char* out, size_t out_sz) {
              "\"pts\":%.3f,\"time_pos\":%.3f,\"loops\":%d,\"pool\":%d,\"slim_pool\":%s,\"nv12_ext\":%s,\"downscaled\":%s,"
              "\"outputs\":%d,\"visible_outputs\":%d,\"frames\":%" PRIu64 ",\"device\":\"%s\","
              "\"in_intro\":%s,\"intro\":\"%s\",\"pc_bytes\":%zu,\"pc_budget\":%zu,\"pc_complete\":%s,"
-             "\"retire_slots\":%d,\"extra_surfaces\":%d}",
+             "\"retire_slots\":%d,\"extra_surfaces\":%d,\"yuv_matrix\":\"%s\",\"yuv_range\":\"%s\"}",
              om_vd_path_name(app->path), media, app->first_frame_shown || app->still_on_parent ? "true" : "false",
              paused ? "true" : "false", app->user_paused ? "true" : "false",
              app->still_paused || (app->battery_paused && app->battery_mode == BAT_POSTER) ? "true" : "false",
@@ -3078,7 +3221,8 @@ static void status_json(App* app, char* out, size_t out_sz) {
              app->pool_size, app->slim_pool_used ? "true" : "false", app->nv12_ext ? "true" : "false",
              app->downscaled ? "true" : "false", outs, vis, app->presented, app->va_node,
              app->in_intro ? "true" : "false", intro, app->pc_bytes, app->pc_budget,
-             app->pc_complete ? "true" : "false", om_vd_retire_cap(&app->retiring), app->extra_surfaces);
+             app->pc_complete ? "true" : "false", om_vd_retire_cap(&app->retiring), app->extra_surfaces,
+             app->yuv_matrix[0] ? app->yuv_matrix : "auto", app->yuv_range[0] ? app->yuv_range : "auto");
 }
 
 // Ends a crossfade in flight, and lets go of a held still, for a load.
@@ -3408,13 +3552,18 @@ static void app_cleanup(App* app) {
     if (app->ipc_fd >= 0) close(app->ipc_fd);
     if (app->ipc_bound) unlink(app->socket_path);
     if (app->hypr_fd >= 0) close(app->hypr_fd);
-    if (!app->dpy) return;
-    // The surfaces go first, so the compositor unmaps them at once. The decoder
-    // and the VAAPI device are left to process exit: some drivers' teardown
-    // (NVIDIA's CUDA-backed one) can block, and a wallpaper must stop when told.
-    for (Output* o = app->outputs; o; o = o->next) output_destroy_surfaces(o);
-    wl_display_flush(app->dpy);
-    wl_display_disconnect(app->dpy);
+    if (app->dpy) {
+        // The surfaces go first, so the compositor unmaps them at once (and
+        // resetting `ambient yuv` below never re-imports the outgoing frame).
+        // The decoder and the VAAPI device are left to process exit: some
+        // drivers' teardown (NVIDIA's CUDA-backed one) can block, and a
+        // wallpaper must stop when told.
+        for (Output* o = app->outputs; o; o = o->next) output_destroy_surfaces(o);
+        wl_display_flush(app->dpy);
+        wl_display_disconnect(app->dpy);
+        app->dpy = NULL;
+    }
+    hypr_reset_all_yuv(app);
 }
 
 // A transcode was cut short by SIGTERM/SIGINT: nothing is on screen yet, so
@@ -3491,11 +3640,24 @@ static const char* prime_first_frame(App* app, bool vpp_ok) {
     if (r != 1) return "VAAPI could not decode the first frame";
     VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
     vaSyncSurface(app->va, sid);
-    // Hyprland samples NV12 as BT.709 limited range (BT.601 below 720p):
-    // a full-range or BT.2020 clip converts in VideoProc with its own.
+    OmVdRect vis = om_vd_visible_rect(f->width, f->height, f->crop_left, f->crop_top);
+    app_update_yuv_hint(app, f->colorspace, f->color_range, (int)vis.w, (int)vis.h);
+    enum AVPixelFormat sw_fmt = frame_sw_format(f);
+    if (app->vpp_ready && app->vpp_sw_valid && sw_fmt != AV_PIX_FMT_NONE && app->vpp_sw_fmt != sw_fmt) {
+        // 8-bit NV12 <-> 10-bit P010: rebuild the VideoProc context for the new surface format.
+        vpp_drop_ring(app);
+        if (app->path == OM_VD_PATH_VPP && !vpp_init(app, true)) {
+            frame_put(app, &f);
+            return "VideoProc re-init failed";
+        }
+    }
+    // Without `ambient yuv` overrides, Hyprland samples NV12 as BT.709 narrow
+    // (BT.601 below 720p), so a full-range or BT.2020 clip converts in
+    // VideoProc; with `yuv_overrides` it stays zero-copy NV12/P010.
+    bool bt2020 = f->colorspace == AVCOL_SPC_BT2020_NCL || f->colorspace == AVCOL_SPC_BT2020_CL;
     if (app->path == OM_VD_PATH_NV12 &&
-        om_vd_prefer_vpp_for_color(app->backend_req, f->color_range == AVCOL_RANGE_JPEG,
-                                   f->colorspace == AVCOL_SPC_BT2020_NCL, vpp_ok) &&
+        om_vd_prefer_vpp_for_yuv(app->backend_req, f->color_range == AVCOL_RANGE_JPEG, bt2020, vpp_ok,
+                                 app->yuv_overrides) &&
         vpp_init(app, true))
         app->path = OM_VD_PATH_VPP;
     if (app->path == OM_VD_PATH_NV12) {
@@ -3517,6 +3679,10 @@ static const char* prime_first_frame(App* app, bool vpp_ok) {
             frame_put(app, &f);
             return why;
         }
+    }
+    if (app->path == OM_VD_PATH_VPP && !app->vpp_sw_valid && sw_fmt != AV_PIX_FMT_NONE) {
+        app->vpp_sw_fmt = sw_fmt;
+        app->vpp_sw_valid = true;
     }
     app->pending = f;
     app->pending_raw = raw;
@@ -3578,7 +3744,7 @@ static const char* media_prepare(App* app, const char* path, char* play, size_t 
 static const char* media_swap(App* app, const char* path, const char* play, bool gif, bool intro_phase,
                               AVFormatContext* prepared) {
     frame_put(app, &app->pending);
-    destroy_video_buffers_ex(app, true, app->path == OM_VD_PATH_VPP);
+    destroy_video_buffers_ex(app, true, app->vpp_ready);
     for (Output* o = app->outputs; o; o = o->next) o->video_shown = false;  // frame 1 is damaged in full
     decoder_close(app);
     app->fmt = prepared;
@@ -3599,18 +3765,29 @@ static const char* media_swap(App* app, const char* path, const char* play, bool
     om_vd_loop_init(&app->lclock);
     const char* err = media_open(app, NULL);
     if (!err) err = maybe_downscale(app);
+    bool nv12_dmabuf_ok = fmt_advertised(app, DRMF_NV12) || (app->nv12_ext && app->yuv_create_immed);
+    bool vpp_ok = fmt_advertised(app, DRMF_XRGB8888) && vpp_supported(app);
+    if (!err) {
+        int next_path = om_vd_choose_path(app->backend_req, app->nv12_ext, nv12_dmabuf_ok, vpp_ok);
+        if (next_path == OM_VD_PATH_NONE) err = "no presentation path available";
+        else app->path = next_path;
+    }
     if (!err && app->vpp_ready) {
         int ow = 0, oh = 0, tw = 0, th = 0;
         largest_output_px(app, &ow, &oh);
         om_vd_vpp_target_size(app->vid_w, app->vid_h, ow, oh, &tw, &th);
-        if (tw != app->vpp_w || th != app->vpp_h) vpp_drop_ring(app);
+        int old_depth = app->vpp_sw_valid ? pix_fmt_bit_depth(app->vpp_sw_fmt) : 0;
+        int new_depth = pix_fmt_bit_depth((enum AVPixelFormat)app->fmt->streams[app->vs]->codecpar->format);
+        bool depth_changed = old_depth > 0 && new_depth > 0 && old_depth != new_depth;
+        if (tw != app->vpp_w || th != app->vpp_h || depth_changed) vpp_drop_ring(app);
     }
     if (!err) err = decoder_open(app, 0);
     if (err) return err;
     if (app->path == OM_VD_PATH_VPP && !vpp_init(app, true)) return "VideoProc re-init failed";
-    bool vpp_ok = fmt_advertised(app, DRMF_XRGB8888) && vpp_supported(app);
     err = prime_first_frame(app, vpp_ok);
     if (err) return err;
+    if (app->path != OM_VD_PATH_VPP && app->vpp_ready) vpp_drop_ring(app);
+    hypr_sync_yuv(app);
     app->divisor = om_vd_frame_divisor(app->vid_fps, fps_cap(app));
     app->tick_wanted = true;
     return NULL;
