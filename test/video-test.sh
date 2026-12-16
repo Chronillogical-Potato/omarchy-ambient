@@ -302,11 +302,33 @@ int main(void) {
     assert(om_vd_pool_size(OM_VD_CODEC_H264, 0, 0, 0, 1920, 1088, 4) == 0);    // nothing known
     assert(om_vd_pool_size(OM_VD_CODEC_H264, 41, 4, 0, 0, 0, 4) == 0);         // size not known yet
 
+    // Omarchy's 4K theme loop (1-synth-scape.mp4: High@6.0, 3840x2720, SPS
+    // max_num_ref_frames 16, no reordering, every P frame a reference): 23
+    // surfaces by the DPB, 19 once the held frames count inside it.
+    assert(om_vd_pool_size(OM_VD_CODEC_H264, 60, 16, 0, 3840, 2720, 6) == 23);
+    assert(om_vd_pool_overlap(23, OM_VD_CODEC_H264, 16, 0, 6) == 19);
+    assert(om_vd_pool_overlap(om_vd_pool_size(OM_VD_CODEC_H264, 60, 16, 0, 3840, 2720, 5), OM_VD_CODEC_H264, 16, 0, 5) == 19);
+    assert(om_vd_pool_overlap(9, OM_VD_CODEC_H264, 4, 0, 6) == 9);      // fewer refs than held frames: no overlap
+    assert(om_vd_pool_overlap(23, OM_VD_CODEC_H264, 16, 2, 6) == 23);   // B-frames: held frames leave the DPB
+    assert(om_vd_pool_overlap(21, OM_VD_CODEC_HEVC, 16, 0, 4) == 21);   // HEVC's RPS drops references early
+    assert(om_vd_pool_overlap(18, OM_VD_CODEC_H264, 16, 0, 1) == 18);   // VideoProc's one spare: nothing to save
+    assert(om_vd_pool_overlap(0, OM_VD_CODEC_H264, 16, 0, 6) == 0);     // library default stays
+    assert(om_vd_pool_overlap(23, OM_VD_CODEC_H264, 16, 0, 6) > 16);    // never below the DPB itself
+
+    // A right-sized pool is given up on ENOMEM at once, otherwise after 3 errors in a row.
+    assert(!om_vd_slim_pool_should_fail(1, false) && !om_vd_slim_pool_should_fail(2, false));
+    assert(om_vd_slim_pool_should_fail(3, false) && om_vd_slim_pool_should_fail(1, true));
+
     // i965 named up front on Sandy Bridge, Ivy Bridge and Haswell only.
     assert(om_vd_intel_prefers_i965(0x8086, 0x0166));   // HD 4000 (Mac mini 2012)
     assert(om_vd_intel_prefers_i965(0x8086, 0x0a26));   // Haswell ULT
     assert(om_vd_intel_prefers_i965(0x8086, 0x0d26));   // Haswell Iris Pro
-    assert(!om_vd_intel_prefers_i965(0x8086, 0x162b));  // Broadwell Iris 6100: iHD
+    assert(om_vd_intel_prefers_i965(0x8086, 0x162b));   // Broadwell Iris 6100 (MacBook Pro 2015): i965, not C++ iHD
+    assert(om_vd_intel_prefers_i965(0x8086, 0x1616));   // Broadwell HD 5500
+    assert(om_vd_intel_prefers_i965(0x8086, 0x22b1));   // Braswell HD 405
+    assert(!om_vd_intel_prefers_i965(0x8086, 0x2200));  // outside Cherry View's graphics IDs
+    assert(!om_vd_intel_prefers_i965(0x8086, 0x1916));  // Skylake: iHD
+    assert(!om_vd_intel_prefers_i965(0x8086, 0x0f31));  // Bay Trail aside
     assert(!om_vd_intel_prefers_i965(0x8086, 0x3e9b));  // Coffee Lake: iHD
     assert(!om_vd_intel_prefers_i965(0x1002, 0x0166));  // not Intel
 
@@ -449,13 +471,33 @@ int main(void) {
     assert(om_vd_lru_free_slot(busy, since, NULL, 3) == 1);
 
     // Retire ring: two releases in one dispatch both keep their grace.
-    OmVdRetire rr = { { NULL, NULL }, 0 };
+    OmVdRetire rr = { { NULL, NULL }, 0, 0 };
     int r1 = 1, r2 = 2, r3 = 3;
     assert(om_vd_retire_push(&rr, &r1) == NULL && rr.n == 1);
     assert(om_vd_retire_push(&rr, &r2) == NULL && rr.n == 2);
     assert(om_vd_retire_push(&rr, &r3) == &r1 && rr.n == 2);  // the oldest ages out, FIFO
     assert(om_vd_retire_push(&rr, NULL) == NULL && rr.n == 2);
     assert(om_vd_retire_pop(&rr) == &r2 && om_vd_retire_pop(&rr) == &r3 && om_vd_retire_pop(&rr) == NULL && rr.n == 0);
+    // One release deep on a stateless V4L2 decoder, two on Intel's 3D ring.
+    assert(om_vd_retire_slots_for("v4l2_request") == 1 && om_vd_retire_slots_for("v4l2-request") == 1);
+    assert(om_vd_retire_slots_for("iHD") == 2 && om_vd_retire_slots_for("i965") == 2 && om_vd_retire_slots_for(NULL) == 2);
+    assert(om_vd_retire_set_cap(&rr, 1) && om_vd_retire_cap(&rr) == 1);
+    assert(om_vd_retire_push(&rr, &r1) == NULL && om_vd_retire_push(&rr, &r2) == &r1 && rr.n == 1);
+    assert(!om_vd_retire_set_cap(&rr, 2) && om_vd_retire_cap(&rr) == 1);  // not while a frame retires
+    assert(om_vd_retire_pop(&rr) == &r2 && rr.n == 0);
+    assert(!om_vd_retire_set_cap(&rr, 0) && !om_vd_retire_set_cap(&rr, 3));
+    assert(om_vd_retire_set_cap(&rr, 2) && om_vd_retire_cap(&rr) == 2);
+
+    // Lazy Wayland reads: steady playback wakes for the frame timer only.
+    assert(!om_vd_wl_wake_wanted(0.040, false, false, false, true, false, false));
+    assert(om_vd_wl_wake_wanted(0, false, false, false, true, false, false));      // disarmed: paused, blocked
+    assert(om_vd_wl_wake_wanted(0.5, false, false, false, true, false, false));    // a slow clip: releases in time
+    assert(om_vd_wl_wake_wanted(0.040, true, false, false, true, false, false));   // stalled
+    assert(om_vd_wl_wake_wanted(0.040, false, true, false, true, false, false));   // backpressure
+    assert(om_vd_wl_wake_wanted(0.040, false, false, true, true, false, false));   // a fade
+    assert(om_vd_wl_wake_wanted(0.040, false, false, false, false, false, false)); // frame 1 not shown
+    assert(om_vd_wl_wake_wanted(0.040, false, false, false, true, true, false));   // a frame callback
+    assert(om_vd_wl_wake_wanted(0.040, false, false, false, true, false, true));   // configured, not mapped
 
     // GIFs by signature.
     assert(om_vd_is_gif_magic((const unsigned char*)"GIF89a....", 10));
@@ -505,6 +547,13 @@ int main(void) {
     assert(om_vd_pkt_cache_fits(OM_VD_PKT_CACHE_MAX - 1000, 1000, OM_VD_PKT_CACHE_MAX));
     assert(!om_vd_pkt_cache_fits(OM_VD_PKT_CACHE_MAX - 999, 1000, OM_VD_PKT_CACHE_MAX));
     assert(!om_vd_pkt_cache_fits(0, OM_VD_PKT_CACHE_MAX + 1, OM_VD_PKT_CACHE_MAX));
+    // 2 MiB with RAM to spare (the page cache keeps the file hot), 8 MiB on a small machine.
+    assert(om_vd_pkt_cache_budget(false) == 2u * 1024u * 1024u && om_vd_pkt_cache_budget(true) == OM_VD_PKT_CACHE_MAX);
+    assert(!om_vd_pkt_cache_eligible_cap(true, 3692696, om_vd_pkt_cache_budget(false)));  // the 3.5 MiB 4K loop
+    assert(om_vd_pkt_cache_eligible_cap(true, 3692696, om_vd_pkt_cache_budget(true)));
+    assert(om_vd_pkt_cache_eligible_cap(true, 1500000, om_vd_pkt_cache_budget(false)));
+    assert(!om_vd_pkt_cache_eligible_cap(true, 1000, 0));  // OMARCHY_AMBIENT_VDIRECT_PKT_CACHE_MIB=0: off
+    assert(!om_vd_pkt_cache_fits(2u * 1024u * 1024u - 999, 1000, om_vd_pkt_cache_budget(false)));
 
     // Color routing: NV12 for ordinary narrow clips, VideoProc for full range / BT.2020.
     assert(!om_vd_prefer_vpp_for_color(OM_VD_REQ_AUTO, false, false, true));
@@ -660,6 +709,103 @@ EOF
         bash -c "jq -e 'has(\"ok\") and has(\"device\")' <<<'$probe' >/dev/null"
     fi
   fi
+fi
+
+# vdirect's control socket, CPU only: the engine's own ipc_drain/ipc_line
+# (main renamed), driven over a socketpair. No display, no VAAPI: a load of a
+# file that is no media fails in media_prepare, before anything is touched.
+# A load line names two absolute paths, past the old 1024-byte buffer.
+slim_dir=${OMARCHY_AMBIENT_SLIM_FFMPEG_DIR:-$(getent passwd "$(id -un)" | cut -d: -f6)/.cache/omarchy-ambient-slim-ffmpeg-$(uname -m)}
+glue=()
+for g in wlr-layer-shell-unstable-v1 xdg-shell fractional-scale-v1 viewporter linux-dmabuf-v1 alpha-modifier-v1 single-pixel-buffer-v1; do
+  [[ -f $ROOT/build/$g.c ]] && glue+=("$ROOT/build/$g.c")
+done
+av_cflags=() av_libs=()
+if [[ -f $slim_dir/lib/libavcodec.a ]]; then
+  av_cflags=("-I$slim_dir/include")
+  av_libs=("$slim_dir/lib/libavformat.a" "$slim_dir/lib/libavcodec.a" "$slim_dir/lib/libswscale.a" "$slim_dir/lib/libavutil.a" -lz)
+elif pkg-config --exists libavformat libavcodec libswscale libavutil 2>/dev/null; then
+  read -ra av_cflags <<<"$(pkg-config --cflags libavformat libavcodec libswscale libavutil)"
+  read -ra av_libs <<<"$(pkg-config --libs libavformat libavcodec libswscale libavutil)"
+fi
+if ((${#glue[@]} == 7)) && ((${#av_libs[@]} > 0)) && pkg-config --exists libva libva-drm wayland-client 2>/dev/null; then
+  cat >"$scratch/test_vdirect_ipc.c" <<'EOC'
+#define main vdirect_main
+#include "omarchy-ambient-vdirect.c"
+#undef main
+#include <assert.h>
+
+// Sends `line` in two pieces (the first without its newline) and returns the reply.
+static void roundtrip(App* app, const char* line, char* reply, size_t sz) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+    assert(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
+    IpcClient* c = &app->clients[0];
+    *c = (IpcClient){ .fd = sv[0], .generation = 1 };
+    size_t n = strlen(line), half = n / 2;
+    assert(write(sv[1], line, half) == (ssize_t)half);
+    ipc_drain(app, c);  // half a line: kept for the rest
+    assert(c->len == half);
+    assert(write(sv[1], line + half, n - half) == (ssize_t)(n - half) && write(sv[1], "\n", 1) == 1);
+    ipc_drain(app, c);
+    ssize_t r = read(sv[1], reply, sz - 1);
+    assert(r > 0);
+    reply[r] = '\0';
+    close(sv[1]);
+    if (c->fd >= 0) close(c->fd);
+    c->fd = -1;
+}
+
+int main(int argc, char** argv) {
+    assert(argc == 3);
+    static App st;
+    App* app = &st;
+    g_app = app;
+    app->ipc_fd = app->hypr_fd = app->uevent_fd = app->sfd = -1;
+    app->tfd_frame = app->tfd_house = app->tfd_fade = -1;
+    app->vs = -1;
+    app->muted = app->loop = true;
+    for (int i = 0; i < MAX_IPC_CLIENTS; i++) app->clients[i].fd = -1;
+    app->pc_budget = om_vd_pkt_cache_budget(false);
+    av_log_set_level(AV_LOG_QUIET);
+    const char* notmedia = argv[1];  // exists, > 1100 bytes, no media
+    const char* missing = argv[2];   // as long, does not exist
+    assert(strlen(notmedia) > 1100 && strlen(missing) > 1100);
+    static char line[4 * PATH_MAX + 256], esc1[2 * PATH_MAX], esc2[2 * PATH_MAX], reply[PATH_MAX * 4 + 1024];
+
+    json_escape(notmedia, esc1, sizeof(esc1));
+    json_escape(missing, esc2, sizeof(esc2));
+    snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s\",\"intro\":\"%s\",\"loop\":true}", esc1, esc2);
+    assert(strlen(line) > 2200);
+    roundtrip(app, line, reply, sizeof(reply));
+    assert(strstr(reply, "\"error\":\"invalid intro path\""));  // both paths read whole: the intro is checked
+
+    snprintf(line, sizeof(line), "{\"cmd\":\"load\",\"path\":\"%s\",\"loop\":true}", esc1);
+    assert(strlen(line) > 1100);
+    roundtrip(app, line, reply, sizeof(reply));
+    assert(strstr(reply, "\"ok\":false") && !strstr(reply, "invalid media path") && !strstr(reply, "missing cmd"));
+    assert(app->video_path[0] == '\0' && !app->dec);  // refused before anything changed
+
+    roundtrip(app, "{\"cmd\":\"status\"}", reply, sizeof(reply));
+    assert(strstr(reply, "\"backend\":\"vdirect\""));
+    assert(strstr(reply, "\"pc_bytes\":0,\"pc_budget\":2097152,\"pc_complete\":false"));
+    assert(strstr(reply, "\"retire_slots\":2"));
+    return 0;
+}
+EOC
+  long_dir=$scratch
+  for i in 1 2 3 4 5 6; do long_dir=$long_dir/$(printf 'd%.0s' {1..190})$i; done
+  mkdir -p "$long_dir"
+  echo "not a video" >"$long_dir/not-media.mp4"
+  # shellcheck disable=SC2046
+  assert "vdirect's IPC harness builds (engine source, main renamed) with -Wall -Wextra -Werror" \
+    cc -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror -I"$ROOT/build" -I"$ROOT/video" "${av_cflags[@]}" \
+    $(pkg-config --cflags libva libva-drm wayland-client) -o "$scratch/test_vdirect_ipc" "$scratch/test_vdirect_ipc.c" \
+    "${glue[@]}" "${av_libs[@]}" $(pkg-config --libs libva libva-drm wayland-client) -lpthread -lm
+  assert "a load line of two long paths (> 2 KiB) is read whole, and status reports pc_bytes/pc_budget/retire_slots" \
+    "$scratch/test_vdirect_ipc" "$long_dir/not-media.mp4" "$long_dir/missing-intro.mp4"
+else
+  echo "skip vdirect IPC harness: protocol glue (make build/omarchy-ambient-vdirect) or libav*/libva/wayland-client missing"
 fi
 
 # 2c. Engine routing in sources/video/run: OMARCHY_AMBIENT_VIDEO_BACKEND.
@@ -863,5 +1009,140 @@ printf 'fake-still3' >"$scratch/theme/plain.png"
 run_amb set-background "$scratch/theme/plain.png"
 assert "set-background on plain still runs omarchy-theme-bg-set" \
   grep -q "bg-set $scratch/theme/plain.png" "$scratch/mock.log"
+
+# 4. A new clip into the vdirect that runs (IPC load), in place: no unit
+# restart, no snapshot. Anything a restart is right for falls back to one.
+hot_run=$scratch/run/omarchy-ambient
+hot_sock=$hot_run/video.sock
+hot_live=$scratch/home/.local/state/omarchy/ambient
+hot_conf=$scratch/config/omarchy/ambient/background.conf
+cat >"$mock_bin/systemctl" <<EOF
+#!/bin/bash
+echo "systemctl \$*" >>"\$MOCK_LOG"
+[[ \$2 == is-active ]] && exit 1
+[[ \$* == *is-active* && -f '$scratch/unit-inactive' ]] && exit 1
+exit 0
+EOF
+cat >"$mock_bin/socat" <<EOF
+#!/bin/bash
+read -r line
+echo "socat \$*|\$line" >>"\$MOCK_LOG"
+case \$line in
+  *'"cmd":"status"'*) printf '{"ok":true,"status":"ok","backend":"%s"}\n' "\$(cat '$scratch/engine-backend' 2>/dev/null || echo vdirect)" ;;
+  *'"cmd":"load"'*)
+    if [[ -f '$scratch/load-fails' ]]; then echo '{"ok":false,"status":"error","error":"codec without a VAAPI path here"}'
+    else echo '{"ok":true,"status":"ok"}'; fi ;;
+  *) echo '{"ok":false,"status":"error"}' ;;
+esac
+EOF
+chmod +x "$mock_bin/systemctl" "$mock_bin/socat"
+hot_reset() {
+  rm -f "$hot_sock" "$scratch/unit-inactive" "$scratch/engine-backend" "$scratch/load-fails" "$hot_run/video-choice" "$hot_run/hotswap-expect"
+  run_amb set-background "$scratch/theme/hot-a.mp4" >/dev/null 2>&1  # no socket yet: a unit start writes video.sig
+  printf 'video %s\n' "$scratch/theme/hot-a.mp4" >"$hot_live"
+  python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$hot_sock"
+  : >"$scratch/mock.log"
+}
+loaded() { grep -qF "\"cmd\":\"load\",\"path\":\"$1\"" "$scratch/mock.log"; }
+restarted() { grep -q "^systemd-run .*supervise video $1\$" "$scratch/mock.log"; }
+
+if command -v python3 >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+  for f in hot-a hot-b hot-c; do printf 'fake-%s' "$f" >"$scratch/theme/$f.mp4"; done
+  hot_b=$(realpath "$scratch/theme/hot-b.mp4")
+  hot_reset
+  assert "a video unit records what it was launched with (video.sig)" test -s "$hot_run/video.sig"
+  run_amb set-background "$scratch/theme/hot-b.mp4"
+  assert "with vdirect running, a new clip is loaded in place" loaded "$hot_b"
+  assert "as a looping clip, after a status check" \
+    bash -c "grep -qF '\"cmd\":\"load\",\"path\":\"$hot_b\",\"loop\":true}' '$scratch/mock.log' &&
+      [ \$(grep -n '\"cmd\":\"status\"' '$scratch/mock.log' | head -1 | cut -d: -f1) -lt \$(grep -n '\"cmd\":\"load\"' '$scratch/mock.log' | cut -d: -f1) ]"
+  assert "no unit restart" bash -c "! grep -q '^systemd-run' '$scratch/mock.log' && ! grep -qx 'systemctl --user stop omarchy-ambient' '$scratch/mock.log'"
+  assert "and no snapshot of the outgoing frame" bash -c "! grep -q snapshot '$scratch/mock.log'"
+  assert_eq "the supervisor is handed the new clip (video-choice)" "$(cat "$hot_run/video-choice" 2>/dev/null)" "$hot_b"
+  assert "and background.conf saves it for the next login" grep -qx "choice=$hot_b" "$hot_conf"
+
+  hot_reset
+  : >"$scratch/load-fails"
+  run_amb set-background "$scratch/theme/hot-b.mp4"
+  assert "a load the engine refuses starts the unit over" bash -c "grep -qF '\"cmd\":\"load\"' '$scratch/mock.log' && grep -q '^systemd-run .*supervise video $hot_b\$' '$scratch/mock.log'"
+  assert "and hands the supervisor nothing" test ! -e "$hot_run/video-choice"
+
+  hot_reset
+  echo mpv >"$scratch/engine-backend"
+  run_amb set-background "$scratch/theme/hot-b.mp4"
+  assert "omarchy-ambient-video (no load) running: the unit starts over" bash -c "! grep -qF '\"cmd\":\"load\"' '$scratch/mock.log'"
+  assert "with the new clip" restarted "$hot_b"
+
+  hot_reset
+  : >"$scratch/unit-inactive"
+  run_amb set-background "$scratch/theme/hot-b.mp4"
+  assert "no live video unit: no IPC, a unit start" bash -c "! grep -q '^socat .*\"cmd\":\"load\"' '$scratch/mock.log' && grep -q '^systemd-run .*supervise video $hot_b\$' '$scratch/mock.log'"
+
+  hot_reset
+  printf 'fake %s\n' "$scratch/theme/hot-a.mp4" >"$hot_live"
+  run_amb set-background "$scratch/theme/hot-b.mp4"
+  assert "another live background (not video): a unit start" bash -c "! grep -qF '\"cmd\":\"load\"' '$scratch/mock.log'"
+  assert "for the clip" restarted "$hot_b"
+
+  hot_reset
+  sleep 30 &
+  saver_pid=$!
+  echo "$saver_pid" >"$hot_run/screensaver"
+  run_amb set-background "$scratch/theme/hot-b.mp4"
+  assert "a screensaver running (whose engine may hold the socket): a unit start" \
+    bash -c "! grep -qF '\"cmd\":\"load\"' '$scratch/mock.log' && grep -q '^systemd-run .*supervise video $hot_b\$' '$scratch/mock.log'"
+  kill "$saver_pid" 2>/dev/null
+  wait "$saver_pid" 2>/dev/null
+  rm -f "$hot_run/screensaver"
+
+  hot_reset
+  OMARCHY_AMBIENT_VIDEO_BACKEND=mpv run_amb set-background "$scratch/theme/hot-b.mp4"
+  assert "what it would be launched with changed (video.sig): no IPC, a unit start" \
+    bash -c "! grep -qE '\"cmd\":\"(status|load)\"' '$scratch/mock.log' && grep -q '^systemd-run .*supervise video $hot_b\$' '$scratch/mock.log'"
+
+  hot_reset
+  printf 'outputs=each\n' >"$scratch/config/omarchy/ambient/video.conf"
+  run_amb set-background "$scratch/theme/hot-b.mp4"
+  assert "one program per output (outputs=each): a unit start" bash -c "! grep -qF '\"cmd\":\"load\"' '$scratch/mock.log'"
+  rm -f "$scratch/config/omarchy/ambient/video.conf"
+
+  hot_reset
+  OMARCHY_AMBIENT_HOTSWAP=off run_amb set-background "$scratch/theme/hot-b.mp4"
+  assert "OMARCHY_AMBIENT_HOTSWAP=off always starts the unit over" \
+    bash -c "! grep -qF '\"cmd\":\"load\"' '$scratch/mock.log' && grep -q '^systemd-run .*supervise video $hot_b\$' '$scratch/mock.log'"
+
+  # A theme still with a loop: the loop goes in place, the still is set under
+  # it, and the supervisor is told to stay for that link (hotswap-expect).
+  hot_reset
+  ocean_still=$(realpath "$scratch/theme/ocean.jpg")
+  ocean_loop=$(realpath "$scratch/theme/loops/ocean.mp4")
+  run_amb set-background "$scratch/theme/ocean.jpg"
+  assert "a theme loop is loaded in place" loaded "$ocean_loop"
+  assert "without an intro" bash -c "! grep -q '\"intro\"' '$scratch/mock.log'"
+  assert "no unit restart and no snapshot for it" \
+    bash -c "! grep -q '^systemd-run' '$scratch/mock.log' && ! grep -q snapshot '$scratch/mock.log'"
+  assert "its still is set under it" grep -q "bg-set $ocean_still" "$scratch/mock.log"
+  assert_eq "and the supervisor stays for that link (hotswap-expect)" "$(cat "$hot_run/hotswap-expect" 2>/dev/null)" "$ocean_still"
+  assert "the loop is the saved background" grep -qx "choice=$ocean_loop" "$hot_conf"
+
+  # Intro and loop in vdirect: one load carries both.
+  vd_amb() { OMARCHY_AMBIENT_VDIRECT_BIN="$mock_bin/mock-vdirect" run_amb "$@"; }
+  rm -f "$hot_sock"
+  vd_amb set-background "$scratch/theme/hot-a.mp4" >/dev/null 2>&1  # video.sig names vdirect now
+  python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$hot_sock"
+  printf 'video %s\n' "$scratch/theme/hot-a.mp4" >"$hot_live"
+  : >"$scratch/mock.log"
+  dusk_intro=$(realpath "$scratch/theme/intros/dusk.mp4")
+  dusk_loop=$(realpath "$scratch/theme/loops/dusk.mp4")
+  vd_amb set-background "$scratch/theme/dusk.jpg"
+  assert "intro + loop are one load into the running vdirect" \
+    grep -qF "\"cmd\":\"load\",\"path\":\"$dusk_loop\",\"loop\":true,\"intro\":\"$dusk_intro\"" "$scratch/mock.log"
+  assert "no unit, no intro unit, no separate intro process" \
+    bash -c "! grep -q '^systemd-run' '$scratch/mock.log' && ! grep -q mock-vdirect '$scratch/mock.log'"
+  assert "the still goes under it" grep -q "bg-set $(realpath "$scratch/theme/dusk.jpg")" "$scratch/mock.log"
+  rm -f "$hot_sock" "$hot_live" "$hot_run/hotswap-expect" "$hot_run/video-choice"
+else
+  echo "skip IPC load hot-swap tests: python3 or jq missing"
+fi
 
 finish_tests

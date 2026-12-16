@@ -263,16 +263,47 @@ static inline int om_vd_pool_size(int codec, int level_idc, int refs, int reorde
     return dpb + 1 + extra;
 }
 
+// The frames the compositor holds are the newest decoded ones. In an H.264
+// stream without reordering whose sliding window keeps `refs` frames (P-only
+// hardware and zero-latency encodes: Omarchy's 4K theme loops declare 16),
+// those same surfaces are still in the DPB, so the `extra` held frames need
+// no surfaces of their own beyond OM_VD_OVERLAP_MARGIN (a non-reference
+// frame on screen, the IDR at a loop wrap). A stream that proves this wrong
+// runs out of surfaces (AVERROR(ENOMEM)) and gets the full pool back
+// (slim_pool_failed). `pool` as om_vd_pool_size made it.
+#define OM_VD_OVERLAP_MARGIN 2
+
+static inline int om_vd_pool_overlap(int pool, int codec, int refs, int reorder, int extra) {
+    if (pool <= 0 || codec != OM_VD_CODEC_H264 || reorder != 0) return pool;
+    if (extra <= OM_VD_OVERLAP_MARGIN || refs < extra) return pool;
+    int lean = pool - extra + OM_VD_OVERLAP_MARGIN;
+    return lean > refs ? lean : pool;
+}
+
+// A right-sized pool is given up for the library's only when it really ran
+// short: a surface the pool could not hand out (ENOMEM) at once, any other
+// error only once it repeats, so one corrupt packet never costs the savings.
+#define OM_VD_SLIM_FAIL_ERRORS 3
+
+static inline bool om_vd_slim_pool_should_fail(int consecutive_errors, bool enomem) {
+    return enomem || consecutive_errors >= OM_VD_SLIM_FAIL_ERRORS;
+}
+
 // ------------------------------------------------------------------ VAAPI driver choice
 
 // Intel Gen6/Gen7/Gen7.5 (Sandy Bridge, Ivy Bridge, Haswell, Bay Trail's
 // 0x0f.. aside) run on the legacy i965 VAAPI driver only: libva trying
 // iHD first loads iHD_drv_video.so and libstdc++ for nothing and keeps them
-// mapped. True for the PCI device IDs where i965 should be named up front.
+// mapped. Gen8 (Broadwell 0x16xx, Braswell/Cherry View 0x22b0-0x22bf) runs
+// on both, and i965 decodes and converts all it can there; iHD is C++ and
+// its STB_GNU_UNIQUE symbols make dlclose a no-op, so an unloaded decoder
+// still keeps some 4.7 MB of it mapped. True for the PCI device IDs where
+// i965 should be named up front.
 static inline bool om_vd_intel_prefers_i965(unsigned vendor, unsigned device) {
     if (vendor != 0x8086) return false;
     return (device >= 0x0100 && device <= 0x01ff) || (device >= 0x0400 && device <= 0x04ff) ||
-           (device >= 0x0a00 && device <= 0x0dff);
+           (device >= 0x0a00 && device <= 0x0dff) || (device >= 0x1600 && device <= 0x16ff) ||
+           (device >= 0x22b0 && device <= 0x22bf);
 }
 
 // A machine with this little memory plays with the smaller surface margin.
@@ -454,23 +485,66 @@ static inline int om_vd_lru_free_slot(const bool* busy, const double* since, con
 // sampling: each stays for two more releases (FIFO), so two releases in one
 // dispatch both keep their one-frame grace. Push returns the frame that ages
 // out (to give back to the decoder) or NULL.
+// `cap` (1..OM_VD_RETIRE_SLOTS; 0 means OM_VD_RETIRE_SLOTS) is how deep.
 #define OM_VD_RETIRE_SLOTS 2
 
 typedef struct {
     void* f[OM_VD_RETIRE_SLOTS];
     int n;
+    int cap;
 } OmVdRetire;
+
+static inline int om_vd_retire_cap(const OmVdRetire* r) {
+    return r->cap > 0 && r->cap <= OM_VD_RETIRE_SLOTS ? r->cap : OM_VD_RETIRE_SLOTS;
+}
+
+// How deep the grace runs for a VAAPI driver: Intel's 3D ring (i965, iHD)
+// can still sample a surface two releases after Hyprland let it go; a
+// stateless V4L2 decoder (v4l2_request: Asahi, Rockchip, Allwinner) gets a
+// frame of grace, as it never writes a surface the DPB still names.
+static inline int om_vd_retire_slots_for(const char* driver) {
+    if (driver && (strstr(driver, "v4l2_request") || strstr(driver, "v4l2-request"))) return 1;
+    return OM_VD_RETIRE_SLOTS;
+}
 
 static inline void* om_vd_retire_push(OmVdRetire* r, void* frame) {
     void* out = NULL;
     if (!frame) return NULL;
-    if (r->n == OM_VD_RETIRE_SLOTS) {
+    if (r->n >= om_vd_retire_cap(r)) {
         out = r->f[0];
-        for (int i = 1; i < OM_VD_RETIRE_SLOTS; i++) r->f[i - 1] = r->f[i];
-        r->n--;
+        for (int i = 1; i < r->n; i++) r->f[i - 1] = r->f[i];
+        r->f[--r->n] = NULL;
     }
     r->f[r->n++] = frame;
     return out;
+}
+
+// A new depth, taken only while the ring is empty (a decoder just opened):
+// false, and nothing changed, otherwise.
+static inline bool om_vd_retire_set_cap(OmVdRetire* r, int cap) {
+    if (r->n != 0 || cap < 1 || cap > OM_VD_RETIRE_SLOTS) return false;
+    r->cap = cap;
+    return true;
+}
+
+// ------------------------------------------------------------------ Lazy Wayland reads
+
+// Past this far ahead, the frame timer is no reason to leave the socket
+// unread: a release the watchdog would otherwise mistake for a lost one.
+#define OM_VD_WL_LAZY_MAX_S 0.2
+
+// Whether the loop must wake for the Wayland socket by itself. In steady
+// playback the frame timer is armed (`armed_in`, seconds ahead; <= 0 when
+// disarmed) and what the compositor sends meanwhile (buffer releases) is
+// needed only by the next frame: the loop reads the socket when the timer
+// fires, before the frame, and sleeps through the rest. Anything that waits
+// on the compositor wakes it at once: a stall or backpressure (a release),
+// a fade, frame 1 not shown yet, a frame callback, a surface configured but
+// not mapped.
+static inline bool om_vd_wl_wake_wanted(double armed_in, bool stalled, bool blocked, bool fading, bool first_shown,
+                                        bool cb_pending, bool unmapped) {
+    if (armed_in <= 0 || armed_in > OM_VD_WL_LAZY_MAX_S) return true;
+    return stalled || blocked || fading || !first_shown || cb_pending || unmapped;
 }
 
 // Takes the oldest frame out (NULL when empty): for draining the ring.
@@ -540,9 +614,20 @@ static inline int om_vd_intro_argv(int argc, char* const* argv, int video_idx, c
 // Loops of a container this small are replayed from demuxed packets kept in
 // memory after the first pass: no seek and no read per loop.
 #define OM_VD_PKT_CACHE_MAX (8u * 1024u * 1024u)
+// With RAM to spare the page cache keeps a small loop's file hot by itself:
+// the copy in this process is worth it only for the smallest loops.
+#define OM_VD_PKT_CACHE_LEAN (2u * 1024u * 1024u)
+
+static inline size_t om_vd_pkt_cache_budget(bool low_ram) {
+    return low_ram ? OM_VD_PKT_CACHE_MAX : OM_VD_PKT_CACHE_LEAN;
+}
+
+static inline bool om_vd_pkt_cache_eligible_cap(bool loop, int64_t file_size, size_t cap) {
+    return loop && cap > 0 && file_size > 0 && file_size <= (int64_t)cap;
+}
 
 static inline bool om_vd_pkt_cache_eligible(bool loop, int64_t file_size) {
-    return loop && file_size > 0 && file_size <= (int64_t)OM_VD_PKT_CACHE_MAX;
+    return om_vd_pkt_cache_eligible_cap(loop, file_size, OM_VD_PKT_CACHE_MAX);
 }
 
 // One more packet of `add` bytes still fits the budget.

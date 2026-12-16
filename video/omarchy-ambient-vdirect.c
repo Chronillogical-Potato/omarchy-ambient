@@ -142,7 +142,8 @@ typedef struct Output {
 typedef struct {
     int fd;
     uint64_t generation;
-    char buf[1024];
+    // A load names two absolute paths, each possibly JSON-escaped.
+    char buf[2 * PATH_MAX + 256];
     size_t len;
 } IpcClient;
 
@@ -220,6 +221,7 @@ struct App {
     double start_time;
     AVRational tb;
     int extra_surfaces;
+    int extra_base;     // extra_surfaces without the retire ring's depth
     int pool_size;
     bool slim_pool_used, slim_pool_failed;
     int decode_errors;
@@ -228,6 +230,7 @@ struct App {
     AVPacket** pc;
     int pc_n, pc_cap, pc_pos;
     size_t pc_bytes;
+    size_t pc_budget;   // om_vd_pkt_cache_budget, or OMARCHY_AMBIENT_VDIRECT_PKT_CACHE_MIB
     bool pc_eligible;   // this file may be cached at all
     bool pc_recording;  // this pass started at the first packet and is being kept
     bool pc_complete;   // a whole pass is in memory: loops replay it
@@ -1639,9 +1642,12 @@ static enum AVPixelFormat get_format(AVCodecContext* ctx, const enum AVPixelForm
         // out at once, so it needs one spare surface, not the compositor's.
         int level = ctx->level > 0 ? ctx->level : app->level;
         int extra = app->path == OM_VD_PATH_VPP ? 1 : app->extra_surfaces;
+        int codec = pool_codec(ctx->codec_id);
         int want = app->slim_pool_failed ? 0
-                   : om_vd_pool_size(pool_codec(ctx->codec_id), level, ctx->refs, ctx->has_b_frames,
-                                     ctx->coded_width, ctx->coded_height, extra);
+                   : om_vd_pool_size(codec, level, ctx->refs, ctx->has_b_frames, ctx->coded_width,
+                                     ctx->coded_height, extra);
+        if (want > 0 && !getenv("OMARCHY_AMBIENT_VDIRECT_NO_OVERLAP_POOL"))
+            want = om_vd_pool_overlap(want, codec, ctx->refs, ctx->has_b_frames, extra);
         app->slim_pool_used = false;
         AVBufferRef* fr = NULL;
         if (avcodec_get_hw_frames_parameters(ctx, ctx->hw_device_ctx, AV_PIX_FMT_VAAPI, &fr) >= 0) {
@@ -1693,6 +1699,18 @@ static void prefer_i965_for(const char* node) {
     if (om_vd_intel_prefers_i965(vendor, device)) setenv("LIBVA_DRIVER_NAME", "i965", 0);
 }
 
+// The retire ring's depth for the driver just opened (vendor string or
+// LIBVA_DRIVER_NAME), or OMARCHY_AMBIENT_VDIRECT_RETIRE_SLOTS; the NV12
+// surface margin follows it. Taken only while no frame is retiring.
+static void retire_for_driver(App* app, const char* vendor) {
+    int a = om_vd_retire_slots_for(getenv("LIBVA_DRIVER_NAME"));
+    int b = om_vd_retire_slots_for(vendor);
+    int slots = a < b ? a : b, v = 0;
+    const char* forced = getenv("OMARCHY_AMBIENT_VDIRECT_RETIRE_SLOTS");
+    if (forced && parse_int(forced, &v) && v >= 1 && v <= OM_VD_RETIRE_SLOTS) slots = v;
+    if (om_vd_retire_set_cap(&app->retiring, slots)) app->extra_surfaces = app->extra_base + slots;
+}
+
 static bool open_hw_device_once(App* app) {
     const char* forced = getenv("OMARCHY_AMBIENT_VAAPI_DEVICE");
     char node[64];
@@ -1719,6 +1737,7 @@ static bool open_hw_device_once(App* app) {
             }
             app->va = va;
             snprintf(app->va_node, sizeof(app->va_node), "%s", node);
+            retire_for_driver(app, vend);
             return true;
         }
         if (i < 0) return false;
@@ -1777,18 +1796,33 @@ static bool header_complete(const AVFormatContext* fmt) {
 // and Matroska headers carry the codec, size and parameter sets, so the
 // stream-info pass (which decodes frames in software to learn them) runs
 // only when they are missing, and then on a short leash.
+static const char* media_inspect(App* app, bool* has_audio);
+
+// A container media_prepare opened and probed already (app->fmt set by
+// media_swap) is taken as it is: the file is not opened twice for a load.
 static const char* media_open(App* app, bool* has_audio) {
-    const char* open_path = app->play_path[0] ? app->play_path : app->video_path;
-    AVDictionary* opts = NULL;
-    av_dict_set(&opts, "protocol_whitelist", "file", 0);
-    int rc = avformat_open_input(&app->fmt, open_path, NULL, &opts);
-    av_dict_free(&opts);
-    if (rc < 0) return "cannot open media";
-    if (!header_complete(app->fmt)) {
-        app->fmt->probesize = 256 * 1024;
-        app->fmt->max_analyze_duration = 500000;
-        if (avformat_find_stream_info(app->fmt, NULL) < 0) return "cannot read stream info";
+    if (!app->fmt) {
+        const char* open_path = app->play_path[0] ? app->play_path : app->video_path;
+        AVDictionary* opts = NULL;
+        av_dict_set(&opts, "protocol_whitelist", "file", 0);
+        int rc = avformat_open_input(&app->fmt, open_path, NULL, &opts);
+        av_dict_free(&opts);
+        if (rc < 0) return "cannot open media";
+        if (!header_complete(app->fmt)) {
+            app->fmt->probesize = 256 * 1024;
+            app->fmt->max_analyze_duration = 500000;
+            if (avformat_find_stream_info(app->fmt, NULL) < 0) {
+                avformat_close_input(&app->fmt);
+                return "cannot read stream info";
+            }
+        }
     }
+    const char* err = media_inspect(app, has_audio);
+    if (err) avformat_close_input(&app->fmt);  // never adopted later as if it were good
+    return err;
+}
+
+static const char* media_inspect(App* app, bool* has_audio) {
     app->vs = av_find_best_stream(app->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (app->vs < 0) return "no video stream";
     if (has_audio) *has_audio = av_find_best_stream(app->fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) >= 0;
@@ -1807,7 +1841,8 @@ static const char* media_open(App* app, bool* has_audio) {
     app->start_time = st->start_time != AV_NOPTS_VALUE ? (double)st->start_time * av_q2d(st->time_base) : 0.0;
     app->duration = app->fmt->duration > 0 ? (double)app->fmt->duration / AV_TIME_BASE : 0.0;
     // An intro plays once: nothing of it is kept for loops.
-    app->pc_eligible = om_vd_pkt_cache_eligible(app->loop && !app->in_intro, app->fmt->pb ? avio_size(app->fmt->pb) : -1);
+    app->pc_eligible = om_vd_pkt_cache_eligible_cap(app->loop && !app->in_intro,
+                                                    app->fmt->pb ? avio_size(app->fmt->pb) : -1, app->pc_budget);
     return NULL;
 }
 
@@ -1847,7 +1882,7 @@ static void pc_keep(App* app, const AVPacket* pkt) {
     if (!app->pc_recording) return;
     size_t add = (size_t)pkt->size + AV_INPUT_BUFFER_PADDING_SIZE + sizeof(AVPacket) + sizeof(AVPacket*) + 64;
     for (int i = 0; i < pkt->side_data_elems; i++) add += pkt->side_data[i].size + sizeof(AVPacketSideData);
-    if (!om_vd_pkt_cache_fits(app->pc_bytes, add, OM_VD_PKT_CACHE_MAX)) {
+    if (!om_vd_pkt_cache_fits(app->pc_bytes, add, app->pc_budget)) {
         pc_abandon(app);
         return;
     }
@@ -2227,7 +2262,9 @@ static bool vpp_convert(App* app, const AVFrame* f, int slot) {
 
 // ------------------------------------------------------------------ Presentation
 
-static void destroy_video_buffers(App* app, bool keep_latched) {
+// keep_vpp: the VideoProc ring stays (a load of a clip of the same display
+// size), with the buffer on screen still the current one.
+static void destroy_video_buffers_ex(App* app, bool keep_latched, bool keep_vpp) {
     retire_drain(app);
     for (int i = 0; i < app->cache.count; i++) {
         OmVdCacheEntry* e = &app->cache.e[i];
@@ -2239,8 +2276,24 @@ static void destroy_video_buffers(App* app, bool keep_latched) {
         else wl_buffer_destroy(e->buffer);
     }
     memset(&app->cache, 0, sizeof(app->cache));
-    vpp_destroy(app, keep_latched);
-    app->current_buf = NULL;
+    bool cur_vpp = false;
+    if (keep_vpp && app->vpp_ready) {
+        for (int i = 0; i < VPP_RING; i++) cur_vpp |= app->current_buf && app->vpp_buf[i] == app->current_buf;
+    } else {
+        vpp_destroy(app, keep_latched);
+    }
+    if (!cur_vpp) app->current_buf = NULL;
+}
+
+static void destroy_video_buffers(App* app, bool keep_latched) {
+    destroy_video_buffers_ex(app, keep_latched, false);
+}
+
+// The VideoProc ring goes (its buffer on screen an orphan until replaced).
+static void vpp_drop_ring(App* app) {
+    for (int i = 0; i < VPP_RING; i++)
+        if (app->vpp_buf[i] && app->vpp_buf[i] == app->current_buf) app->current_buf = NULL;
+    vpp_destroy(app, true);
 }
 
 static bool can_present(const Output* o, double now) {
@@ -2568,8 +2621,10 @@ static int held_frames(const App* app) {
     return om_vd_cache_held(&app->cache) + (app->pending ? 1 : 0) + app->retiring.n;
 }
 
-static const char* media_prepare(App* app, const char* path, char* play, size_t play_sz, bool* gif);
-static const char* media_swap(App* app, const char* path, const char* play, bool gif, bool intro_phase);
+static const char* media_prepare(App* app, const char* path, char* play, size_t play_sz, bool* gif,
+                                 AVFormatContext** keep);
+static const char* media_swap(App* app, const char* path, const char* play, bool gif, bool intro_phase,
+                              AVFormatContext* prepared);
 
 // The intro ended: the loop takes over in place, under the intro's last
 // frame (latched on the same surfaces), due one frame duration after it, so
@@ -2580,8 +2635,9 @@ static void intro_to_loop(App* app) {
     double next_due = app->clock_base + app->last_pts + dur * (app->divisor > 1 ? app->divisor : 1);
     char play[PATH_MAX];
     bool gif = false;
-    const char* err = media_prepare(app, app->loop_path, play, sizeof(play), &gif);
-    if (!err) err = media_swap(app, app->loop_path, play, gif, false);
+    AVFormatContext* fmt = NULL;
+    const char* err = media_prepare(app, app->loop_path, play, sizeof(play), &gif, &fmt);
+    if (!err) err = media_swap(app, app->loop_path, play, gif, false, fmt);
     if (err) {
         char why[PATH_MAX + 128];
         snprintf(why, sizeof(why), "the loop after the intro cannot play here (%s)", err);
@@ -2629,9 +2685,15 @@ static void video_tick(App* app) {
                 return;
             }
             if (r < 0) {
+                app->decode_errors++;
                 if (app->slim_pool_used && !app->slim_pool_failed) {
+                    if (!om_vd_slim_pool_should_fail(app->decode_errors, r == AVERROR(ENOMEM)))
+                        continue;  // one bad packet: the next one decodes
                     // The right-sized pool was too small for this stream: the default one.
+                    fprintf(stderr, PROG ": decode failed with the right-sized pool (%d surfaces, %d errors: %s); "
+                            "the library's pool from now on\n", app->pool_size, app->decode_errors, av_err2str(r));
                     app->slim_pool_failed = true;
+                    app->decode_errors = 0;
                     double at = app->last_raw;
                     destroy_video_buffers(app, true);
                     decoder_close(app);
@@ -2640,7 +2702,7 @@ static void video_tick(App* app) {
                     if (err) fail_or_fallback(app, err);
                     continue;
                 }
-                if (++app->decode_errors > 30 || !app->first_frame_shown) {
+                if (app->decode_errors > 30 || !app->first_frame_shown) {
                     char why[128];
                     snprintf(why, sizeof(why), "decode failed: %s", av_err2str(r));
                     fail_or_fallback(app, why);
@@ -2703,6 +2765,29 @@ static void video_tick(App* app) {
             if (!begin_to_still(app, app->to_still, app->to_fade_ms)) app->to_still_started = true;
         }
     }
+}
+
+// Whether the Wayland socket wakes the loop by itself this iteration
+// (om_vd_wl_wake_wanted): in steady playback only the frame timer does, and
+// the socket is read then, before the frame.
+static bool wl_wake_wanted(const App* app) {
+    double armed_in = app->armed_due > 0 ? app->armed_due - now_mono() : 0;
+    bool cb = false, unmapped = false;
+    for (const Output* o = app->outputs; o; o = o->next) {
+        cb |= o->frame_cb || o->sub_frame_cb;
+        unmapped |= o->surface && !o->closed && (!o->configured || !o->mapped);
+    }
+    bool blocked = app->path == OM_VD_PATH_NV12 ? held_frames(app) >= app->extra_surfaces : false;
+    if (app->path == OM_VD_PATH_VPP && app->vpp_ready) {
+        bool cur[VPP_RING];
+        for (int i = 0; i < VPP_RING; i++) cur[i] = app->vpp_buf[i] && app->vpp_buf[i] == app->current_buf;
+        blocked = om_vd_lru_free_slot(app->vpp_busy, app->vpp_since, cur, VPP_RING) < 0;
+    }
+    static int eager = -1;  // OMARCHY_AMBIENT_VDIRECT_EAGER_WL: every event wakes the loop, as before
+    if (eager < 0) eager = getenv("OMARCHY_AMBIENT_VDIRECT_EAGER_WL") != NULL;
+    return eager ||
+           om_vd_wl_wake_wanted(armed_in, app->stalled, blocked, app->fade_kind != FADE_NONE, app->first_frame_shown,
+                                cb, unmapped);
 }
 
 static bool idle_now(const App* app) {
@@ -2982,7 +3067,8 @@ static void status_json(App* app, char* out, size_t out_sz) {
              "\"width\":%d,\"height\":%d,\"video_width\":%d,\"video_height\":%d,\"fps\":%.3f,"
              "\"pts\":%.3f,\"time_pos\":%.3f,\"loops\":%d,\"pool\":%d,\"slim_pool\":%s,\"nv12_ext\":%s,\"downscaled\":%s,"
              "\"outputs\":%d,\"visible_outputs\":%d,\"frames\":%" PRIu64 ",\"device\":\"%s\","
-             "\"in_intro\":%s,\"intro\":\"%s\"}",
+             "\"in_intro\":%s,\"intro\":\"%s\",\"pc_bytes\":%zu,\"pc_budget\":%zu,\"pc_complete\":%s,"
+             "\"retire_slots\":%d,\"extra_surfaces\":%d}",
              om_vd_path_name(app->path), media, app->first_frame_shown || app->still_on_parent ? "true" : "false",
              paused ? "true" : "false", app->user_paused ? "true" : "false",
              app->still_paused || (app->battery_paused && app->battery_mode == BAT_POSTER) ? "true" : "false",
@@ -2991,7 +3077,8 @@ static void status_json(App* app, char* out, size_t out_sz) {
              app->vid_w, app->vid_h, app->vid_w, app->vid_h, fps, app->last_pts, app->last_raw, app->lclock.passes,
              app->pool_size, app->slim_pool_used ? "true" : "false", app->nv12_ext ? "true" : "false",
              app->downscaled ? "true" : "false", outs, vis, app->presented, app->va_node,
-             app->in_intro ? "true" : "false", intro);
+             app->in_intro ? "true" : "false", intro, app->pc_bytes, app->pc_budget,
+             app->pc_complete ? "true" : "false", om_vd_retire_cap(&app->retiring), app->extra_surfaces);
 }
 
 // Ends a crossfade in flight, and lets go of a held still, for a load.
@@ -3022,9 +3109,14 @@ static void fade_cancel(App* app) {
 static const char* media_load(App* app, const char* path, const char* intro, bool loop) {
     char play[PATH_MAX], intro_play[PATH_MAX];
     bool gif = false, intro_gif = false;
-    const char* err = media_prepare(app, path, play, sizeof(play), &gif);
-    if (!err && intro[0]) err = media_prepare(app, intro, intro_play, sizeof(intro_play), &intro_gif);
-    if (err) return err;  // nothing changed: the current clip plays on
+    AVFormatContext *fmt = NULL, *intro_fmt = NULL;
+    const char* err = media_prepare(app, path, play, sizeof(play), &gif, intro[0] ? NULL : &fmt);
+    if (!err && intro[0]) err = media_prepare(app, intro, intro_play, sizeof(intro_play), &intro_gif, &intro_fmt);
+    if (err) {
+        avformat_close_input(&fmt);
+        avformat_close_input(&intro_fmt);
+        return err;  // nothing changed: the current clip plays on
+    }
     char prev[PATH_MAX];
     copy_path(prev, sizeof(prev), app->in_intro ? app->loop_path : app->video_path);
     bool prev_loop = app->loop, prev_once = app->once, prev_keep = app->keep_open;
@@ -3035,10 +3127,10 @@ static const char* media_load(App* app, const char* path, const char* intro, boo
     if (intro[0]) {
         copy_path(app->intro_path, sizeof(app->intro_path), intro);
         copy_path(app->loop_path, sizeof(app->loop_path), path);
-        err = media_swap(app, intro, intro_play, intro_gif, true);
+        err = media_swap(app, intro, intro_play, intro_gif, true, intro_fmt);  // the loop is opened at its turn
     } else {
         app->intro_path[0] = '\0';
-        err = media_swap(app, path, play, gif, false);
+        err = media_swap(app, path, play, gif, false, fmt);
     }
     if (err) {
         fprintf(stderr, PROG ": load failed (%s); back to %s\n", err, prev);
@@ -3047,8 +3139,9 @@ static const char* media_load(App* app, const char* path, const char* intro, boo
         app->keep_open = prev_keep;
         app->in_intro = false;
         bool pgif = false;
-        if (!prev[0] || media_prepare(app, prev, play, sizeof(play), &pgif) ||
-            media_swap(app, prev, play, pgif, false))
+        AVFormatContext* pfmt = NULL;
+        if (!prev[0] || media_prepare(app, prev, play, sizeof(play), &pgif, &pfmt) ||
+            media_swap(app, prev, play, pgif, false, pfmt))
             fprintf(stderr, PROG ": %s cannot play again either: holding the last frame\n", prev);
         app->need_rebase = true;
         return err;
@@ -3388,6 +3481,8 @@ static const char* prime_first_frame(App* app, bool vpp_ok) {
     double raw = 0, dur = 0;
     int r = decode_next(app, &f, &raw, &dur);
     if (r != 1 && app->slim_pool_used) {
+        fprintf(stderr, PROG ": frame 1 failed with the right-sized pool (%d surfaces: %s); the library's pool\n",
+                app->pool_size, r < 0 ? av_err2str(r) : "no frame");
         app->slim_pool_failed = true;
         decoder_close(app);
         const char* err = decoder_open(app, 0);
@@ -3434,7 +3529,11 @@ static const char* prime_first_frame(App* app, bool vpp_ok) {
 // A clip about to replace the one playing, checked without touching it: a
 // GIF gets (or finds) its cached H.264 copy (play; "" otherwise), and the
 // container must hold a video stream VAAPI decodes here, silent or muted.
-static const char* media_prepare(App* app, const char* path, char* play, size_t play_sz, bool* gif) {
+// keep: where the container goes when it is good, opened and probed, for
+// media_swap to take instead of opening the file again (closed otherwise).
+static const char* media_prepare(App* app, const char* path, char* play, size_t play_sz, bool* gif,
+                                 AVFormatContext** keep) {
+    if (keep) *keep = NULL;
     play[0] = '\0';
     *gif = path_is_gif(path);
     if (*gif) {
@@ -3462,7 +3561,8 @@ static const char* media_prepare(App* app, const char* path, char* play, size_t 
     if (!err && !codec_supported(fmt->streams[vs]->codecpar->codec_id)) err = "codec without a VAAPI path here";
     if (!err && !app->muted && av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) >= 0)
         err = "the video has sound and --mute was not given";
-    avformat_close_input(&fmt);
+    if (!err && keep) *keep = fmt;
+    else avformat_close_input(&fmt);
     return err;
 }
 
@@ -3473,11 +3573,15 @@ static const char* media_prepare(App* app, const char* path, char* play, size_t 
 // and surfaces: no black, no still, no new process. Frame 1 is left pending;
 // the caller schedules it. Called with the old decoder still open, so every
 // failure here leaves no clip playing: NULL, or why.
-static const char* media_swap(App* app, const char* path, const char* play, bool gif, bool intro_phase) {
+// `prepared`, media_prepare's container (or NULL), is taken over whatever
+// happens. A VideoProc ring whose size the new clip keeps stays as it is.
+static const char* media_swap(App* app, const char* path, const char* play, bool gif, bool intro_phase,
+                              AVFormatContext* prepared) {
     frame_put(app, &app->pending);
-    destroy_video_buffers(app, true);
+    destroy_video_buffers_ex(app, true, app->path == OM_VD_PATH_VPP);
     for (Output* o = app->outputs; o; o = o->next) o->video_shown = false;  // frame 1 is damaged in full
     decoder_close(app);
+    app->fmt = prepared;
     arm_frame(app, 0);
     malloc_trim(0);
     copy_path(app->video_path, sizeof(app->video_path), path);
@@ -3495,6 +3599,12 @@ static const char* media_swap(App* app, const char* path, const char* play, bool
     om_vd_loop_init(&app->lclock);
     const char* err = media_open(app, NULL);
     if (!err) err = maybe_downscale(app);
+    if (!err && app->vpp_ready) {
+        int ow = 0, oh = 0, tw = 0, th = 0;
+        largest_output_px(app, &ow, &oh);
+        om_vd_vpp_target_size(app->vid_w, app->vid_h, ow, oh, &tw, &th);
+        if (tw != app->vpp_w || th != app->vpp_h) vpp_drop_ring(app);
+    }
     if (!err) err = decoder_open(app, 0);
     if (err) return err;
     if (app->path == OM_VD_PATH_VPP && !vpp_init(app, true)) return "VideoProc re-init failed";
@@ -3636,7 +3746,12 @@ int main(int argc, char** argv) {
     // grace holds (two releases deep), so they never eat the slack the
     // compositor's late releases need.
     if (!app->low_ram && om_vd_low_ram(mem_total_mib(), LOW_RAM_MIB)) app->low_ram = true;
-    app->extra_surfaces = (app->low_ram ? 3 : 4) + OM_VD_RETIRE_SLOTS;
+    app->extra_base = app->low_ram ? 3 : 4;
+    app->extra_surfaces = app->extra_base + OM_VD_RETIRE_SLOTS;  // the driver may make the ring shallower
+    app->pc_budget = om_vd_pkt_cache_budget(app->low_ram);
+    int pc_mib = 0;
+    if (parse_int(env_or("OMARCHY_AMBIENT_VDIRECT_PKT_CACHE_MIB", ""), &pc_mib) && pc_mib >= 0 && pc_mib <= 64)
+        app->pc_budget = (size_t)pc_mib * 1024u * 1024u;
     av_log_set_level(getenv("OMARCHY_AMBIENT_VDIRECT_DEBUG") ? AV_LOG_VERBOSE : AV_LOG_FATAL);
 
     if (probe) return run_probe(app);
@@ -3779,11 +3894,15 @@ int main(int argc, char** argv) {
         int slot[PF_FIXED + MAX_IPC_CLIENTS];
         int fds[PF_FIXED] = { fd_wl, app->tfd_frame, app->tfd_house, app->tfd_fade, app->sfd, app->ipc_fd, app->hypr_fd,
                               app->uevent_fd };
+        // Steady playback sleeps through buffer releases (one wakeup per
+        // frame, not two): the socket is still polled for a hang-up, and read
+        // below whenever anything else wakes the loop.
+        bool wl_wake = wl_wake_wanted(app);
         int n = 0;
         for (int k = 0; k < PF_FIXED; k++) {
             if (fds[k] < 0) continue;
             slot[n] = k;
-            pfd[n++] = (struct pollfd){ fds[k], POLLIN, 0 };
+            pfd[n++] = (struct pollfd){ fds[k], (short)(k == PF_WL && !wl_wake ? 0 : POLLIN), 0 };
         }
         for (int i = 0; i < MAX_IPC_CLIENTS; i++) {
             if (app->clients[i].fd < 0) continue;
@@ -3798,6 +3917,12 @@ int main(int argc, char** argv) {
         }
         short rev[PF_FIXED + MAX_IPC_CLIENTS] = { 0 };
         for (int i = 0; pr > 0 && i < n; i++) rev[slot[i]] = pfd[i].revents;
+        if (!wl_wake && pr > 0 && !(rev[PF_WL] & POLLIN)) {
+            // Woken by something else (the frame timer, mostly): whatever the
+            // compositor queued meanwhile is read now, before the frame.
+            struct pollfd q = { fd_wl, POLLIN, 0 };
+            if (poll(&q, 1, 0) > 0) rev[PF_WL] |= q.revents;
+        }
         if (rev[PF_WL] & POLLIN) {
             if (wl_display_read_events(app->dpy) < 0) {
                 app->exit_code = 1;

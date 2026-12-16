@@ -65,6 +65,16 @@ BLOCKLIST_CONF=$CONFIG_DIR/blocklist
 ALWAYS_ANIMATE_FILE=$RUN_DIR/always-animate
 # Control Unix socket exposed by omarchy-ambient-video for snapshots & fades.
 VIDEO_SOCK=$RUN_DIR/video.sock
+# What the running video unit was launched with besides its clip (engine,
+# backend, battery mode, fps, audio, outputs): a clip loaded into it in place
+# (video_hot_load) must not need anything else to change.
+VIDEO_SIG_FILE=$RUN_DIR/video.sig
+# The current/background link set under a clip loaded in place, so the
+# supervisor stays (instead of ending as for an ordinary background).
+HOTSWAP_EXPECT_FILE=$RUN_DIR/hotswap-expect
+# The clip a load put in the running engine: the supervisor takes it as its
+# choice (status, poster, a restarted program) when this file is written.
+VIDEO_CHOICE_FILE=$RUN_DIR/video-choice
 # PID of an in-flight one-shot theme intro (or "unit" when it runs in
 # INTRO_UNIT), so a newer switch preempts it cleanly.
 INTRO_PID_FILE=$RUN_DIR/intro.pid
@@ -273,10 +283,74 @@ is_video_path() {
   esac
 }
 
+# video_ipc <json> [seconds]: with seconds, the reply may take that long (a
+# load that transcodes a GIF does); otherwise socat's own half-second after
+# the request is sent, and 2 s of silence at most.
 video_ipc() {
   [[ -S $VIDEO_SOCK ]] || return 1
   command -v socat >/dev/null 2>&1 || return 1
-  printf '%s\n' "$1" | socat -T 2 - "UNIX-CONNECT:$VIDEO_SOCK" 2>/dev/null
+  if [[ -n ${2:-} ]]; then
+    printf '%s\n' "$1" | socat -t "$2" -T "$2" - "UNIX-CONNECT:$VIDEO_SOCK" 2>/dev/null
+  else
+    printf '%s\n' "$1" | socat -T 2 - "UNIX-CONNECT:$VIDEO_SOCK" 2>/dev/null
+  fi
+}
+
+# What a video unit started now would run with, besides its clip.
+video_launch_sig() {
+  local dir vbin
+  dir=$(source_dir video 2>/dev/null) || return 1
+  vbin=$(video_play_bin 2>/dev/null) || return 1
+  printf '%s|%s|%s|%s|%s|%s|%s\n' "$vbin" "$(stat -c '%Y:%s' "$vbin" 2>/dev/null)" \
+    "${OMARCHY_AMBIENT_VIDEO_BACKEND:-auto}" "$(setting video "$dir" outputs each)" "$(battery_mode video "$dir")" \
+    "$(setting video "$dir" fps)" "$(setting video "$dir" audio off)"
+}
+
+# video_hot_load <clip> [intro]: plays the clip (after the intro) in the
+# vdirect engine that runs now, in place under its frame on screen: no unit
+# restart, no snapshot, no new process. Fails, having changed nothing,
+# whenever a restart is the right answer: no live video unit, a screensaver
+# on the socket, an engine other than vdirect, one program per output, or
+# anything it would be launched with now that differs. A load the engine
+# refuses leaves it on its clip (or its last frame) for the restart.
+video_hot_load() {
+  local media=$1 intro=${2:-} id= choice= dir sig= want reply
+  [[ ${OMARCHY_AMBIENT_HOTSWAP:-on} != off ]] || return 1
+  [[ -S $VIDEO_SOCK ]] || return 1
+  systemctl --user -q is-active "$UNIT" 2>/dev/null || return 1
+  read -r id choice 2>/dev/null <"$LIVE_FILE" || return 1
+  [[ $id == video ]] || return 1
+  screensaver_running && return 1
+  dir=$(source_dir video 2>/dev/null) || return 1
+  [[ $(setting video "$dir" outputs each) == all ]] || return 1
+  read -r sig 2>/dev/null <"$VIDEO_SIG_FILE" || return 1
+  want=$(video_launch_sig) && [[ $sig == "$want" ]] || return 1
+  reply=$(video_ipc '{"cmd":"status"}') || return 1
+  [[ $(jq -r '.backend // empty' <<<"$reply" 2>/dev/null) == vdirect ]] || return 1
+  reply=$(video_ipc "$(jq -cn --arg path "$media" --arg intro "$intro" \
+    '{cmd:"load",path:$path,loop:true} + (if $intro == "" then {} else {intro:$intro} end)')" 30) || return 1
+  [[ $(jq -r '.ok // false' <<<"$reply" 2>/dev/null) == true ]] || return 1
+  mkdir -p "$RUN_DIR"
+  printf '%s\n' "$media" >"$VIDEO_CHOICE_FILE"
+  return 0
+}
+
+# The link Ambient sets under a clip it loaded in place: the supervisor
+# stays for it (hotswap_expected).
+hotswap_expect() {
+  mkdir -p "$RUN_DIR" && printf '%s\n' "$1" >"$HOTSWAP_EXPECT_FILE"
+}
+
+# The background link now is the one a load in place set, at most 10 s ago.
+# Kept, not consumed: a theme switch may write the link more than once.
+hotswap_expected() {
+  local expected= target mtime now
+  [[ -f $HOTSWAP_EXPECT_FILE ]] || return 1
+  read -r expected 2>/dev/null <"$HOTSWAP_EXPECT_FILE"
+  target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) || return 1
+  mtime=$(stat -c %Y "$HOTSWAP_EXPECT_FILE" 2>/dev/null || echo 0)
+  printf -v now '%(%s)T' -1
+  [[ -n $expected && $expected == "$target" ]] && ((now - mtime <= 10))
 }
 
 # Captures the outgoing background frame (live video snapshot or current still)
@@ -1203,11 +1277,17 @@ supervise() {
           IFS='|' read -r fs_dir fs_ev fs_file <<<"${event#fs>>}"
           fs_dir=${fs_dir%/}
           if [[ $fs_dir == "$STATE_DIR/current" && ($fs_ev == *CREATE* || $fs_ev == *MOVED_TO*) ]]; then
-            [[ $fs_file == background ]] && { background_changed; exit 0; }
+            if [[ $fs_file == background ]] && ! video_link_kept; then
+              background_changed
+              exit 0
+            fi
             if ((SECONDS >= next_tick)); then next_tick=$((SECONDS + tick)); evaluate; fi
             continue
           elif [[ $fs_dir == "$RUN_DIR" && ($fs_ev == *CLOSE_WRITE* || $fs_ev == *CREATE* || $fs_ev == *DELETE*) ]]; then
-            if [[ $fs_file != screensaver && $fs_file != always-animate ]]; then
+            if [[ $fs_file == video-choice ]]; then
+              [[ $fs_ev == *CLOSE_WRITE* ]] && take_video_choice
+              continue
+            elif [[ $fs_file != screensaver && $fs_file != always-animate ]]; then
               if ((SECONDS >= next_tick)); then next_tick=$((SECONDS + tick)); evaluate; fi
               continue
             fi
@@ -1306,12 +1386,35 @@ clear_background() {
 # menu comes straight back to Ambient (_on-bg-change), which saves it itself:
 # clearing here could race with that save and lose it at the next login.
 background_changed() {
-  local target
-  if [[ -f $OWE_TAKEOVER_MARKER ]] && target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) &&
-    { is_video_path "$target" || [[ -n $(find_theme_loop "$target") ]]; }; then
-    return 0
-  fi
+  background_routed && return 0
   clear_background
+}
+
+# While Ambient replaces OWE, a video or theme loop picked through Omarchy's
+# menu comes back to Ambient (_on-bg-change).
+background_routed() {
+  local target
+  [[ -f $OWE_TAKEOVER_MARKER ]] && target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) &&
+    { is_video_path "$target" || [[ -n $(find_theme_loop "$target") ]]; }
+}
+
+# A background link the live video stays for: one a load in place set, or,
+# while Ambient replaces OWE, one _on-bg-change hands back to Ambient, which
+# loads it in place or starts the unit over itself.
+video_link_kept() {
+  [[ $id == video && $placement == background ]] || return 1
+  hotswap_expected || background_routed
+}
+
+# The clip a load in place put in the engine is this supervisor's choice now.
+take_video_choice() {
+  local next=
+  [[ $id == video && $placement == background ]] || return 0
+  read -r next 2>/dev/null <"$VIDEO_CHOICE_FILE" || return 0
+  [[ -n $next && $next != "$choice" ]] || return 0
+  choice=$next
+  printf '%s %s\n' "$id" "$choice" >"$LIVE_FILE"
+  echo "loaded $choice"
 }
 
 # How the unit runs `omarchy-ambient <args>` after its supervisor stopped.
@@ -1346,7 +1449,14 @@ start_unit() {
     : >"$OWE_REPLACING"
   fi
   systemctl --user stop "$UNIT" 2>/dev/null
-  rm -f "$OWE_REPLACING"
+  rm -f "$OWE_REPLACING" "$VIDEO_CHOICE_FILE" "$HOTSWAP_EXPECT_FILE"
+  # A later load in place checks what this unit is launched with.
+  mkdir -p "$RUN_DIR"
+  if [[ $id == video ]] && video_launch_sig >"$VIDEO_SIG_FILE.tmp" 2>/dev/null; then
+    mv -f "$VIDEO_SIG_FILE.tmp" "$VIDEO_SIG_FILE"
+  else
+    rm -f "$VIDEO_SIG_FILE" "$VIDEO_SIG_FILE.tmp"
+  fi
   # ExecStopPost runs however the supervisor ended, SIGKILL and the OOM
   # killer included: an owed it held stopped never stays down.
   systemd-run --user --quiet --collect --unit="$UNIT" -p KillMode=mixed -p TimeoutStopSec=10 \
@@ -1393,6 +1503,8 @@ set_background_media() {
     if [[ -x $vbin ]]; then
       load_hyprland_plugin >/dev/null 2>&1 || true
       save_background video "$target"
+      # The running vdirect takes the clip in place; otherwise the unit starts over.
+      video_hot_load "$target" && return 0
       start_unit video "$target"
       return 0
     fi
@@ -1403,7 +1515,6 @@ set_background_media() {
   fi
 
   # Still image: check for theme intro (video -> background) or theme loop!
-  prev=$(capture_outgoing_still 2>/dev/null || true)
   intro=$(find_theme_intro "$target" 2>/dev/null || true)
   loop=$(find_theme_loop "$target" 2>/dev/null || true)
   bat_mode=$(battery_choice 2>/dev/null || echo 20fps)
@@ -1412,6 +1523,18 @@ set_background_media() {
      { ! on_battery || [[ $bat_mode == full || $bat_mode == 20fps ]]; }; then
     want_loop=true
   fi
+
+  # A loop (after its intro) the running vdirect takes in place: no restart,
+  # no snapshot of the outgoing frame, which stays on screen until the new
+  # clip's first frame replaces it. An intro needs vdirect for that.
+  if $want_loop && { [[ -z $intro ]] || [[ -x $vbin && $vbin != "$mpv_bin" ]]; } && video_hot_load "$loop" "$intro"; then
+    load_hyprland_plugin >/dev/null 2>&1 || true
+    hotswap_expect "$target"
+    theme_bg_set "$target" >/dev/null 2>&1 || true
+    save_background video "$loop"
+    return 0
+  fi
+  prev=$(capture_outgoing_still 2>/dev/null || true)
 
   if [[ -n $intro && -x $vbin ]]; then
     load_hyprland_plugin >/dev/null 2>&1 || true
@@ -1680,7 +1803,9 @@ owe_takeover() {
 
 owe_restore() {
   local prior= changed=false
-  rm -f "$OWE_REPLACING" "$BG_EXPECT_FILE"
+  # An intro still playing (its own unit, or a child) would draw over owed.
+  stop_active_intro
+  rm -f "$OWE_REPLACING" "$BG_EXPECT_FILE" "$HOTSWAP_EXPECT_FILE"
   if [[ -e $BG_WATCH_PATH || -e $BG_WATCH_SERVICE || -e $BG_RESTORE_SERVICE ]]; then
     systemctl --user disable --now "${BG_WATCH_PATH##*/}" >/dev/null 2>&1
     systemctl --user stop "${BG_WATCH_SERVICE##*/}" >/dev/null 2>&1

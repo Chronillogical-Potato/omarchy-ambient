@@ -403,6 +403,78 @@ assert "nor starts owed when it ends" bash -c "! test -e '$HOME/.owed/active'"
 "$AMBIENT" owe-takeover off
 assert "until Ambient hands it back" owed_active
 
+# ------------------------------------------------------------ a clip loaded in place
+# A video supervisor stays for the background link a load in place set
+# (hotswap-expect), and for a video or theme loop that _on-bg-change hands
+# back to Ambient under the takeover; it takes the loaded clip as its choice
+# (video-choice). Any other link still ends it.
+rundir=$XDG_RUNTIME_DIR/omarchy-ambient
+mkdir -p "$rundir"
+make_source "$scratch/sources" video $'name=Video\noutputs=all' 'exec sleep infinity'
+run_video_supervisor() {
+  : >"$scratch/log"
+  exec 9<>"$events"
+  "$AMBIENT" run video "$theme/clip.mp4" >"$scratch/log" 2>&1 &
+  supervisor=$!
+  eventually logged "started video $theme/clip.mp4 on *"
+}
+link_event() { echo "fs>>$HOME/.local/state/omarchy/current/|CREATE|background" >&9; }
+owed_systemd none
+run_video_supervisor
+ln -sfn "$theme/ocean.jpg" "$link"
+printf '%s\n' "$theme/ocean.jpg" >"$rundir/hotswap-expect"
+link_event
+printf '%s\n' "$theme/loops/ocean.mp4" >"$rundir/video-choice"
+echo "fs>>$rundir/|CLOSE_WRITE|video-choice" >&9
+assert "a video supervisor takes the clip a load put in its engine" eventually logged "loaded $theme/loops/ocean.mp4"
+assert "after staying for the link the load set (hotswap-expect)" kill -0 "$supervisor"
+assert_eq "the status names the loaded clip" "$(cat "$HOME/.local/state/omarchy/ambient" 2>/dev/null)" "video $theme/loops/ocean.mp4"
+ln -sfn "$theme/plain.png" "$link"
+link_event
+assert "any other link still ends it" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
+assert "as an ordinary background" logged "stopped"
+
+run_video_supervisor
+printf '%s\n' "$theme/ocean.jpg" >"$rundir/hotswap-expect"
+touch -d '1 minute ago' "$rundir/hotswap-expect"
+ln -sfn "$theme/ocean.jpg" "$link"
+link_event
+assert "a stale hotswap-expect is no reason to stay" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
+rm -f "$rundir/hotswap-expect"
+
+owed_systemd both
+"$AMBIENT" owe-takeover on
+run_video_supervisor
+ln -sfn "$theme/anim.gif" "$link"
+link_event
+echo "tick" >&9
+sleep 0.3
+assert "under the takeover a video picked through Omarchy's menu keeps the supervisor for _on-bg-change" kill -0 "$supervisor"
+ln -sfn "$theme/plain.png" "$link"
+link_event
+assert "while a plain still ends it" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
+"$AMBIENT" owe-takeover off
+rm -rf "$scratch/sources/video"
+
+# Handing OWE back (owe-takeover off, disable, uninstall) stops an intro
+# still playing first: it would draw over owed.
+owed_systemd both
+"$AMBIENT" owe-takeover on
+echo unit >"$rundir/intro.pid"
+reset_calls
+"$AMBIENT" owe-takeover off
+assert "handing OWE back stops an intro playing in its own unit" called "--user stop omarchy-ambient-intro.service"
+assert "and forgets it" test ! -e "$rundir/intro.pid"
+assert "before owed starts again" bash -c "[ \$(grep -nxF -- '--user stop omarchy-ambient-intro.service' '$calls' | cut -d: -f1) -lt \$(grep -nE -- '--user (enable --now|start) owed.service' '$calls' | head -1 | cut -d: -f1) ]"
+"$AMBIENT" owe-takeover on
+sleep 30 &
+intro_child=$!
+echo "$intro_child" >"$rundir/intro.pid"
+"$AMBIENT" owe-takeover off
+assert "and an intro child of set-background" eventually bash -c "! ps -o stat= -p $intro_child | grep -q '^[^Z]'"
+wait "$intro_child" 2>/dev/null
+owed_systemd both
+
 # ------------------------------------------------------------ install and remove
 stub omarchy 'exit 1'
 export OMARCHY_PATH=$scratch/no-omarchy
