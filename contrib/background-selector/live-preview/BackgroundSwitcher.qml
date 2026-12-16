@@ -1639,10 +1639,14 @@ Item {
               // frame with the morph. A theme's thumbnail keeps the full one.
               heroSource: card.selected && card.itemData && root.viewMode === "carousel" && !root.morphing
                 ? root.fileUrl(card.itemData.full || card.itemData.preview) : ""
-              thumbWidth: root.layout.tileW
-              thumbHeight: root.layout.tileH
-              heroWidth: root.expandedWidth
-              heroHeight: root.expandedHeight
+              // Qt Image.sourceSize is in physical pixels: scale by DPR on HiDPI/Retina
+              // panels (e.g. 2x on M2 Pro) while keeping 1x on <=2.5 GiB machines.
+              readonly property real cardDpr: root.memTotalKb > 0 && root.memTotalKb <= SelectorModel.LOW_MEMORY_KB
+                ? 1 : Math.min(2, Math.max(1, Screen.devicePixelRatio))
+              thumbWidth: Math.round(root.layout.tileW * cardDpr)
+              thumbHeight: Math.round(root.layout.tileH * cardDpr)
+              heroWidth: Math.round(root.expandedWidth * cardDpr)
+              heroHeight: Math.round(root.expandedHeight * cardDpr)
               skew: root.skewOffset * (1 - card.m)
               radius: 10 * card.m
               borderWidth: card.selected ? 3 : 1

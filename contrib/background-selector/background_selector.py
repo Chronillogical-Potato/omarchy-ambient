@@ -1888,7 +1888,20 @@ def _extract_single_video_poster(video_id):
 
 THEME_THUMB_W = 768
 THEME_THUMB_H = 432
+THEME_THUMB_HIDPI_W = 1536
+THEME_THUMB_HIDPI_H = 864
 THEME_THUMB_QUALITY = 84
+THEME_THUMB_HIDPI_QUALITY = 88
+
+
+def _theme_thumb_spec():
+    """Return (w, h, pil_quality, ffmpeg_q) for cached theme JPEG thumbnails:
+    1536x864 on >2.5 GiB machines (crisp 2x Retina hero/tiles on M2 Pro),
+    768x432 on <=2.5 GiB machines (fast decode on 1.8 GiB mini)."""
+    kb = mem_total_kb()
+    if kb > 0 and kb <= 2621440:
+        return THEME_THUMB_W, THEME_THUMB_H, THEME_THUMB_QUALITY, '5'
+    return THEME_THUMB_HIDPI_W, THEME_THUMB_HIDPI_H, THEME_THUMB_HIDPI_QUALITY, '3'
 
 
 def _load_pil_image():
@@ -1910,6 +1923,7 @@ def _generate_single_theme_thumb(item, pil_image=None, ffmpeg_bin=None):
     except OSError:
         pass
 
+    tw, th, tq, ffq = _theme_thumb_spec()
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f'.{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp')
 
@@ -1927,7 +1941,7 @@ def _generate_single_theme_thumb(item, pil_image=None, ffmpeg_bin=None):
                     im = im.convert('RGB')
                 w, h = im.size
                 if w > 0 and h > 0:
-                    target_ratio = THEME_THUMB_W / THEME_THUMB_H
+                    target_ratio = tw / th
                     cur_ratio = w / h
                     if abs(cur_ratio - target_ratio) > 0.01:
                         if cur_ratio > target_ratio:
@@ -1940,10 +1954,10 @@ def _generate_single_theme_thumb(item, pil_image=None, ffmpeg_bin=None):
                             im = im.crop((0, top, w, top + new_h))
                     resample = getattr(getattr(pil_image, 'Resampling', pil_image), 'LANCZOS', 1)
                     try:
-                        im = im.resize((THEME_THUMB_W, THEME_THUMB_H), resample=resample, reducing_gap=2.0)
+                        im = im.resize((tw, th), resample=resample, reducing_gap=2.0)
                     except TypeError:
-                        im = im.resize((THEME_THUMB_W, THEME_THUMB_H), resample=resample)
-                    im.save(str(tmp), format='JPEG', quality=THEME_THUMB_QUALITY, optimize=True)
+                        im = im.resize((tw, th), resample=resample)
+                    im.save(str(tmp), format='JPEG', quality=tq, optimize=True)
                     wrote_pil = True
         except Exception:
             tmp.unlink(missing_ok=True)
@@ -1954,15 +1968,15 @@ def _generate_single_theme_thumb(item, pil_image=None, ffmpeg_bin=None):
         if ffmpeg_bin:
             sp = _mod('subprocess')
             vf = (
-                f'scale={THEME_THUMB_W}:{THEME_THUMB_H}:force_original_aspect_ratio=increase,'
-                f'crop={THEME_THUMB_W}:{THEME_THUMB_H}:exact=1,format=yuvj420p'
+                f'scale={tw}:{th}:force_original_aspect_ratio=increase,'
+                f'crop={tw}:{th}:exact=1,format=yuvj420p'
             )
             try:
                 sp.run(
                     [
                         ffmpeg_bin, '-hide_banner', '-loglevel', 'error', '-y', '-threads', '1',
                         '-i', str(src), '-frames:v', '1', '-vf', vf,
-                        '-f', 'image2', '-c:v', 'mjpeg', '-q:v', '5', str(tmp),
+                        '-f', 'image2', '-c:v', 'mjpeg', '-q:v', ffq, str(tmp),
                     ],
                     stdout=sp.DEVNULL,
                     stderr=sp.DEVNULL,

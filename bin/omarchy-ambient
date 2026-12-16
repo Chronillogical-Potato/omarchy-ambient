@@ -1872,6 +1872,7 @@ Description=omarchy-ambient: play video backgrounds while it replaces OWE
 # unlink+symlink, which updates the directory watch (watching the symlink path
 # itself follows to the static target file and never fires on ln -nsf).
 PathChanged=%h/.local/state/omarchy/current
+TriggerLimitIntervalSec=0
 Unit=omarchy-ambient-bg.service
 
 [Install]
@@ -1889,6 +1890,10 @@ bg_watch_service_content() {
   cat <<EOF
 [Unit]
 Description=omarchy-ambient: hand a new video background to omarchy-ambient
+# omarchy-theme-set touches 6+ files inside current/ on every theme switch;
+# without disabling the default 5/10s start limit systemd hits start-limit-hit
+# and stops triggering theme intros and video loops on subsequent switches.
+StartLimitIntervalSec=0
 # Managed by omarchy-ambient; removed automatically on disable/uninstall.
 
 [Service]
@@ -1969,6 +1974,7 @@ owe_takeover() {
   write_if_changed "$BG_WATCH_SERVICE" "$(bg_watch_service_content)" && changed=true
   write_if_changed "$BG_RESTORE_SERVICE" "$(bg_restore_service_content)" && changed=true
   $changed && systemctl --user daemon-reload >/dev/null 2>&1
+  systemctl --user reset-failed "${BG_WATCH_SERVICE##*/}" >/dev/null 2>&1 || true
   systemctl --user enable --now "${BG_WATCH_PATH##*/}" >/dev/null 2>&1
   systemctl --user enable "${BG_RESTORE_SERVICE##*/}" >/dev/null 2>&1
   if owe_is_active; then

@@ -658,7 +658,7 @@ class ThemeIndexerAndLifecycle(unittest.TestCase):
   rose_jpg=self.cache/'themes/rose-custom.jpg'
   self.assertTrue(cat_jpg.is_file())
   self.assertTrue(rose_jpg.is_file())
-  self.assertEqual(saved_calls,[((768,432),'JPEG',84),((768,432),'JPEG',84)])
+  self.assertEqual(saved_calls,[((1536,864),'JPEG',88),((1536,864),'JPEG',88)])
   self.assertEqual(sorted(emitted),[f'catppuccin\t{cat_jpg}',f'rose-custom\t{rose_jpg}'])
   self.assertEqual([p.name for p in (self.cache/'themes').iterdir() if p.name.endswith('.tmp')],[])
 
@@ -717,7 +717,9 @@ class ThemeIndexerAndLifecycle(unittest.TestCase):
     if marker in (0xc0,0xc1,0xc2):
      jh,jw=struct.unpack('>HH',jpg_bytes[idx+3:idx+7]);dims=(jw,jh);break
     idx+=seg_len
-   self.assertEqual(dims,(768,432))
+   self.assertEqual(dims,(1536,864))
+   with patch.object(m,'mem_total_kb',return_value=1887436):
+    self.assertEqual(m._theme_thumb_spec(),(768,432,84,'5'))
 
   # 5. --warm-cache populates missing theme JPEG thumbs BEFORE writing snapshot-themes.tsv.
   cat_jpg.unlink()

@@ -638,6 +638,8 @@ assert "owe warm & intro-prepare succeed cleanly" bash -c "'$shim' warm && '$shi
 assert "owe --version reports omarchy-ambient 1:1 compat" bash -c "'$shim' --version | grep -q 'owe-compat 1:1'"
 assert "owe current prints current background basename" bash -c "[[ \$('$shim' current) == *.png || \$('$shim' current) == *.mp4 || \$('$shim' current) == none ]]"
 assert "owe refresh invokes on_background_change cleanly" bash -c "'$shim' refresh"
+assert "bg watch service disables start-limit burst for rapid theme switches" grep -qF "StartLimitIntervalSec=0" "$XDG_CONFIG_HOME/systemd/user/omarchy-ambient-bg.service"
+assert "bg watch path disables trigger limit for multi-file theme staging" grep -qF "TriggerLimitIntervalSec=0" "$XDG_CONFIG_HOME/systemd/user/omarchy-ambient-bg.path"
 # Switching to a plain still while an Ambient unit is active must stop Ambient
 # so a theme switch to a still always replaces the background.
 printf 'source=video\nchoice=%s\n' "$theme/clip.mp4" >"$XDG_CONFIG_HOME/omarchy/ambient/background.conf"
