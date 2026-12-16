@@ -2356,6 +2356,8 @@ static GLuint link_program(const char* vs_src, const char* fs_src) {
     glAttachShader(p, vs);
     glAttachShader(p, fs);
     glLinkProgram(p);
+    glDetachShader(p, vs);
+    glDetachShader(p, fs);
     glDeleteShader(vs);
     glDeleteShader(fs);
 
@@ -3210,6 +3212,7 @@ int main(int argc, char** argv) {
         if (app.inotify_fd >= 0) close(app.inotify_fd);
         return 1;
     }
+    glReleaseShaderCompiler();
 #ifdef __GLIBC__
     malloc_trim(0);
 #endif

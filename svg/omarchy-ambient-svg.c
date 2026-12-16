@@ -1878,8 +1878,11 @@ static bool init_egl_and_gl(App* app) {
     glAttachShader(app->prog, vs);
     glAttachShader(app->prog, fs);
     glLinkProgram(app->prog);
+    glDetachShader(app->prog, vs);
+    glDetachShader(app->prog, fs);
     glDeleteShader(vs);
     glDeleteShader(fs);
+    glReleaseShaderCompiler();
 
     GLint linked = 0;
     glGetProgramiv(app->prog, GL_LINK_STATUS, &linked);
