@@ -2,6 +2,9 @@
 
 #include "drm_dpms.h"
 #include "source_res.h"
+// A still is decoded once around a crossfade: no decoder thread pool, and no
+// glibc arenas left behind by threads that ran once.
+#define OM_STILL_MAX_THREADS 1
 #include "still_decode.h"
 #include "transcode.h"
 
@@ -52,6 +55,13 @@
 #define IPC_LINE_MAX      4096
 #define LOOP_EDL_COPIES   256
 #define LOOP_EDL_MAX_LEN  (1 << 20)
+
+// A still shown only while a one-shot clip fades in or out is decoded no
+// larger than this, whatever the panel: nobody reads detail in under a second.
+#define FADE_STILL_MAX_LONG   2560
+#define FADE_STILL_MAX_SHORT  1600
+// --to-still is decoded this long before the clip ends, not at startup.
+#define TO_STILL_PRELOAD_LEAD_S 1.0
 
 typedef EGLBoolean (*PFNEGLSWAPBUFFERSWITHDAMAGE_FN)(EGLDisplay, EGLSurface, const EGLint*, EGLint);
 
@@ -267,6 +277,10 @@ typedef struct App {
     bool fade_started;
     double fade_start_time;
     bool eof_transition_triggered;
+    bool eof_still_settled;    // the --to-still was presented: exited or video released
+    bool video_released;       // libmpv torn down under a held --to-still (--keep-open)
+    double to_still_check_at;  // when to next ask mpv how much of the clip is left
+    int probe_video_w, probe_video_h; // the container's size, until mpv reports its own
     AsyncStillJob* still_job;
 
     // Pause reasons (orthogonal!)
@@ -1119,18 +1133,52 @@ static void output_physical_size(const VideoOutput* out, int* pw, int* ph) {
     *ph = h < 1 ? 1 : h;
 }
 
-// The swapchain size: the physical size, or the video's own (source_res.h)
-// while only video shows. A still (from/to fades, a held poster) is drawn at
-// full resolution, and so is the preview, whose mask needs every pixel.
-static void output_desired_buffer_size(const VideoOutput* out, int pw, int ph, int* bw, int* bh) {
+// The video's display size: mpv's once it reports one, the container's until then.
+static void app_video_size(const App* app, int* vw, int* vh) {
+    if (app->mpv_video_w > 0 && app->mpv_video_h > 0) {
+        *vw = app->mpv_video_w;
+        *vh = app->mpv_video_h;
+    } else {
+        *vw = app->probe_video_w;
+        *vh = app->probe_video_h;
+    }
+}
+
+// The swapchain a video alone plays in: its own size (source_res.h) where a
+// viewport can scale it, else the physical size. The preview's mask needs
+// every pixel.
+static void output_source_buffer_size(const VideoOutput* out, int pw, int ph, int* bw, int* bh) {
     const App* app = out->app;
     *bw = pw;
     *bh = ph;
-    if (!out->viewport || !app->source_res || app->is_preview || app->poster_only_mode ||
-        app->still_mode != STILL_MODE_NONE || app->active_still.tex) {
+    if (!out->viewport || !app->source_res || app->is_preview || app->poster_only_mode) return;
+    int vw, vh;
+    app_video_size(app, &vw, &vh);
+    om_source_res_buffer_size(pw, ph, vw, vh, bw, bh);
+}
+
+// A one-shot clip's crossfades last under a second: the swapchain stays the
+// video's for them, rather than a full-panel one allocated for a few frames.
+// So it does for a --to-still shown without a fade just before exiting.
+static bool app_in_once_fade(const App* app) {
+    if (!app->once) return false;
+    return app->still_mode == STILL_MODE_FROM_FADE_OUT ||
+           app->still_mode == STILL_MODE_TO_FADE_IN ||
+           (app->eof_transition_triggered && !app->keep_open_eof);
+}
+
+// The swapchain size: the video's own while only video shows or a one-shot
+// clip crossfades. Any other still (a held poster, a fade of a looping
+// video) is drawn at full resolution.
+static void output_desired_buffer_size(const VideoOutput* out, int pw, int ph, int* bw, int* bh) {
+    const App* app = out->app;
+    if (!app_in_once_fade(app) &&
+        (app->still_mode != STILL_MODE_NONE || app->active_still.tex)) {
+        *bw = pw;
+        *bh = ph;
         return;
     }
-    om_source_res_buffer_size(pw, ph, app->mpv_video_w, app->mpv_video_h, bw, bh);
+    output_source_buffer_size(out, pw, ph, bw, bh);
 }
 
 static void output_update_geometry(VideoOutput* out) {
@@ -1552,6 +1600,35 @@ static void outputs_max_buffer_size(const App* app, int* out_w, int* out_h) {
     if (mh <= 0) mh = 1080;
     *out_w = mw;
     *out_h = mh;
+}
+
+// The size a still is decoded to when it shows only during a one-shot clip's
+// crossfade: the swapchain it is drawn into (see output_desired_buffer_size),
+// capped.
+static void fade_still_decode_size(const App* app, int* out_w, int* out_h) {
+    int mw = 0, mh = 0;
+    for (const VideoOutput* o = app->outputs; o; o = o->next) {
+        int pw = o->phys_w > 0 ? o->phys_w : o->buf_w;
+        int ph = o->phys_h > 0 ? o->phys_h : o->buf_h;
+        if (pw <= 0 || ph <= 0) continue;
+        int bw, bh;
+        output_source_buffer_size(o, pw, ph, &bw, &bh);
+        if (bw > mw) mw = bw;
+        if (bh > mh) mh = bh;
+    }
+    if (mw <= 0 || mh <= 0) outputs_max_buffer_size(app, &mw, &mh);
+
+    double longer = mw > mh ? mw : mh;
+    double shorter = mw > mh ? mh : mw;
+    double s = 1.0;
+    if (longer > FADE_STILL_MAX_LONG) s = FADE_STILL_MAX_LONG / longer;
+    if (shorter * s > FADE_STILL_MAX_SHORT) s = FADE_STILL_MAX_SHORT / shorter;
+    if (s < 1.0) {
+        mw = (int)lrint(mw * s);
+        mh = (int)lrint(mh * s);
+    }
+    *out_w = mw < 1 ? 1 : mw;
+    *out_h = mh < 1 ? 1 : mh;
 }
 
 static void app_request_all_redraw(App* app) {
@@ -2068,8 +2145,14 @@ static bool async_still_start(App* app, const char* path, int fade_ms,
         free(job);
         return false;
     }
+    // The --to-still of a clip that exits after its fade is only ever seen
+    // crossfading; one held under --keep-open is a wallpaper at full size.
     int mw = 0, mh = 0;
-    outputs_max_buffer_size(app, &mw, &mh);
+    if (for_to_still_preload && !app->keep_open_eof) {
+        fade_still_decode_size(app, &mw, &mh);
+    } else {
+        outputs_max_buffer_size(app, &mw, &mh);
+    }
     snprintf(job->path, sizeof(job->path), "%s", path);
     job->target_w = mw;
     job->target_h = mh;
@@ -2109,6 +2192,15 @@ static void start_fade_to_uploaded_still(App* app, int fade_ms, bool is_battery_
     app_request_all_redraw(app);
 }
 
+// The --once clip ended: crossfade to its uploaded --to-still.
+static void begin_eof_still_fade(App* app) {
+    app->eof_transition_triggered = true;
+    gpu_still_free(app, &app->active_still);
+    app->active_still = app->preloaded_to_still;
+    memset(&app->preloaded_to_still, 0, sizeof(app->preloaded_to_still));
+    start_fade_to_uploaded_still(app, app->to_fade_ms, false);
+}
+
 static void async_still_reap_if_done(App* app) {
     AsyncStillJob* job = app->still_job;
     if (!job) return;
@@ -2128,27 +2220,29 @@ static void async_still_reap_if_done(App* app) {
         }
     }
 
-    if (job->ok && !atomic_load(&job->cancelled)) {
-        if (job->for_to_still_preload) {
-            if (gpu_still_upload(app, &job->img, &app->preloaded_to_still)) {
-                if (app->mpv_eof && !app->eof_transition_triggered) {
-                    app->eof_transition_triggered = true;
-                    gpu_still_free(app, &app->active_still);
-                    app->active_still = app->preloaded_to_still;
-                    memset(&app->preloaded_to_still, 0, sizeof(app->preloaded_to_still));
-                    start_fade_to_uploaded_still(app, app->to_fade_ms, false);
-                }
-            }
+    if (job->for_to_still_preload) {
+        if (job->ok && !atomic_load(&job->cancelled) &&
+            gpu_still_upload(app, &job->img, &app->preloaded_to_still)) {
+            if (app->mpv_eof && !app->eof_transition_triggered) begin_eof_still_fade(app);
         } else {
-            if (gpu_still_upload(app, &job->img, &app->active_still)) {
-                start_fade_to_uploaded_still(app, job->fade_ms, job->for_battery_poster);
-                if (reply_client) {
-                    ipc_send_client_line(reply_client, "{\"ok\":true,\"status\":\"ok\"}");
-                }
-            } else if (reply_client) {
-                ipc_send_client_line(reply_client,
-                    "{\"ok\":false,\"status\":\"error\",\"error\":\"texture upload failed\"}");
+            // Nothing to fade to: the clip ends as one without --to-still
+            // does, rather than decoding again at every wakeup.
+            fprintf(stderr, "omarchy-ambient-video: warning: could not decode --to-still %s\n",
+                    job->path);
+            app->to_still_path[0] = '\0';
+            app_request_all_redraw(app);
+        }
+    } else if (job->ok && !atomic_load(&job->cancelled)) {
+        if (gpu_still_upload(app, &job->img, &app->active_still)) {
+            // Without video underneath there is nothing to crossfade over.
+            start_fade_to_uploaded_still(app, app->video_released ? 0 : job->fade_ms,
+                                         job->for_battery_poster);
+            if (reply_client) {
+                ipc_send_client_line(reply_client, "{\"ok\":true,\"status\":\"ok\"}");
             }
+        } else if (reply_client) {
+            ipc_send_client_line(reply_client,
+                "{\"ok\":false,\"status\":\"error\",\"error\":\"texture upload failed\"}");
         }
     } else if (reply_client) {
         ipc_send_client_line(reply_client,
@@ -2379,7 +2473,13 @@ static bool init_mpv_engine(App* app) {
     mpv_set_opt(app->mpv, "sid", "no");
     mpv_set_opt(app->mpv, "audio-display", "no");
     mpv_set_opt(app->mpv, "audio-fallback-to-null", "yes");
-    mpv_set_opt(app->mpv, "mute", (app->muted || app->is_preview) ? "yes" : "no");
+    bool silent = app->muted || app->is_preview;
+    mpv_set_opt(app->mpv, "mute", silent ? "yes" : "no");
+    if (silent) {
+        // Nothing would be heard: no audio decoder, no audio output opened.
+        mpv_set_opt(app->mpv, "aid", "no");
+        mpv_set_opt(app->mpv, "ao", "null");
+    }
 
     mpv_set_opt(app->mpv, "profile", "fast");
     mpv_set_opt(app->mpv, "scale", "bilinear");
@@ -2394,9 +2494,13 @@ static bool init_mpv_engine(App* app) {
     mpv_set_opt(app->mpv, "target-colorspace-hint", "no");
 
     // Low-RAM (<= 2560 MiB MemTotal) vs standard hwdec frame budget. A local
-    // file needs little demuxer cache: 8 MiB holds over a second of 4K.
-    mpv_set_opt(app->mpv, "demuxer-max-bytes", "8MiB");
-    mpv_set_opt(app->mpv, "hwdec-extra-frames", app->low_ram ? "1" : "2");
+    // file needs little demuxer cache: 8 MiB holds over a second of 4K. A
+    // one-shot clip lives for seconds and takes the smaller of each.
+    mpv_set_opt(app->mpv, "demuxer-max-bytes", app->once ? "2MiB" : "8MiB");
+    mpv_set_opt(app->mpv, "hwdec-extra-frames", (app->low_ram || app->once) ? "1" : "2");
+    // The hardware decoder does the work; each software decoder thread
+    // keeps its own frame contexts all the same.
+    mpv_set_opt(app->mpv, "vd-lavc-threads", "2");
     mpv_set_opt(app->mpv, "demuxer-max-back-bytes", "0");
     mpv_set_opt(app->mpv, "demuxer-readahead-secs", "1");
 
@@ -2470,6 +2574,25 @@ static bool init_mpv_engine(App* app) {
     app->mpv_copy_length = (copies > 1) ? copy_len : 0.0;
     app->mpv_pause_known = false;
     return true;
+}
+
+// Frees libmpv, its render context and the hardware decoder it holds open.
+static void release_mpv_engine(App* app) {
+    if (app->mpv_gl) {
+        egl_make_surfaceless_current(app);
+        mpv_render_context_set_update_callback(app->mpv_gl, NULL, NULL);
+        mpv_render_context_free(app->mpv_gl);
+        app->mpv_gl = NULL;
+    }
+    if (app->mpv) {
+        mpv_set_wakeup_callback(app->mpv, NULL, NULL);
+        mpv_terminate_destroy(app->mpv);
+        app->mpv = NULL;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (app->mpv_wakeup_pipe[i] >= 0) close(app->mpv_wakeup_pipe[i]);
+        app->mpv_wakeup_pipe[i] = -1;
+    }
 }
 
 static void mpv_apply_pause(App* app, bool paused) {
@@ -2598,12 +2721,29 @@ static bool mpv_drain_events_and_updates(App* app) {
     if (app->once && app->mpv_eof && !app->eof_transition_triggered) {
         if (app->to_still_path[0]) {
             if (app->preloaded_to_still.tex) {
-                app->eof_transition_triggered = true;
-                gpu_still_free(app, &app->active_still);
-                app->active_still = app->preloaded_to_still;
-                memset(&app->preloaded_to_still, 0, sizeof(app->preloaded_to_still));
-                start_fade_to_uploaded_still(app, app->to_fade_ms, false);
+                begin_eof_still_fade(app);
             } else if (!app->still_job) {
+                async_still_start(app, app->to_still_path, app->to_fade_ms, true, false, -1, 0);
+            }
+        }
+    }
+
+    // --to-still is decoded when the clip is about to end, and never while
+    // the --from-still is still up: neither its RGBA nor its texture sits
+    // beside the from-still's or idles through the clip. mpv is asked how
+    // much is left only when the last answer says it could be time (a pause
+    // just means asking again), and a clip that ends first decodes above.
+    if (app->once && app->to_still_path[0] && !app->mpv_eof && !app->eof_transition_triggered &&
+        !app->preloaded_to_still.tex && !app->still_job && app->mpv_ready &&
+        app->still_mode == STILL_MODE_NONE && !app->active_still.tex) {
+        double now = now_monotonic();
+        if (now >= app->to_still_check_at) {
+            double remaining = -1.0;
+            if (mpv_get_property(app->mpv, "time-remaining", MPV_FORMAT_DOUBLE, &remaining) < 0) {
+                app->to_still_check_at = now + 0.25;
+            } else if (remaining > TO_STILL_PRELOAD_LEAD_S) {
+                app->to_still_check_at = now + (remaining - TO_STILL_PRELOAD_LEAD_S);
+            } else {
                 async_still_start(app, app->to_still_path, app->to_fade_ms, true, false, -1, 0);
             }
         }
@@ -2896,6 +3036,37 @@ static void render_pending_outputs(App* app, double now) {
                 app->fade_started = false;
                 app->still_paused = true;
                 app_sync_pause_policy(app);
+            }
+        }
+    }
+
+    // The --once clip's --to-still covers every visible output (after its
+    // fade, or at once with --to-fade-ms 0): the video is never shown again.
+    // Without --keep-open the process is done; with it, the still is all
+    // that stays, so libmpv and its hardware decoder go.
+    if (app->once && app->eof_transition_triggered && !app->eof_still_settled &&
+        app->still_mode == STILL_MODE_STATIC_HELD) {
+        bool all_visible_presented = true;
+        for (VideoOutput* out = app->outputs; out; out = out->next) {
+            if (!out->configured || out->closed || output_should_skip_swaps(app, out)) continue;
+            if (out->held_still_swaps == 0) {
+                all_visible_presented = false;
+                out->need_redraw = true;
+            }
+        }
+        if (all_visible_presented) {
+            app->eof_still_settled = true;
+            if (!app->keep_open_eof) {
+                wl_display_flush(app->display);
+                g_quit = 1;
+            } else {
+                release_mpv_engine(app);
+                app->video_released = true;
+#ifdef __GLIBC__
+                malloc_trim(0);
+#endif
+                // The held still is drawn into a full-size swapchain.
+                app_request_all_redraw(app);
             }
         }
     }
@@ -3193,7 +3364,7 @@ static void ipc_handle_line(App* app, int client_idx, const char* line) {
         ipc_send_client_line(c, "{\"ok\":true,\"status\":\"ok\",\"paused\":true}");
     } else if (strcmp(cmd, "resume") == 0) {
         app->user_paused = false;
-        if (app->still_paused && !app->battery_poster_active) {
+        if (app->still_paused && !app->battery_poster_active && !app->video_released) {
             app->still_paused = false;
             if (app->active_still.tex) {
                 app->still_mode = STILL_MODE_FROM_FADE_OUT;
@@ -3338,7 +3509,8 @@ static void refresh_battery_policy(App* app, double now) {
 
     if (!app->is_preview && !app->is_screensaver && app->battery_mode == BAT_MODE_POSTER &&
         !app->poster_only_mode) {
-        if (app->on_battery && !app->battery_poster_active) {
+        // A one-shot clip that reached its --to-still has no video left to stop.
+        if (app->on_battery && !app->battery_poster_active && !app->eof_transition_triggered) {
             char poster_png[PATH_MAX];
             if (om_transcode_extract_poster(app->orig_media_path, poster_png, sizeof(poster_png))) {
                 async_still_start(app, poster_png, 350, false, true, -1, 0);
@@ -3438,6 +3610,7 @@ int main(int argc, char** argv) {
     // Startup hygiene BEFORE Wayland/EGL/driver threads
     setenv("CUDA_DISABLE_PERF_BOOST", "1", 0);
 #ifdef __GLIBC__
+    mallopt(M_ARENA_MAX, 2);
     mallopt(M_TRIM_THRESHOLD, 0);
     mallopt(M_MMAP_THRESHOLD, 128 * 1024);
 #endif
@@ -3630,6 +3803,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     snprintf(app.orig_media_path, sizeof(app.orig_media_path), "%s", app.input_arg);
+    app.probe_video_w = media_w;
+    app.probe_video_h = media_h;
 
     if (media_is_gif) {
         if (!om_transcode_prepare_gif(app.orig_media_path, app.play_media_path,
@@ -3755,8 +3930,11 @@ int main(int argc, char** argv) {
 
     // 3. Load optional --from-still transition image BEFORE starting video so frame 0 shows it
     if (app.from_still_path[0]) {
+        // A one-shot clip fades out of it in its own, smaller swapchain.
+        int from_w = max_bw, from_h = max_bh;
+        if (app.once) fade_still_decode_size(&app, &from_w, &from_h);
         OmStillImage from_img;
-        if (om_still_decode_file(app.from_still_path, max_bw, max_bh, &from_img)) {
+        if (om_still_decode_file(app.from_still_path, from_w, from_h, &from_img)) {
             if (gpu_still_upload(&app, &from_img, &app.active_still)) {
                 app.still_mode = STILL_MODE_FROM_FADE_OUT;
                 app.active_fade_ms = app.fade_ms;
@@ -3792,11 +3970,6 @@ int main(int argc, char** argv) {
             exit_code = 1;
             goto shutdown;
         }
-    }
-
-    // Preload --to-still asynchronously if --once --to-still was requested
-    if (app.once && app.to_still_path[0] && !app.poster_only_mode) {
-        async_still_start(&app, app.to_still_path, app.to_fade_ms, true, false, -1, 0);
     }
 
     // 5. Connect to Hyprland socket2 + query initial j/ambient occlusion & rects
@@ -4030,19 +4203,7 @@ shutdown:
     if (app.timer_fd >= 0) close(app.timer_fd);
     if (app.hypr_fd >= 0) close(app.hypr_fd);
 
-    if (app.mpv_gl) {
-        egl_make_surfaceless_current(&app);
-        mpv_render_context_set_update_callback(app.mpv_gl, NULL, NULL);
-        mpv_render_context_free(app.mpv_gl);
-        app.mpv_gl = NULL;
-    }
-    if (app.mpv) {
-        mpv_set_wakeup_callback(app.mpv, NULL, NULL);
-        mpv_terminate_destroy(app.mpv);
-        app.mpv = NULL;
-    }
-    if (app.mpv_wakeup_pipe[0] >= 0) close(app.mpv_wakeup_pipe[0]);
-    if (app.mpv_wakeup_pipe[1] >= 0) close(app.mpv_wakeup_pipe[1]);
+    release_mpv_engine(&app);
 
     if (app.egl_dpy != EGL_NO_DISPLAY) {
         if (egl_make_surfaceless_current(&app)) {

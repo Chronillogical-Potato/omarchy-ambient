@@ -609,6 +609,42 @@ int main(void) {
     assert(!om_vd_caps_has_key("unknown request", "yuv_overrides"));
     assert(!om_vd_caps_has_key(NULL, "yuv_overrides"));
 
+    // HDR YUV Color Management capability (`hdr_yuv_cm=1|0|unknown`) and NV12 HDR gate.
+    assert(om_vd_caps_hdr_yuv_cm("nv12_ext=1\nhdr_yuv_cm=1\n") == 1);
+    assert(om_vd_caps_hdr_yuv_cm("rects=1 hdr_yuv_cm=true version=4") == 1);
+    assert(om_vd_caps_hdr_yuv_cm("hdr_yuv_cm=yes") == 1);
+    assert(om_vd_caps_hdr_yuv_cm("{\"hdr_yuv_cm\": 1}") == 1);
+    assert(om_vd_caps_hdr_yuv_cm("{\"hdr_yuv_cm\": true}") == 1);
+    assert(om_vd_caps_hdr_yuv_cm("nv12_ext=1 yuv_cm=1") == 1);
+    assert(om_vd_caps_hdr_yuv_cm("nv12_ext=1\nhdr_yuv_cm=unknown\n") == 2);
+    assert(om_vd_caps_hdr_yuv_cm("rects=1 hdr_yuv_cm=unknown version=4") == 2);
+    assert(om_vd_caps_hdr_yuv_cm("{\"hdr_yuv_cm\": \"unknown\"}") == 2);
+    assert(om_vd_caps_hdr_yuv_cm("nv12_ext=1\nhdr_yuv_cm=0\n") == 0);
+    assert(om_vd_caps_hdr_yuv_cm("hdr_yuv_cm=false") == 0);
+    assert(om_vd_caps_hdr_yuv_cm("hdr_yuv_cm=no") == 0);
+    assert(om_vd_caps_hdr_yuv_cm("{\"hdr_yuv_cm\": 0}") == 0);
+    assert(om_vd_caps_hdr_yuv_cm("{\"hdr_yuv_cm\": false}") == 0);
+    assert(om_vd_caps_hdr_yuv_cm("nv12_ext=1\np010_ext=1\nyuv_overrides=none\n") == 0);
+    assert(om_vd_caps_hdr_yuv_cm("no_hdr_yuv_cm=1 no_yuv_cm=1") == 0);
+    assert(om_vd_caps_hdr_yuv_cm("hdr_yuv_cm=10") == 0);
+    assert(om_vd_caps_hdr_yuv_cm("hdr_yuv_cm=unknown2") == 0);
+    assert(om_vd_caps_hdr_yuv_cm("unknown request") == 0);
+    assert(om_vd_caps_hdr_yuv_cm("") == 0);
+    assert(om_vd_caps_hdr_yuv_cm(NULL) == 0);
+
+    // SDR vs HDR NV12 policy: SDR always allows NV12 when nv12_ext is present;
+    // HDR allows NV12 only when plugin advertises hdr_yuv_cm=1 or unknown.
+    assert(!om_vd_allow_nv12_on_output(false, false, 0));
+    assert(!om_vd_allow_nv12_on_output(false, false, 1));
+    assert(!om_vd_allow_nv12_on_output(false, true, 1));
+    assert(!om_vd_allow_nv12_on_output(false, true, 2));
+    assert(om_vd_allow_nv12_on_output(true, false, 0));   // SDR + old plugin
+    assert(om_vd_allow_nv12_on_output(true, false, 1));   // SDR + hdr_yuv_cm=1
+    assert(om_vd_allow_nv12_on_output(true, false, 2));   // SDR + hdr_yuv_cm=unknown
+    assert(!om_vd_allow_nv12_on_output(true, true, 0));   // HDR + old plugin or hdr_yuv_cm=0
+    assert(om_vd_allow_nv12_on_output(true, true, 1));    // HDR + hdr_yuv_cm=1
+    assert(om_vd_allow_nv12_on_output(true, true, 2));    // HDR + hdr_yuv_cm=unknown
+
     // Per-output deduplication: sends only when (matrix, range) changes.
     OmVdYuvState ys = { { 0 }, { 0 } };
     assert(!om_vd_yuv_dedup(&ys, "auto", "auto", false));   // clean output starts at auto/auto
@@ -817,9 +853,19 @@ if ((${#glue[@]} == 7)) && ((${#av_libs[@]} > 0)) && pkg-config --exists libva l
 
 typedef struct {
     int listen_fd;
+    pthread_mutex_t mu;
+    const char* caps_reply;
+    const char* monitors_reply;
     char log[2048];
     int yuv_cmds;
 } MockHypr;
+
+static void mock_hypr_set(MockHypr* m, const char* caps, const char* monitors) {
+    pthread_mutex_lock(&m->mu);
+    m->caps_reply = caps;
+    m->monitors_reply = monitors;
+    pthread_mutex_unlock(&m->mu);
+}
 
 static void* mock_hypr_thread(void* arg) {
     MockHypr* m = arg;
@@ -830,9 +876,15 @@ static void* mock_hypr_thread(void* arg) {
         ssize_t n = recv(c, req, sizeof(req) - 1, 0);
         if (n > 0) {
             req[n] = '\0';
+            pthread_mutex_lock(&m->mu);
+            const char* caps = m->caps_reply;
+            const char* mons = m->monitors_reply;
+            pthread_mutex_unlock(&m->mu);
             if (!strcmp(req, "ambient caps")) {
-                const char* caps = "nv12_ext=1\np010_ext=1\nyuv_import=create_immed\nyuv_bt2020=0\nyuv_overrides=none\n";
+                if (!caps) caps = "nv12_ext=1\np010_ext=1\nyuv_import=create_immed\nyuv_bt2020=0\nyuv_overrides=none\n";
                 (void)send(c, caps, strlen(caps), MSG_NOSIGNAL);
+            } else if (!strcmp(req, "j/monitors") && mons) {
+                (void)send(c, mons, strlen(mons), MSG_NOSIGNAL);
             } else if (!strncmp(req, "ambient yuv ", 12)) {
                 size_t cur = strlen(m->log);
                 snprintf(m->log + cur, sizeof(m->log) - cur, "%s\n", req);
@@ -904,11 +956,12 @@ int main(int argc, char** argv) {
     assert(strstr(reply, "\"pc_bytes\":0,\"pc_budget\":2097152,\"pc_complete\":false"));
     assert(strstr(reply, "\"retire_slots\":2"));
     assert(strstr(reply, "\"yuv_matrix\":\"auto\",\"yuv_range\":\"auto\""));
+    assert(strstr(reply, "\"hdr_output\":false,\"hdr_yuv_cm\":false"));
 
     // Zero-fork Hyprland .socket.sock `ambient yuv` lifecycle: caps discovery,
     // sub-720p BT.709 sync, deduplication, BT.2020/full swap, hotplug/unplug
     // (including wl_wake_wanted before wl_output.done), and auto/auto exit reset.
-    MockHypr mh = { .listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    MockHypr mh = { .listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0), .mu = PTHREAD_MUTEX_INITIALIZER };
     assert(mh.listen_fd >= 0);
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     unlink(hypr_sock);
@@ -1005,6 +1058,37 @@ int main(int argc, char** argv) {
     assert(strstr(mh.log, "ambient yuv eDP-1 auto auto\n") && strstr(mh.log, "ambient yuv DP-1 auto auto\n"));
     app_cleanup(app);
     assert(mh.yuv_cmds == 12);
+
+    // HDR monitor + `hdr_yuv_cm` capability matrix via hypr_query_caps() and status JSON:
+    const char* hdr_mons = "[{\"name\":\"eDP-1\",\"colorManagementPreset\":\"hdr\"}]";
+    // 1) Old plugin (no hdr_yuv_cm): disables NV12 on HDR; status hdr_output=true, hdr_yuv_cm=false.
+    mock_hypr_set(&mh, "nv12_ext=1\np010_ext=1\nyuv_import=create_immed\nyuv_overrides=none\n", hdr_mons);
+    hypr_query_caps(app);
+    assert(app->hdr_output && app->hdr_yuv_cm == 0 && !app->nv12_ext && !app->p010_ext && !app->yuv_overrides);
+    roundtrip(app, "{\"cmd\":\"status\"}", reply, sizeof(reply));
+    assert(strstr(reply, "\"nv12_ext\":false") && strstr(reply, "\"hdr_output\":true,\"hdr_yuv_cm\":false"));
+
+    // 2) hdr_yuv_cm=0: disables NV12 on HDR; status hdr_output=true, hdr_yuv_cm=false.
+    mock_hypr_set(&mh, "nv12_ext=1\np010_ext=1\nyuv_import=create_immed\nyuv_overrides=none\nhdr_yuv_cm=0\n", hdr_mons);
+    hypr_query_caps(app);
+    assert(app->hdr_output && app->hdr_yuv_cm == 0 && !app->nv12_ext && !app->p010_ext && !app->yuv_overrides);
+    roundtrip(app, "{\"cmd\":\"status\"}", reply, sizeof(reply));
+    assert(strstr(reply, "\"nv12_ext\":false") && strstr(reply, "\"hdr_output\":true,\"hdr_yuv_cm\":false"));
+
+    // 3) hdr_yuv_cm=unknown (lazy probe): keeps NV12 enabled on HDR; status hdr_output=true, hdr_yuv_cm=true.
+    mock_hypr_set(&mh, "nv12_ext=1\np010_ext=1\nyuv_import=create_immed\nyuv_overrides=none\nhdr_yuv_cm=unknown\n",
+                  hdr_mons);
+    hypr_query_caps(app);
+    assert(app->hdr_output && app->hdr_yuv_cm == 2 && app->nv12_ext && app->p010_ext && app->yuv_overrides);
+    roundtrip(app, "{\"cmd\":\"status\"}", reply, sizeof(reply));
+    assert(strstr(reply, "\"nv12_ext\":true") && strstr(reply, "\"hdr_output\":true,\"hdr_yuv_cm\":true"));
+
+    // 4) hdr_yuv_cm=1 (active): keeps NV12 enabled on HDR; status hdr_output=true, hdr_yuv_cm=true.
+    mock_hypr_set(&mh, "nv12_ext=1\np010_ext=1\nyuv_import=create_immed\nyuv_overrides=none\nhdr_yuv_cm=1\n", hdr_mons);
+    hypr_query_caps(app);
+    assert(app->hdr_output && app->hdr_yuv_cm == 1 && app->nv12_ext && app->p010_ext && app->yuv_overrides);
+    roundtrip(app, "{\"cmd\":\"status\"}", reply, sizeof(reply));
+    assert(strstr(reply, "\"nv12_ext\":true") && strstr(reply, "\"hdr_output\":true,\"hdr_yuv_cm\":true"));
 
     shutdown(mh.listen_fd, SHUT_RDWR);
     close(mh.listen_fd);
@@ -1229,6 +1313,14 @@ printf 'fake-still3' >"$scratch/theme/plain.png"
 run_amb set-background "$scratch/theme/plain.png"
 assert "set-background on plain still runs omarchy-theme-bg-set" \
   grep -q "bg-set $scratch/theme/plain.png" "$scratch/mock.log"
+
+# owe_intro_cmd (`omarchy-ambient intro`) honors --to-fade-ms 300 with --to-still
+ln -sfn "$scratch/theme/dawn.jpg" "$scratch/home/.local/state/omarchy/current/background"
+: >"$scratch/mock.log"
+run_amb intro "$scratch/theme/intros/dawn.mp4"
+assert "owe intro passes --to-still with --to-fade-ms 300 instead of --fade-ms 300" \
+  grep -q -- "mock-video --namespace omarchy-ambient-video --layer bottom --once --mute --to-still $(realpath "$scratch/theme/dawn.jpg") --to-fade-ms 300 $scratch/theme/intros/dawn.mp4" "$scratch/mock.log"
+rm -f "$scratch/home/.local/state/omarchy/current/background"
 
 # 4. A new clip into the vdirect that runs (IPC load), in place: no unit
 # restart, no snapshot. Anything a restart is right for falls back to one.

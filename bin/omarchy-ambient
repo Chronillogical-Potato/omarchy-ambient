@@ -818,13 +818,14 @@ screensaver_running() {
 # asks hyprctl about fullscreen windows, the lock and outputs that are off.
 if [[ -n ${OMARCHY_AMBIENT_HYPRLAND_PLUGIN:-} ]]; then
   HYPRLAND_PLUGIN=$OMARCHY_AMBIENT_HYPRLAND_PLUGIN
-elif [[ -r /usr/lib/omarchy-hyprland-ambient/ambient.so ]]; then
-  HYPRLAND_PLUGIN=/usr/lib/omarchy-hyprland-ambient/ambient.so
+elif [[ -r ${XDG_DATA_HOME:-$HOME/.local/share}/../lib/omarchy-hyprland-ambient/ambient.so ]]; then
+  HYPRLAND_PLUGIN=${XDG_DATA_HOME:-$HOME/.local/share}/../lib/omarchy-hyprland-ambient/ambient.so
+elif [[ -r $HOME/.local/lib/omarchy-hyprland-ambient/ambient.so ]]; then
+  HYPRLAND_PLUGIN=$HOME/.local/lib/omarchy-hyprland-ambient/ambient.so
 elif [[ -r /usr/local/lib/omarchy-hyprland-ambient/ambient.so ]]; then
   HYPRLAND_PLUGIN=/usr/local/lib/omarchy-hyprland-ambient/ambient.so
 else
-  HYPRLAND_PLUGIN=${XDG_DATA_HOME:-$HOME/.local/share}/../lib/omarchy-hyprland-ambient/ambient.so
-  [[ -r $HYPRLAND_PLUGIN ]] || HYPRLAND_PLUGIN=$HOME/.local/lib/omarchy-hyprland-ambient/ambient.so
+  HYPRLAND_PLUGIN=/usr/lib/omarchy-hyprland-ambient/ambient.so
 fi
 
 # The plugin's view, one "OUTPUT STATE PERCENT" line per output, where STATE
@@ -2801,7 +2802,7 @@ owe_intro_cmd() {
     return 0
   fi
   local args=(--namespace omarchy-ambient-video --layer bottom --once --mute)
-  [[ -n $target && -f $target ]] && args+=(--to-still "$target" --fade-ms 300)
+  [[ -n $target && -f $target ]] && args+=(--to-still "$target" --to-fade-ms 300)
   if $print_shown; then
     "$vbin" "${args[@]}" "$video" </dev/null >/dev/null 2>&1 &
     local ipid=$!

@@ -318,6 +318,7 @@ struct App {
     size_t hypr_len;
     bool nv12_ext;
     bool hdr_output;
+    int hdr_yuv_cm;      // 0: off/absent, 1: active, 2: lazy probing ("unknown")
     bool yuv_create_immed;
     bool p010_ext;       // the plugin samples P010 as well
     bool yuv_overrides;  // the plugin accepts `ambient yuv <OUTPUT> <matrix> <range>`
@@ -673,9 +674,17 @@ static void hypr_paths(App* app) {
 static bool output_wanted(App* app, Output* o);
 
 static void hypr_query_caps(App* app) {
+    app->nv12_ext = false;
+    app->hdr_output = false;
+    app->hdr_yuv_cm = 0;
+    app->yuv_create_immed = false;
+    app->p010_ext = false;
+    app->yuv_overrides = false;
+    app->hypr_yuv_dirty = false;
     char buf[4096];
     if (hypr_query(app->hypr_sock, "ambient caps", buf, sizeof(buf))) {
         app->nv12_ext = om_vd_caps_flag(buf, "nv12_ext");
+        app->hdr_yuv_cm = om_vd_caps_hdr_yuv_cm(buf);
         app->yuv_create_immed = strstr(buf, "yuv_import=create_immed") != NULL;
         app->p010_ext = om_vd_caps_flag(buf, "p010_ext") || om_vd_caps_flag(buf, "p010");
         app->yuv_overrides = app->nv12_ext &&
@@ -685,18 +694,22 @@ static void hypr_query_caps(App* app) {
         if (!strstr(buf, "unknown request")) app->hypr_plugin = true;
     }
     // Hyprland 0.57 renders GL_TEXTURE_EXTERNAL_OES via SH_FRAG_EXT without
-    // SH_FEAT_CM (sRGB->HDR EOTF), washing out SDR video on HDR monitors.
-    // Disable Path A NV12/P010 external-texture import on HDR outputs so
-    // vdirect uses GL_TEXTURE_2D RGBX (Path B VPP) or hands over to
-    // omarchy-ambient-video, both of which go through Hyprland CM in SDR.
-    if (app->nv12_ext && app->hypr_sock[0]) {
+    // SH_FEAT_CM (sRGB->HDR EOTF), washing out SDR video on HDR monitors
+    // unless ambient.so advertises hdr_yuv_cm (1 or unknown/lazy). When
+    // disallowed, disable Path A NV12/P010 external-texture import on HDR
+    // outputs so vdirect uses GL_TEXTURE_2D RGBX (Path B VPP) or hands over
+    // to omarchy-ambient-video, both of which go through Hyprland CM in SDR.
+    if (app->hypr_sock[0]) {
         char mon_buf[16384];
         if (hypr_query(app->hypr_sock, "j/monitors", mon_buf, sizeof(mon_buf)) &&
             om_vd_monitors_json_has_hdr(mon_buf, app->output_filter)) {
             app->hdr_output = true;
-            app->nv12_ext = false;
-            app->p010_ext = false;
-            app->yuv_overrides = false;
+            if (!om_vd_allow_nv12_on_output(app->nv12_ext, true, app->hdr_yuv_cm)) {
+                app->nv12_ext = false;
+                app->p010_ext = false;
+                app->yuv_overrides = false;
+                app->hypr_yuv_dirty = false;
+            }
         }
     }
 }
@@ -3229,7 +3242,8 @@ static void status_json(App* app, char* out, size_t out_sz) {
              "\"pts\":%.3f,\"time_pos\":%.3f,\"loops\":%d,\"pool\":%d,\"slim_pool\":%s,\"nv12_ext\":%s,\"downscaled\":%s,"
              "\"outputs\":%d,\"visible_outputs\":%d,\"frames\":%" PRIu64 ",\"device\":\"%s\","
              "\"in_intro\":%s,\"intro\":\"%s\",\"pc_bytes\":%zu,\"pc_budget\":%zu,\"pc_complete\":%s,"
-             "\"retire_slots\":%d,\"extra_surfaces\":%d,\"yuv_matrix\":\"%s\",\"yuv_range\":\"%s\"}",
+             "\"retire_slots\":%d,\"extra_surfaces\":%d,\"yuv_matrix\":\"%s\",\"yuv_range\":\"%s\","
+             "\"hdr_output\":%s,\"hdr_yuv_cm\":%s}",
              om_vd_path_name(app->path), media, app->first_frame_shown || app->still_on_parent ? "true" : "false",
              paused ? "true" : "false", app->user_paused ? "true" : "false",
              app->still_paused || (app->battery_paused && app->battery_mode == BAT_POSTER) ? "true" : "false",
@@ -3240,7 +3254,8 @@ static void status_json(App* app, char* out, size_t out_sz) {
              app->downscaled ? "true" : "false", outs, vis, app->presented, app->va_node,
              app->in_intro ? "true" : "false", intro, app->pc_bytes, app->pc_budget,
              app->pc_complete ? "true" : "false", om_vd_retire_cap(&app->retiring), app->extra_surfaces,
-             app->yuv_matrix[0] ? app->yuv_matrix : "auto", app->yuv_range[0] ? app->yuv_range : "auto");
+             app->yuv_matrix[0] ? app->yuv_matrix : "auto", app->yuv_range[0] ? app->yuv_range : "auto",
+             app->hdr_output ? "true" : "false", app->hdr_yuv_cm != 0 ? "true" : "false");
 }
 
 // Ends a crossfade in flight, and lets go of a held still, for a load.

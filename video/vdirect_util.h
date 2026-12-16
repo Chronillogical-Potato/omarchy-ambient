@@ -889,6 +889,59 @@ static inline bool om_vd_caps_flag(const char* reply, const char* key) {
     return false;
 }
 
+// Extracts a token value (`key=val` or `"key":"val"` / `"key":val`) from a
+// `hyprctl ambient caps` reply into `out`.
+static inline bool om_vd_caps_value(const char* reply, const char* key, char* out, size_t out_sz) {
+    if (!reply || !key || !*key || !out || out_sz == 0) return false;
+    size_t kl = strlen(key);
+    for (const char* p = strstr(reply, key); p; p = strstr(p + 1, key)) {
+        bool start_ok = p == reply || !(p[-1] == '_' || (p[-1] >= 'a' && p[-1] <= 'z') ||
+                                        (p[-1] >= 'A' && p[-1] <= 'Z') || (p[-1] >= '0' && p[-1] <= '9'));
+        if (!start_ok) continue;
+        const char* q = p + kl;
+        if (*q == '"') q++;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != '=' && *q != ':') continue;
+        q++;
+        while (*q == ' ' || *q == '\t') q++;
+        bool quoted = (*q == '"');
+        if (quoted) q++;
+        size_t i = 0;
+        while (*q && (quoted ? (*q != '"')
+                             : (*q != ' ' && *q != '\t' && *q != '\n' && *q != '\r' && *q != ',' && *q != '}'))) {
+            if (i + 1 < out_sz) out[i++] = *q;
+            q++;
+        }
+        out[i] = '\0';
+        return i > 0;
+    }
+    return false;
+}
+
+// Parses `hdr_yuv_cm` (or `yuv_cm`) from a `hyprctl ambient caps` reply:
+//   1: supported (`hdr_yuv_cm=1|true|yes` or `yuv_cm=1|true|yes`)
+//   2: lazy/probing (`hdr_yuv_cm=unknown` — plugin probes on first frame)
+//   0: unsupported or old plugin (`hdr_yuv_cm=0|false|no` or absent)
+static inline int om_vd_caps_hdr_yuv_cm(const char* caps_reply) {
+    char val[32];
+    if (om_vd_caps_value(caps_reply, "hdr_yuv_cm", val, sizeof(val))) {
+        if (strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0 || strcasecmp(val, "yes") == 0) return 1;
+        if (strcasecmp(val, "unknown") == 0) return 2;
+        return 0;
+    }
+    if (om_vd_caps_value(caps_reply, "yuv_cm", val, sizeof(val))) {
+        if (strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0 || strcasecmp(val, "yes") == 0) return 1;
+    }
+    return 0;
+}
+
+// Whether Path A zero-copy NV12/P010 external-texture import stays enabled on
+// the target output(s): always on SDR when `nv12_ext` is advertised; on HDR
+// only when `ambient.so` advertises `hdr_yuv_cm=1` or `hdr_yuv_cm=unknown`.
+static inline bool om_vd_allow_nv12_on_output(bool nv12_ext, bool hdr_output, int hdr_yuv_cm_state) {
+    return nv12_ext && (!hdr_output || hdr_yuv_cm_state != 0);
+}
+
 // Logical dimensions passed to linux-dmabuf for a decoded NV12/P010 surface.
 // Macroblock-aligned allocations (e.g. 1920x1080 coded as 1920x1088) carry
 // zero-filled padding rows (Y=0, U=0, V=0 -> green) past the visible bottom

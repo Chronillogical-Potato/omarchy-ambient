@@ -12,6 +12,7 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/buffer.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -110,6 +111,12 @@ static inline bool om_still_rgba_is_opaque(const uint8_t* rgba, int w, int h) {
     return true;
 }
 
+// The frame the scaler writes into wraps the caller's buffer without owning it.
+static inline void om_still_buffer_keep(void* opaque, uint8_t* data) {
+    (void)opaque;
+    (void)data;
+}
+
 // Worker threads of the still decoder and its scaler. A process that decodes
 // a still only around a crossfade (omarchy-ambient-vdirect) defines it to 1
 // before including this header: no thread pool, and no glibc malloc arenas
@@ -187,6 +194,7 @@ static inline bool om_still_decode_file_cancel(const char* path,
     AVFrame* rgb = NULL;
     AVPacket* pkt = NULL;
     struct SwsContext* sws = NULL;
+    uint8_t* buf = NULL;
     bool ok = false;
     int threads = om_still_worker_threads();
 
@@ -277,27 +285,29 @@ static inline bool om_still_decode_file_cancel(const char* path,
     if (sws_init_context(sws, NULL, NULL) < 0) goto cleanup;
     om_still_apply_colorspace(sws, frame);
 
+    // One allocation: the scaler writes straight into the buffer the caller
+    // keeps, as tightly packed rows. It is wrapped in a frame that does not
+    // own it, since sws_scale_frame() allocates only a frame without buffers.
+    // 64-byte alignment suits every SIMD writer, and the tail padding absorbs
+    // one that finishes the last row in whole vectors.
+    size_t row_bytes = (size_t)dst_w * 4u;
+    size_t total_bytes = row_bytes * (size_t)dst_h;
+    if (posix_memalign((void**)&buf, 64, (total_bytes + 64u + 63u) & ~(size_t)63u) != 0) {
+        buf = NULL;
+        goto cleanup;
+    }
     rgb->format = AV_PIX_FMT_RGBA;
     rgb->width = dst_w;
     rgb->height = dst_h;
-    if (av_frame_get_buffer(rgb, 0) < 0) goto cleanup;
+    rgb->buf[0] = av_buffer_create(buf, total_bytes, om_still_buffer_keep, NULL, 0);
+    if (!rgb->buf[0]) goto cleanup;
+    rgb->data[0] = buf;
+    rgb->linesize[0] = (int)row_bytes;
     if (om_still_interrupt_cb(cancelled)) goto cleanup;
     if (sws_scale_frame(sws, rgb, frame) < 0) goto cleanup;
-
-    size_t row_bytes = (size_t)dst_w * 4u;
-    size_t total_bytes = row_bytes * (size_t)dst_h;
-    uint8_t* buf = (uint8_t*)malloc(total_bytes);
-    if (!buf) goto cleanup;
-
-    if (rgb->linesize[0] == (int)row_bytes) {
-        memcpy(buf, rgb->data[0], total_bytes);
-    } else {
-        for (int y = 0; y < dst_h; y++) {
-            memcpy(buf + (size_t)y * row_bytes,
-                   rgb->data[0] + (size_t)y * (size_t)rgb->linesize[0],
-                   row_bytes);
-        }
-    }
+    // A scaler that replaced the buffers it was given is not one this was
+    // written for: fail rather than return pixels that were never written.
+    if (rgb->data[0] != buf || rgb->linesize[0] != (int)row_bytes) goto cleanup;
 
     out->rgba = buf;
     out->width = dst_w;
@@ -305,6 +315,7 @@ static inline bool om_still_decode_file_cancel(const char* path,
     out->src_width = src_w;
     out->src_height = src_h;
     out->opaque = may_have_alpha ? om_still_rgba_is_opaque(buf, dst_w, dst_h) : true;
+    buf = NULL;
     ok = true;
 
 cleanup:
@@ -312,6 +323,7 @@ cleanup:
     if (pkt) av_packet_free(&pkt);
     if (frame) av_frame_free(&frame);
     if (rgb) av_frame_free(&rgb);
+    free(buf);
     if (dec) avcodec_free_context(&dec);
     if (fmt) avformat_close_input(&fmt);
     return ok;
