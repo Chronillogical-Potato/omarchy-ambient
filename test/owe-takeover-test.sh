@@ -57,7 +57,7 @@ assert_eq "the marker records that owed was enabled" "$(cat "$marker" 2>/dev/nul
 assert "the drop-in is written" test -f "$dropin"
 assert "its ExecCondition checks the marker" grep -qF 'ExecCondition=/bin/sh -c '"'"'! [ -f "%h/.local/state/omarchy/ambient-replaced-owe" ]' "$dropin"
 assert "and that omarchy-ambient is still there" grep -qF "command -v omarchy-ambient >/dev/null 2>&1 || [ -x \"$AMBIENT\" ]" "$dropin"
-assert "the path unit watches the background link" grep -qxF 'PathChanged=%h/.local/state/omarchy/current/background' "$bg_path"
+assert "the path unit watches the current state dir" grep -qxF 'PathChanged=%h/.local/state/omarchy/current' "$bg_path"
 assert "its service runs _on-bg-change" grep -qxF "ExecStart=$AMBIENT _on-bg-change" "$bg_service"
 assert "only while Ambient replaces OWE and is installed" \
   grep -qxF "ExecCondition=/bin/sh -c '[ -f \"%h/.local/state/omarchy/ambient-replaced-owe\" ] && { command -v omarchy-ambient >/dev/null 2>&1 || [ -x \"$AMBIENT\" ]; }'" "$bg_service"

@@ -318,7 +318,8 @@ find_theme_loop() {
 
 hypr_animations_enabled() {
   local val
-  val=$(hyprctl -j getoption animations:enabled 2>/dev/null | jq -r '.int // 1' 2>/dev/null || echo 1)
+  val=$(hyprctl -j getoption animations:enabled 2>/dev/null |
+    jq -r 'if .bool != null then (if .bool then 1 else 0 end) elif .int != null then .int else 1 end' 2>/dev/null || echo 1)
   [[ $val != 0 ]]
 }
 
@@ -636,7 +637,14 @@ screensaver_running() {
 # knows how much of each output the background really shows, windows, bars
 # and all (see docs/hyprland-plugin.md). It is optional; without it Ambient
 # asks hyprctl about fullscreen windows, the lock and outputs that are off.
-HYPRLAND_PLUGIN=${OMARCHY_AMBIENT_HYPRLAND_PLUGIN:-/usr/lib/omarchy-hyprland-ambient/ambient.so}
+if [[ -n ${OMARCHY_AMBIENT_HYPRLAND_PLUGIN:-} ]]; then
+  HYPRLAND_PLUGIN=$OMARCHY_AMBIENT_HYPRLAND_PLUGIN
+elif [[ -r /usr/lib/omarchy-hyprland-ambient/ambient.so ]]; then
+  HYPRLAND_PLUGIN=/usr/lib/omarchy-hyprland-ambient/ambient.so
+else
+  HYPRLAND_PLUGIN=${XDG_DATA_HOME:-$HOME/.local/share}/../lib/omarchy-hyprland-ambient/ambient.so
+  [[ -r $HYPRLAND_PLUGIN ]] || HYPRLAND_PLUGIN=$HOME/.local/lib/omarchy-hyprland-ambient/ambient.so
+fi
 
 # The plugin's view, one "OUTPUT STATE PERCENT" line per output, where STATE
 # is visible, covered, off or locked. Fails when the plugin is not loaded.
@@ -1272,7 +1280,7 @@ save_background() {
 }
 
 clear_background() {
-  rm -f "$BACKGROUND_CONF"
+  rm -f "$BACKGROUND_CONF" "$BG_LINK_SIG"
 }
 
 # An ordinary background ends the live one, and its saved choice with it.
@@ -1364,11 +1372,19 @@ set_background_media() {
   prev=$(capture_outgoing_still 2>/dev/null || true)
   intro=$(find_theme_intro "$target" 2>/dev/null || true)
   loop=$(find_theme_loop "$target" 2>/dev/null || true)
+  local want_loop=false
+  if [[ -n $loop && -x $vbin ]] && ! on_battery && hypr_animations_enabled; then
+    want_loop=true
+  fi
 
   if [[ -n $intro && -x $vbin ]]; then
     # One-shot intro clip fading from outgoing frame into the new still (0 MiB after EOF).
-    clear_background
-    local intro_args=(--once --mute --to-still "$target" --to-fade-ms 750 --layer bottom --namespace omarchy-ambient-video)
+    $want_loop || clear_background
+    local intro_args=(--once --mute)
+    if ! $want_loop; then
+      intro_args+=(--to-still "$target" --to-fade-ms 750)
+    fi
+    intro_args+=(--layer bottom --namespace omarchy-ambient-video)
     [[ -n $prev && -r $prev ]] && intro_args+=(--from-still "$prev" --fade-ms 250)
     "$vbin" "${intro_args[@]}" "$intro" </dev/null >/dev/null 2>&1 &
     local intro_pid=$!
@@ -1376,10 +1392,10 @@ set_background_media() {
     systemctl --user stop "$UNIT" 2>/dev/null || true
     theme_bg_set "$target" >/dev/null 2>&1 || true
     wait "$intro_pid" 2>/dev/null || true
-    return 0
+    $want_loop || return 0
   fi
 
-  if [[ -n $loop && -x $vbin ]] && ! on_battery && hypr_animations_enabled; then
+  if $want_loop; then
     theme_bg_set "$target" >/dev/null 2>&1 || true
     save_background video "$loop"
     start_unit video "$loop"
@@ -1483,7 +1499,10 @@ Description=omarchy-ambient: play video backgrounds while it replaces OWE
 # Managed by omarchy-ambient; removed automatically on disable/uninstall.
 
 [Path]
-PathChanged=%h/.local/state/omarchy/current/background
+# Watch the parent directory: `ln -nsf` replaces the `background` symlink via
+# unlink+symlink, which updates the directory watch (watching the symlink path
+# itself follows to the static target file and never fires on ln -nsf).
+PathChanged=%h/.local/state/omarchy/current
 Unit=omarchy-ambient-bg.service
 
 [Install]
@@ -1649,12 +1668,20 @@ owe_after_unit_stop() {
 # expected once (bg-expect) and let by; a video or loop that already plays
 # is not started over. A link that changed again while this ran is looked
 # at too, since systemd merges a trigger that arrives meanwhile into this run.
+BG_LINK_SIG=$RUN_DIR/bg-link-sig
+
 on_background_change() {
-  local cur=$STATE_DIR/current/background target handled= rounds=0
+  local cur=$STATE_DIR/current/background target sig last_sig= handled_sig= rounds=0
   [[ -f $OWE_TAKEOVER_MARKER && -e $cur ]] || return 0
-  while target=$(realpath "$cur" 2>/dev/null) && [[ $target != "$handled" ]] && ((rounds++ < 4)); do
+  [[ -f $BG_LINK_SIG ]] && read -r last_sig 2>/dev/null <"$BG_LINK_SIG"
+  while target=$(realpath "$cur" 2>/dev/null) && ((rounds++ < 4)); do
+    sig="$target|$(stat -c '%i:%y' "$cur" 2>/dev/null || echo 0)"
+    [[ $sig == "$handled_sig" || $sig == "$last_sig" ]] && break
+    mkdir -p "$RUN_DIR"
+    printf '%s\n' "$sig" >"$BG_LINK_SIG"
+    last_sig=$sig
+    handled_sig=$sig
     handle_background_link "$target"
-    handled=$target
     [[ -f $OWE_TAKEOVER_MARKER ]] || return 0
   done
   return 0
