@@ -199,18 +199,69 @@ unbind_shortcut() {
   fi
 }
 
+# omarchy-ambient replaces OWE while it is installed (owe_takeover). Its own
+# remove hands owed back; this is what is left when that could not run, as
+# when the command is already gone: the same files, the same systemctl calls.
+# As omarchy-ambient's owe_restore does: a marker means owed was replaced,
+# and whatever it says (enabled, active, or nothing readable) owed runs
+# again; "enabled" enables it as well. No marker: owed is left as it is.
+owe_handback() {
+  local marker=$HOME/.local/state/omarchy/ambient-replaced-owe units=$config/systemd/user prior= replaced=false
+  local dropin=$config/systemd/user/owed.service.d/50-omarchy-ambient.conf
+  local run=${XDG_RUNTIME_DIR:-/run/user/$UID}/omarchy-ambient
+  rm -f "$run/owe-replacing" "$run/owe-handoff" "$run/owe-stopped" "$run/bg-expect"
+  [[ -e $marker || -e $dropin || -e $units/omarchy-ambient-bg.path || -e $units/omarchy-ambient-bg.service ]] || return 0
+  systemctl --user disable --now omarchy-ambient-bg.path >/dev/null 2>&1 || true
+  systemctl --user stop omarchy-ambient-bg.service >/dev/null 2>&1 || true
+  rm -f "$dropin" "$units/omarchy-ambient-bg.path" "$units/omarchy-ambient-bg.service"
+  rmdir "${dropin%/*}" 2>/dev/null || true
+  if [[ -f $marker ]]; then
+    replaced=true
+    read -r prior 2>/dev/null <"$marker" || true
+    rm -f "$marker"
+  fi
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  $replaced || return 0
+  # owed and a live background of Ambient's never run side by side.
+  systemctl --user stop omarchy-ambient >/dev/null 2>&1 || true
+  if [[ $prior == enabled && ! $(systemctl --user is-enabled owed.service 2>/dev/null) =~ ^enabled ]]; then
+    systemctl --user enable --now owed.service >/dev/null 2>&1 || true
+  else
+    systemctl --user start owed.service >/dev/null 2>&1 || true
+  fi
+}
+
 uninstall() {
-  local id conf active rebuild_menu=false
+  local id conf active rebuild_menu=false ambient_stays=false
   [[ -f $manifest ]] || die "nothing to remove: this installer did not install it here"
+  # One rule for OWE: an omarchy-ambient left at $bindir once this is done
+  # keeps replacing it (one that was here before this installer, restored
+  # below, or a build or package of the user's this installer never
+  # replaced); with none left, the live background ends and OWE is handed
+  # back, however the menu rows go.
+  if grep -qxF "$bindir/omarchy-ambient" "$backups/index" 2>/dev/null; then
+    ambient_stays=true
+  elif [[ -e $bindir/omarchy-ambient && ! -L $bindir/omarchy-ambient && ! -e $selector/copied-ambient ]]; then
+    ambient_stays=true
+  fi
+  if ! $ambient_stays; then
+    rm -f "${XDG_RUNTIME_DIR:-/run/user/$UID}/omarchy-ambient/owe-replacing"
+    systemctl --user stop omarchy-ambient >/dev/null 2>&1 || true
+  fi
   if [[ -x $bindir/omarchy-ambient ]]; then
     active=$("$bindir/omarchy-ambient" status 2>/dev/null | awk '{print $1}')
     if [[ -n $active ]] && is_ours "$active"; then
       "$bindir/omarchy-ambient" stop >/dev/null 2>&1 || true
     fi
     if [[ -e $selector/added-menu ]]; then
-      "$bindir/omarchy-ambient" remove >/dev/null 2>&1 || true
+      if $ambient_stays; then
+        OMARCHY_AMBIENT_KEEP_OWE_TAKEOVER=1 "$bindir/omarchy-ambient" remove >/dev/null 2>&1 || true
+      else
+        "$bindir/omarchy-ambient" remove >/dev/null 2>&1 || true
+      fi
     else
       rebuild_menu=true
+      $ambient_stays || "$bindir/omarchy-ambient" owe-takeover off >/dev/null 2>&1 || true
     fi
   fi
   plugin disable "$plugin_id" >/dev/null 2>&1 || true
@@ -244,6 +295,8 @@ uninstall() {
   rm -f "$bindir/omarchy-ambient-select" "$bindir/omarchy-ambient-background-select"
   rmdir "$config/omarchy/ambient/sources" "$config/omarchy/ambient" 2>/dev/null || true
   restore_kept
+  # Nothing of omarchy-ambient's is left to keep OWE replaced.
+  $ambient_stays || owe_handback
   # The menu was already there: it must only list what is left.
   if $rebuild_menu && [[ -x $bindir/omarchy-ambient ]]; then
     "$bindir/omarchy-ambient" install >/dev/null 2>&1 || true
@@ -355,6 +408,12 @@ if [[ -f $video_renderer ]]; then
   absent=$({ ldd "$video_renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
   [[ -z $absent ]] ||
     say "The native video renderer lacks libraries here (${absent% }): video wallpapers need mpv, ffmpeg and libepoxy."
+fi
+vdirect_renderer=${video_renderer%/*}/omarchy-ambient-vdirect
+if [[ -f $vdirect_renderer ]]; then
+  absent=$({ ldd "$vdirect_renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
+  [[ -z $absent ]] ||
+    say "The zero-GL video engine lacks libraries here (${absent% }): videos play in omarchy-ambient-video until libva and ffmpeg are installed."
 fi
 
 # Unlink first: a running scene keeps its old copy, and Linux refuses to overwrite it.

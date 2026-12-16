@@ -26,8 +26,14 @@ static void write_file(const char* p, const char* s) {
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     const char* root = argv[1];
+    if (argc == 3) {
+        // OMARCHY_AMBIENT_DRM_DPMS=0, read once at the first check: never off.
+        setenv("OMARCHY_AMBIENT_DRM_DPMS", "0", 1);
+        assert(!om_drm_output_is_dpms_off_at(root, "HDMI-A-3"));
+        return 0;
+    }
     char d1[512], d2[512], p[600];
     snprintf(d1, sizeof(d1), "%s/card0-HDMI-A-3", root);
     snprintf(d2, sizeof(d2), "%s/card1-HDMI-A-3", root);
@@ -51,9 +57,6 @@ int main(int argc, char** argv) {
 
     assert(!om_drm_output_is_dpms_off_at(root, "DP-1"));
     assert(!om_drm_output_is_dpms_off_at("/nonexistent-drm-path", "HDMI-A-3"));
-
-    setenv("OMARCHY_AMBIENT_DRM_DPMS", "0", 1);
-    assert(!om_drm_output_is_dpms_off_at(root, "HDMI-A-3"));
     return 0;
 }
 EOF
@@ -62,6 +65,118 @@ assert "drm_dpms.h compiles cleanly with -Wall -Wextra -Werror" \
   cc -O2 -std=gnu11 -Wall -Wextra -Werror -I"$ROOT/video" "$scratch/test_drm_dpms.c" -o "$scratch/test_drm_dpms"
 assert "drm_dpms.h detects Off/Standby/Suspend and ignores disconnected/missing connectors" \
   "$scratch/test_drm_dpms" "$scratch/fake-drm"
+assert "OMARCHY_AMBIENT_DRM_DPMS=0 turns the DPMS check off" \
+  "$scratch/test_drm_dpms" "$scratch/fake-drm" disabled
+
+# 1b. The per-frame check keeps its sysfs files open and re-reads them with
+# pread: no open/opendir per call, an answer reused for 500 ms, and a forced
+# read whenever the caller has a cue.
+cat >"$scratch/test_drm_cache.c" <<'EOF'
+#include "drm_dpms.h"
+#include <assert.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+
+static void write_file(const char* p, const char* s) {
+    FILE* f = fopen(p, "w");
+    assert(f != NULL);
+    fputs(s, f);
+    fclose(f);
+}
+
+static int open_fds(void) {
+    int n = 0;
+    DIR* d = opendir("/proc/self/fd");
+    assert(d != NULL);
+    while (readdir(d)) n++;
+    closedir(d);
+    return n;
+}
+
+int main(int argc, char** argv) {
+    assert(argc == 2);
+    const char* root = argv[1];
+    char dir[512], status[600], dpms[600];
+    snprintf(dir, sizeof(dir), "%s/card1-eDP-1", root);
+    assert(mkdir(dir, 0755) == 0);
+    snprintf(status, sizeof(status), "%s/status", dir);
+    snprintf(dpms, sizeof(dpms), "%s/dpms", dir);
+    write_file(status, "connected\n");
+    write_file(dpms, "On\n");
+    setenv("OMARCHY_AMBIENT_DRM_ROOT", root, 1);
+
+    assert(!om_drm_output_is_dpms_off("eDP-1"));
+    int fds = open_fds();
+    for (int i = 0; i < 1000; i++) assert(!om_drm_output_is_dpms_off("eDP-1"));
+    assert(open_fds() == fds);  // nothing opened, nothing leaked
+
+    // A blanked connector: the per-frame answer may lag by up to 500 ms...
+    write_file(dpms, "Off\n");
+    assert(!om_drm_output_is_dpms_off("eDP-1"));
+    // ...a forced read sees it at once, through the same cached fds...
+    assert(om_drm_output_is_dpms_off_force("eDP-1"));
+    assert(open_fds() == fds);
+    // ...and so does the per-frame check once 500 ms have passed.
+    write_file(dpms, "On\n");
+    assert(om_drm_output_is_dpms_off("eDP-1"));
+    usleep(550 * 1000);
+    assert(!om_drm_output_is_dpms_off("eDP-1"));
+
+    // A disconnected status still wins over a stale dpms value.
+    write_file(status, "disconnected\n");
+    write_file(dpms, "Off\n");
+    assert(!om_drm_output_is_dpms_off_force("eDP-1"));
+
+    // An output it has not seen is probed at once; one without a connector
+    // is never reported off.
+    assert(!om_drm_output_is_dpms_off("HDMI-A-9"));
+    return 0;
+}
+EOF
+mkdir -p "$scratch/fake-drm-cache"
+assert "drm_dpms.h cache compiles cleanly with -Wall -Wextra -Werror" \
+  cc -O2 -std=gnu11 -Wall -Wextra -Werror -I"$ROOT/video" "$scratch/test_drm_cache.c" -o "$scratch/test_drm_cache"
+assert "drm_dpms.h re-reads cached fds with pread, holds an answer 500 ms, and forces a fresh read on cue" \
+  "$scratch/test_drm_cache" "$scratch/fake-drm-cache"
+
+# 1c. Source-resolution swapchains: the cover-cropped part of a smaller video,
+# at the output's own aspect, so the viewport scales it without distortion.
+cat >"$scratch/test_source_res.c" <<'EOF'
+#include "source_res.h"
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+
+static void check(int pw, int ph, int vw, int vh, bool reduced, int ew, int eh) {
+    int w = 0, h = 0;
+    bool r = om_source_res_buffer_size(pw, ph, vw, vh, &w, &h);
+    if (r != reduced || w != ew || h != eh) {
+        fprintf(stderr, "%dx%d video %dx%d: got %d %dx%d, want %d %dx%d\n",
+                pw, ph, vw, vh, r, w, h, reduced, ew, eh);
+        assert(0);
+    }
+    // Never distorted: the buffer keeps the output's aspect within a pixel.
+    assert(fabs((double)w / h - (double)pw / ph) < 1.0 / h + 1.0 / w + 1e-9);
+    if (reduced) assert(w % 2 == 0 && h % 2 == 0);  // even sides for 4:2:0
+}
+
+int main(void) {
+    check(2560, 1600, 1920, 1080, true, 1728, 1080);   // 1080p on a 16:10 MacBook: -54%
+    check(3456, 2234, 1920, 1080, true, 1672, 1080);   // 1080p on an M2 Pro panel: -77%, even sides
+    check(1920, 1080, 1280, 720, true, 1280, 720);     // 720p on 1080p, same aspect
+    check(2560, 1600, 1080, 1920, true, 1080, 676);    // a portrait clip: its width bounds it, even sides
+    check(2560, 1600, 3840, 2160, false, 2560, 1600);  // 4K: already enough detail
+    check(1920, 1080, 1920, 1080, false, 1920, 1080);  // same size
+    check(1920, 1080, 1860, 1050, false, 1920, 1080);  // within 5%: not worth scaling
+    check(1920, 1080, 0, 0, false, 1920, 1080);        // size not known yet
+    return 0;
+}
+EOF
+assert "source_res.h compiles cleanly with -Wall -Wextra -Werror" \
+  cc -O2 -std=gnu11 -Wall -Wextra -Werror -I"$ROOT/video" "$scratch/test_source_res.c" -o "$scratch/test_source_res" -lm
+assert "source-resolution swapchains keep the output's aspect and only ever shrink" "$scratch/test_source_res"
 
 # 2. Native omarchy-ambient-video CLI checks (when built)
 if [[ -x $VIDEO_BIN ]] && command -v ffmpeg >/dev/null 2>&1; then
@@ -82,6 +197,285 @@ if [[ -x $VIDEO_BIN ]] && command -v ffmpeg >/dev/null 2>&1; then
   poster_2=$("$VIDEO_BIN" --extract-poster "$scratch/sample.mp4")
   assert "video --extract-poster creates cached PNG and hits cache on second call" test -s "$poster_1" -a "$poster_1" = "$poster_2"
 fi
+
+# 2b. omarchy-ambient-vdirect: the zero-GL engine. Its pure math first.
+cat >"$scratch/test_vdirect_util.c" <<'EOF'
+#include "vdirect_util.h"
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+
+static int dropped;
+static void drop(OmVdCacheEntry* e, void* ud) { (void)ud; e->frame = NULL; dropped++; }
+
+static bool near(double a, double b) { return fabs(a - b) < 1e-6; }
+
+int main(void) {
+    // Cover crop: 1920x1080 inside a 1920x1088 surface on a 16:10 panel keeps
+    // the full height and crops the sides; on 16:9 it is the whole picture.
+    OmVdRect r = om_vd_cover_crop(0, 0, 1920, 1080, 1440, 900);
+    assert(near(r.h, 1080) && near(r.w, 1728) && near(r.x, 96) && near(r.y, 0));
+    r = om_vd_cover_crop(0, 0, 1920, 1080, 1920, 1080);
+    assert(near(r.x, 0) && near(r.y, 0) && near(r.w, 1920) && near(r.h, 1080));
+    r = om_vd_cover_crop(0, 0, 1080, 1920, 1920, 1080);  // portrait clip: top and bottom go
+    assert(near(r.w, 1080) && near(r.h, 607.5) && near(r.y, 656.25));
+    r = om_vd_cover_crop(8, 4, 1920, 1080, 1920, 1080);  // a cropped picture keeps its offset
+    assert(near(r.x, 8) && near(r.y, 4));
+
+    // wl_fixed source never leaves the buffer, even by 1/256 px.
+    int32_t fx[4];
+    assert(om_vd_rect_to_fixed(om_vd_cover_crop(0, 0, 1920, 1080, 3456, 2234), 1920, 1088, fx));
+    assert(fx[0] >= 0 && fx[1] >= 0 && fx[0] + fx[2] <= 1920 * 256 && fx[1] + fx[3] <= 1088 * 256);
+    OmVdRect over = { 0.3, 0.7, 1920.0, 1088.0 };
+    assert(om_vd_rect_to_fixed(over, 1920, 1088, fx));
+    assert(fx[0] + fx[2] <= 1920 * 256 && fx[1] + fx[3] <= 1088 * 256);
+    assert(!om_vd_rect_to_fixed(over, 0, 1088, fx));
+    OmVdRect tiny = { 0, 0, 0.5, 0.5 };
+    assert(!om_vd_rect_to_fixed(tiny, 16, 16, fx));
+
+    // Damage in logical coordinates lands on the buffer pixels it samples.
+    OmVdRect src = { 96, 0, 1728, 1080 };
+    OmVdIRect out;
+    assert(om_vd_map_damage(src, 1440, 900, (OmVdIRect){ 0, 0, 1440, 900 }, &out));
+    assert(out.x == 96 && out.y == 0 && out.w == 1728 && out.h == 1080);
+    assert(om_vd_map_damage(src, 1440, 900, (OmVdIRect){ 720, 450, 10, 10 }, &out));
+    assert(out.x == 960 && out.y == 540 && out.w == 12 && out.h == 12);
+    assert(!om_vd_map_damage(src, 1440, 900, (OmVdIRect){ 0, 0, 0, 10 }, &out));
+    OmVdIRect vis[2] = { { 0, 0, 720, 900 }, { 720, 0, 72, 90 } };
+    assert(near(om_vd_visible_fraction(vis, 2, 1440, 900), 0.505));
+    assert(near(om_vd_visible_fraction(vis, 0, 1440, 900), 0.0));
+
+    // The presentation clock runs on across loops: 2 s file, 30 fps.
+    OmVdLoopClock c;
+    om_vd_loop_init(&c);
+    double last = -1, dur = 1.0 / 30.0;
+    for (int pass = 0; pass < 3; pass++) {
+        for (int i = 0; i < 60; i++) {
+            double p = om_vd_loop_map(&c, 0.033 + i * dur, dur);  // a file that starts at 33 ms
+            assert(p > last);                                     // strictly monotonic
+            if (i == 0 && pass > 0) assert(near(p - last, dur));  // no freeze, no jump at the seam
+            last = p;
+        }
+        om_vd_loop_wrap(&c);
+    }
+    assert(c.passes == 3 && near(last, 3 * 2.0 - dur));
+    om_vd_loop_init(&c);
+    assert(near(om_vd_loop_map(&c, 5.0, dur), 0.0));
+    assert(near(om_vd_loop_map(&c, 4.9, dur), 0.0));  // a stray early timestamp never runs it back
+
+    // Integer divisors, never a 3:2 cadence.
+    assert(om_vd_frame_divisor(60, 30) == 2);
+    assert(om_vd_frame_divisor(59.94, 30) == 2);
+    assert(om_vd_frame_divisor(30, 20) == 2);
+    assert(om_vd_frame_divisor(24, 20) == 2);
+    assert(om_vd_frame_divisor(30, 30) == 1);
+    assert(om_vd_frame_divisor(25, 30) == 1);
+    assert(om_vd_frame_divisor(120, 20) == 6);
+    assert(om_vd_frame_divisor(30, 0) == 1);
+
+    // Right-sized H.264 pools: level 4.0/4.1 1080p holds 4 references.
+    assert(om_vd_h264_dpb_frames(40, 1920, 1088) == 4);
+    assert(om_vd_h264_dpb_frames(42, 1920, 1080) == 4);
+    assert(om_vd_h264_dpb_frames(31, 1280, 720) == 5);
+    assert(om_vd_h264_dpb_frames(51, 1920, 1080) == 16);
+    assert(om_vd_slim_pool_size(true, 41, 1920, 1088, 4) == 9);
+    assert(om_vd_slim_pool_size(true, 31, 1280, 720, 4) == 10);
+    assert(om_vd_slim_pool_size(true, 50, 1920, 1088, 4) == 0);   // above 4.2: library default
+    assert(om_vd_slim_pool_size(true, 41, 3840, 2160, 4) == 0);   // above 1080p
+    assert(om_vd_slim_pool_size(false, 41, 1920, 1088, 4) == 0);  // HEVC/VP9: default
+    assert(om_vd_slim_pool_size(true, 0, 1920, 1088, 4) == 0);    // unknown level
+
+    // Pools by codec, from the stream's own reference count when it is known.
+    assert(om_vd_pool_size(OM_VD_CODEC_H264, 41, 0, 0, 1920, 1088, 4) == 9);   // level 4.1 DPB: 4
+    assert(om_vd_pool_size(OM_VD_CODEC_H264, 41, 3, 2, 1920, 1088, 4) == 9);   // refs+reorder capped by the level
+    assert(om_vd_pool_size(OM_VD_CODEC_H264, 51, 1, 0, 1920, 1088, 4) == 7);   // level 5.1 with one ref: 2, not 16
+    assert(om_vd_pool_size(OM_VD_CODEC_H264, 51, 4, 2, 1920, 1088, 1) == 8);   // VideoProc: one spare
+    assert(om_vd_pool_size(OM_VD_CODEC_HEVC, 120, 0, 0, 1920, 1088, 4) == 11); // HEVC 4.0 1080p: MaxDpbSize 6
+    assert(om_vd_pool_size(OM_VD_CODEC_HEVC, 150, 0, 0, 1920, 1080, 4) == 21); // HEVC 5.0 1080p: 16
+    assert(om_vd_pool_size(OM_VD_CODEC_HEVC, 150, 4, 2, 1920, 1080, 4) == 11); // ...or what the stream holds
+    assert(om_vd_pool_size(OM_VD_CODEC_VP9, 0, 0, 0, 1920, 1080, 4) == 13);    // VP9: eight reference slots
+    assert(om_vd_pool_size(OM_VD_CODEC_VP9, 0, 0, 0, 1920, 1080, 1) == 10);
+    assert(om_vd_pool_size(OM_VD_CODEC_OTHER, 41, 4, 0, 1920, 1080, 4) == 0);  // AV1: library default
+    assert(om_vd_pool_size(OM_VD_CODEC_H264, 0, 0, 0, 1920, 1088, 4) == 0);    // nothing known
+    assert(om_vd_pool_size(OM_VD_CODEC_H264, 41, 4, 0, 0, 0, 4) == 0);         // size not known yet
+
+    // i965 named up front on Sandy Bridge, Ivy Bridge and Haswell only.
+    assert(om_vd_intel_prefers_i965(0x8086, 0x0166));   // HD 4000 (Mac mini 2012)
+    assert(om_vd_intel_prefers_i965(0x8086, 0x0a26));   // Haswell ULT
+    assert(om_vd_intel_prefers_i965(0x8086, 0x0d26));   // Haswell Iris Pro
+    assert(!om_vd_intel_prefers_i965(0x8086, 0x162b));  // Broadwell Iris 6100: iHD
+    assert(!om_vd_intel_prefers_i965(0x8086, 0x3e9b));  // Coffee Lake: iHD
+    assert(!om_vd_intel_prefers_i965(0x1002, 0x0166));  // not Intel
+
+    // Low-RAM mode on its own at 2.5 GiB or less.
+    assert(om_vd_low_ram(1900, 2560) && om_vd_low_ram(2560, 2560));
+    assert(!om_vd_low_ram(7800, 2560) && !om_vd_low_ram(0, 2560));
+
+    // One wl_buffer per surface, held until released, expired by the watchdog.
+    static OmVdCache cache;
+    int a = 1, b = 2, fa = 3, fb = 4;
+    OmVdCacheEntry* ea = om_vd_cache_add(&cache, 7, &a);
+    OmVdCacheEntry* eb = om_vd_cache_add(&cache, 9, &b);
+    assert(ea && eb && !om_vd_cache_add(&cache, 7, &a));  // exported once
+    assert(om_vd_cache_find(&cache, 9) == eb && om_vd_cache_find_buffer(&cache, &a) == ea);
+    ea->frame = &fa; ea->busy = true; ea->busy_since = 10.0;
+    eb->frame = &fb; eb->busy = true; eb->busy_since = 10.0;
+    assert(om_vd_cache_held(&cache) == 2);
+    assert(om_vd_cache_expire(&cache, 11.0, 1.5, NULL, drop, NULL) == 0);
+    assert(om_vd_cache_expire(&cache, 11.6, 1.5, &b, drop, NULL) == 1);  // the one on screen stays
+    assert(dropped == 1 && !ea->busy && !ea->frame && eb->busy && eb->frame == &fb);
+    for (uint32_t k = 100; k < 100 + OM_VD_CACHE_MAX - 2; k++) assert(om_vd_cache_add(&cache, k, &a));
+    assert(!om_vd_cache_add(&cache, 5000, &a));  // full
+    ea->used = false;
+    assert(om_vd_cache_add(&cache, 5000, &a) == ea);  // a freed slot is reused
+
+    // Path choice and the compositor's caps.
+    assert(om_vd_choose_path(OM_VD_REQ_AUTO, true, true, true) == OM_VD_PATH_NV12);
+    assert(om_vd_choose_path(OM_VD_REQ_AUTO, false, true, true) == OM_VD_PATH_VPP);
+    assert(om_vd_choose_path(OM_VD_REQ_AUTO, true, false, true) == OM_VD_PATH_VPP);
+    assert(om_vd_choose_path(OM_VD_REQ_AUTO, false, true, false) == OM_VD_PATH_NONE);  // M2 Pro without the plugin
+    assert(om_vd_choose_path(OM_VD_REQ_AUTO, true, true, false) == OM_VD_PATH_NV12);   // M2 Pro with it
+    assert(om_vd_choose_path(OM_VD_REQ_NV12, false, true, true) == OM_VD_PATH_NV12);
+    assert(om_vd_choose_path(OM_VD_REQ_NV12, true, false, true) == OM_VD_PATH_NONE);
+    assert(om_vd_choose_path(OM_VD_REQ_VPP, true, true, false) == OM_VD_PATH_NONE);
+    assert(om_vd_parse_backend("auto") == OM_VD_REQ_AUTO && om_vd_parse_backend(NULL) == OM_VD_REQ_AUTO);
+    assert(om_vd_parse_backend("nv12") == OM_VD_REQ_NV12 && om_vd_parse_backend("vaapi-vpp") == OM_VD_REQ_VPP);
+    assert(om_vd_parse_backend("gl") == -1);
+    assert(om_vd_caps_flag("rects=1 nv12_ext=1 version=3", "nv12_ext"));
+    assert(om_vd_caps_flag("{\"nv12_ext\": true}", "nv12_ext"));
+    assert(!om_vd_caps_flag("nv12_ext=0", "nv12_ext"));
+    assert(!om_vd_caps_flag("nv12_ext=10", "nv12_ext"));
+    assert(!om_vd_caps_flag("no_nv12_ext=1", "nv12_ext"));
+    assert(!om_vd_caps_flag("unknown request", "nv12_ext"));
+    assert(!om_vd_caps_flag(NULL, "nv12_ext"));
+    return 0;
+}
+EOF
+assert "vdirect_util.h compiles cleanly with -Wall -Wextra -Werror" \
+  cc -O2 -std=gnu11 -Wall -Wextra -Werror -I"$ROOT/video" "$scratch/test_vdirect_util.c" -o "$scratch/test_vdirect_util" -lm
+assert "vdirect cover-crop/viewport, loop clock, divisors, pool sizing, buffer cache and path choice" \
+  "$scratch/test_vdirect_util"
+
+VDIRECT_BIN=$ROOT/build/omarchy-ambient-vdirect
+if [[ -x $VDIRECT_BIN ]]; then
+  # Linked against wayland-client, libva and libav* only: no GL stack at all.
+  assert "omarchy-ambient-vdirect links no libmpv, EGL, GL, epoxy, libplacebo or gallium" \
+    bash -c "! ldd '$VDIRECT_BIN' | awk '{print \$1}' | grep -E '^(libmpv|libEGL|libGL|libGLX|libGLESv2|libOpenGL|libepoxy|libplacebo|libgallium|libLLVM)'"
+  assert "omarchy-ambient-vdirect needs libva and wayland-client directly" \
+    bash -c "readelf -d '$VDIRECT_BIN' | grep -q 'NEEDED.*libva\.so' && readelf -d '$VDIRECT_BIN' | grep -q 'NEEDED.*libwayland-client'"
+  assert "omarchy-ambient-vdirect --help documents the shared CLI" \
+    bash -c "'$VDIRECT_BIN' --help | grep -q -- '--backend <auto|nv12|vpp>' && '$VDIRECT_BIN' --help | grep -q -- '--to-still'"
+  assert "omarchy-ambient-vdirect rejects an unknown --backend with 2" \
+    bash -c "'$VDIRECT_BIN' --backend gl x.mp4 2>/dev/null; [ \$? -eq 2 ]"
+  assert "omarchy-ambient-vdirect rejects an unknown option with 2" \
+    bash -c "'$VDIRECT_BIN' --bogus x.mp4 2>/dev/null; [ \$? -eq 2 ]"
+
+  # The hand-over to omarchy-ambient-video: a stub logs what it was given.
+  cat >"$scratch/mock-fallback" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$FALLBACK_LOG"
+exit 0
+EOF
+  chmod +x "$scratch/mock-fallback"
+  # Never a real display or compositor: nothing here may reach the session.
+  vdirect() {
+    env -u HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY=omarchy-ambient-test-none \
+      FALLBACK_LOG="$scratch/fallback.log" OMARCHY_AMBIENT_VDIRECT_FALLBACK="$scratch/mock-fallback" \
+      "$VDIRECT_BIN" "$@" </dev/null
+  }
+
+  if command -v ffmpeg >/dev/null 2>&1; then
+    ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=duration=0.4:size=320x180:rate=15 -c:v libx264 -pix_fmt yuv420p "$scratch/vd-h264.mp4" 2>/dev/null ||
+      ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=duration=0.4:size=320x180:rate=15 -pix_fmt yuv420p "$scratch/vd-h264.mp4"
+    ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=duration=0.4:size=320x180:rate=15 \
+      -f lavfi -i sine=duration=0.4 -shortest -pix_fmt yuv420p "$scratch/vd-audio.mp4"
+    ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=duration=0.4:size=160x90:rate=10 "$scratch/vd.gif"
+
+    : >"$scratch/fallback.log"
+    vdirect --mute --loop --low-ram --backend vpp --no-fallback --socket "$scratch/vd.sock" "$scratch/vd.gif"
+    assert_eq "--no-fallback exits 75 for a file vdirect cannot play" "$?" "75"
+    assert "--no-fallback never runs omarchy-ambient-video" test ! -s "$scratch/fallback.log"
+
+    : >"$scratch/fallback.log"
+    vdirect --output DP-1 --layer bottom --mute --loop --low-ram --backend vpp --fps 30 --socket "$scratch/vd.sock" "$scratch/vd.gif"
+    assert_eq "a GIF (no VAAPI decoder) hands over with vdirect-only options removed" \
+      "$(cat "$scratch/fallback.log")" "--output DP-1 --layer bottom --mute --fps 30 --socket $scratch/vd.sock $scratch/vd.gif"
+
+    : >"$scratch/fallback.log"
+    vdirect --layer bottom "$scratch/vd-audio.mp4"
+    assert_eq "a clip with sound and no --mute plays in omarchy-ambient-video" \
+      "$(cat "$scratch/fallback.log")" "--layer bottom $scratch/vd-audio.mp4"
+
+    : >"$scratch/fallback.log"
+    vdirect --mute --namespace omarchy-ambient-video "$scratch/vd-h264.mp4"
+    assert_eq "no Wayland display hands over before any surface exists" \
+      "$(cat "$scratch/fallback.log")" "--mute --namespace omarchy-ambient-video $scratch/vd-h264.mp4"
+
+    : >"$scratch/fallback.log"
+    vdirect --output eDP-1 --preview 12 --preview-rect 0,0,320,180 --mute "$scratch/vd-h264.mp4"
+    assert_eq "the selector's --preview stays omarchy-ambient-video's, arguments intact" \
+      "$(cat "$scratch/fallback.log")" "--output eDP-1 --preview 12 --preview-rect 0,0,320,180 --mute $scratch/vd-h264.mp4"
+
+    : >"$scratch/fallback.log"
+    env -u OMARCHY_AMBIENT_VDIRECT_FALLBACK OMARCHY_AMBIENT_VDIRECT_FALLBACK="$scratch/missing-engine" \
+      WAYLAND_DISPLAY=omarchy-ambient-test-none "$VDIRECT_BIN" --mute "$scratch/vd.gif" </dev/null 2>/dev/null
+    assert_eq "a missing omarchy-ambient-video exits 75 instead of looping" "$?" "75"
+
+    # Every case above hands over before a VAAPI device is opened: the suite
+    # never touches a GPU. The headless probe does, so it runs only when asked
+    # (OMARCHY_AMBIENT_TEST_VAAPI=1 make test), on the hardware being qualified.
+    if [[ ${OMARCHY_AMBIENT_TEST_VAAPI:-0} == 1 ]]; then
+      probe=$(timeout 30 "$VDIRECT_BIN" --probe "$scratch/vd-h264.mp4" 2>/dev/null </dev/null || true)
+      assert "--probe answers one JSON object with ok and device" \
+        bash -c "jq -e 'has(\"ok\") and has(\"device\")' <<<'$probe' >/dev/null"
+    fi
+  fi
+fi
+
+# 2c. Engine routing in sources/video/run: OMARCHY_AMBIENT_VIDEO_BACKEND.
+cat >"$scratch/mock-vdirect" <<'EOF'
+#!/bin/bash
+[[ $1 == --help ]] && exit 0
+echo "vdirect fallback=${OMARCHY_AMBIENT_VDIRECT_FALLBACK:-} $*" >>"$ROUTE_LOG"
+EOF
+cat >"$scratch/mock-mpv" <<'EOF'
+#!/bin/bash
+echo "mpv $*" >>"$ROUTE_LOG"
+EOF
+cat >"$scratch/broken-vdirect" <<'EOF'
+#!/bin/bash
+# Stands for a binary whose shared libraries are missing.
+exit 127
+EOF
+chmod +x "$scratch/mock-vdirect" "$scratch/mock-mpv" "$scratch/broken-vdirect"
+route() {
+  : >"$scratch/route.log"
+  env ROUTE_LOG="$scratch/route.log" OMARCHY_AMBIENT_VIDEO_BIN="$scratch/mock-mpv" "$@" \
+    "$ROOT/sources/video/run" "$scratch/clip.mp4" </dev/null
+  cut -d' ' -f1-2 "$scratch/route.log"
+}
+assert_eq "auto routes a background clip to vdirect, with omarchy-ambient-video as its fallback" \
+  "$(route OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect")" "vdirect fallback=$scratch/mock-mpv"
+assert_eq "OMARCHY_AMBIENT_VIDEO_BACKEND=vdirect forces vdirect" \
+  "$(route OMARCHY_AMBIENT_VIDEO_BACKEND=vdirect OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect")" "vdirect fallback=$scratch/mock-mpv"
+assert_eq "OMARCHY_AMBIENT_VIDEO_BACKEND=mpv forces omarchy-ambient-video" \
+  "$(route OMARCHY_AMBIENT_VIDEO_BACKEND=mpv OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect")" "mpv --namespace"
+assert_eq "the screensaver keeps omarchy-ambient-video" \
+  "$(route OMARCHY_AMBIENT_PLACEMENT=screensaver OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect")" "mpv --namespace"
+assert_eq "a vdirect that cannot load its libraries is skipped" \
+  "$(route OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/broken-vdirect")" "mpv --namespace"
+assert_eq "an explicit OMARCHY_AMBIENT_VIDEO_BIN alone pins omarchy-ambient-video" \
+  "$(route)" "mpv --namespace"
+route OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect" OMARCHY_AMBIENT_SETTING_FPS=30 OMARCHY_AMBIENT_OUTPUT=DP-2 >/dev/null
+assert "vdirect gets the same arguments as omarchy-ambient-video" \
+  grep -q -- "--namespace omarchy-ambient-video --layer bottom --on-battery 20fps --output DP-2 --mute --fps 30 $scratch/clip.mp4" "$scratch/route.log"
+route OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect" >/dev/null
+assert "a background clip is muted by default, so a clip with a sound track stays in vdirect" \
+  grep -q -- " --mute $scratch/clip.mp4" "$scratch/route.log"
+route OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect" OMARCHY_AMBIENT_SETTING_AUDIO=on >/dev/null
+assert "audio=on in the source keeps the sound" bash -c "! grep -q -- '--mute' '$scratch/route.log'"
+route OMARCHY_AMBIENT_VDIRECT_BIN="$scratch/mock-vdirect" OMARCHY_AMBIENT_PLACEMENT=screensaver >/dev/null
+assert "the screensaver is muted once" bash -c "[ \$(grep -o -- '--mute' '$scratch/route.log' | wc -l) -eq 1 ]"
 
 # 3. Phase 2 CLI policies: battery poster, always-animate, blocklist, set-background routing
 mock_bin=$scratch/mock-bin
@@ -159,6 +553,24 @@ assert "set-background with theme intro runs --once --mute --to-still" \
   grep -q "mock-video --once --mute --to-still $scratch/theme/dawn.jpg --to-fade-ms 750" "$scratch/mock.log"
 assert "set-background with theme intro updates still via omarchy-theme-bg-set" \
   grep -q "bg-set $scratch/theme/dawn.jpg" "$scratch/mock.log"
+
+# set-background routing: the theme intro plays in vdirect when it is installed,
+# in omarchy-ambient-video with OMARCHY_AMBIENT_VIDEO_BACKEND=mpv.
+cat >"$mock_bin/mock-vdirect" <<'EOF2'
+#!/bin/bash
+[[ $1 == --help ]] && exit 0
+echo "mock-vdirect fallback=${OMARCHY_AMBIENT_VDIRECT_FALLBACK:-} $*" >>"$MOCK_LOG"
+exit 0
+EOF2
+chmod +x "$mock_bin/mock-vdirect"
+: >"$scratch/mock.log"
+OMARCHY_AMBIENT_VDIRECT_BIN="$mock_bin/mock-vdirect" run_amb set-background "$scratch/theme/dawn.jpg"
+assert "set-background with theme intro runs it in vdirect, omarchy-ambient-video as its fallback" \
+  grep -q "mock-vdirect fallback=$mock_bin/mock-video --once --mute --to-still $scratch/theme/dawn.jpg --to-fade-ms 750" "$scratch/mock.log"
+: >"$scratch/mock.log"
+OMARCHY_AMBIENT_VIDEO_BACKEND=mpv OMARCHY_AMBIENT_VDIRECT_BIN="$mock_bin/mock-vdirect" run_amb set-background "$scratch/theme/dawn.jpg"
+assert "OMARCHY_AMBIENT_VIDEO_BACKEND=mpv keeps the theme intro in omarchy-ambient-video" \
+  bash -c "grep -q 'mock-video --once --mute --to-still' '$scratch/mock.log' && ! grep -q mock-vdirect '$scratch/mock.log'"
 
 # set-background routing: still + loops/<stem>.mp4 on AC -> loop video
 printf 'fake-still2' >"$scratch/theme/ocean.jpg"

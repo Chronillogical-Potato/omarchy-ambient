@@ -243,4 +243,67 @@ assert "removal of an older install moves its scenes aside" test ! -e "$sources/
 assert_eq "into the saved folder" "$(cat "$saved/demo.2/source.conf")" "name=Demo"
 assert "and says where" grep -qF "Saved demo in $saved/demo.2" <<<"$output"
 
+# Installed, Ambient replaces OWE; removed, it hands OWE back as it was:
+# through its own remove, through owe-takeover off when the menu rows were
+# not its to remove, and by itself when the command is already gone.
+marker=$HOME/.local/state/omarchy/ambient-replaced-owe
+dropin=$XDG_CONFIG_HOME/systemd/user/owed.service.d/50-omarchy-ambient.conf
+bg_path=$XDG_CONFIG_HOME/systemd/user/omarchy-ambient-bg.path
+handed_back() { [[ ! -e $marker && ! -e $dropin && ! -e $bg_path ]] && owed_active && owed_enabled; }
+# Taking over needs a video engine that runs; the bundle here may have none.
+stub video-engine 'exit 0'
+export OMARCHY_AMBIENT_VIDEO_BIN=$scratch/stubs/video-engine
+rm -rf "$sources/demo" "$sources/other" "$data/demo" "$data/other" "$saved"
+
+# Someone's own omarchy-ambient (here a link to this checkout) comes back on
+# removal, and goes on replacing OWE.
+rm -f "$HOME/.local/bin/omarchy-ambient"
+ln -s "$AMBIENT" "$HOME/.local/bin/omarchy-ambient"
+owed_systemd both
+assert "it installs beside the user's own Ambient" bash "$install_sh"
+assert "which replaces OWE" test -f "$marker" -a -f "$dropin" -a -f "$bg_path"
+assert "it uninstalls beside the user's own Ambient" bash "$install_sh" --uninstall
+assert_eq "whose command is back" "$(readlink "$HOME/.local/bin/omarchy-ambient")" "$AMBIENT"
+assert "and still replaces OWE" test -f "$marker" -a -f "$dropin" -a -f "$bg_path"
+assert "so owed stays down" bash -c "! test -e '$HOME/.owed/active'"
+"$AMBIENT" owe-takeover off
+rm -f "$HOME/.local/bin/omarchy-ambient"
+rm -rf "$sources/demo" "$sources/other" "$data/demo" "$data/other"
+
+owed_systemd both
+assert "it installs over a running OWE" bash "$install_sh"
+assert "which it replaces" test -f "$marker" -a -f "$dropin" -a -f "$bg_path"
+assert "and stops" bash -c "! test -e '$HOME/.owed/active'"
+assert "the drop-in names the installed command" grep -qF "[ -x \"$HOME/.local/bin/omarchy-ambient\" ]" "$dropin"
+: >"$HOME/systemctl.calls"
+assert "it uninstalls a takeover" bash "$install_sh" --uninstall
+assert "and OWE is back, enabled and running" handed_back
+assert "the live background unit is stopped whatever it plays" grep -qxF -- "--user stop omarchy-ambient" "$HOME/systemctl.calls"
+
+owed_systemd both
+assert "it installs for a menu that was already there" bash "$install_sh"
+rm -f "$data/selector/added-menu"
+assert "it uninstalls without removing the menu rows" bash "$install_sh" --uninstall
+assert "and still hands OWE back" handed_back
+
+owed_systemd both
+assert "it installs again" bash "$install_sh"
+rm -f "$HOME/.local/bin/omarchy-ambient"
+assert "it uninstalls with the command already gone" bash "$install_sh" --uninstall
+assert "and hands OWE back by itself" handed_back
+
+# A marker that says nothing readable still means owed was replaced: it runs
+# again, as omarchy-ambient's own owe-takeover off would do.
+for garbled in '' 'zz?'; do
+  owed_systemd both
+  bash "$install_sh" >/dev/null 2>&1
+  printf '%s' "$garbled" >"$marker"
+  systemctl --user stop owed.service
+  rm -f "$HOME/.local/bin/omarchy-ambient"
+  bash "$install_sh" --uninstall >/dev/null 2>&1
+  assert "a marker reading '$garbled' still brings owed back" owed_active
+  assert "and is removed" test ! -e "$marker"
+done
+stub systemctl 'printf "%s\n" "$*" >>"$HOME/systemctl.calls"; exit 1'
+
 finish_tests

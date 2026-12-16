@@ -1,0 +1,3210 @@
+// omarchy-ambient-vdirect: a zero-GL video wallpaper.
+//
+// One VAAPI decode feeds every output. The decoded surfaces go to the
+// compositor as linux-dmabuf wl_buffers, either as they are (NV12, when the
+// compositor samples NV12 on layer surfaces) or after one VideoProc pass to
+// BGRX (stock compositors on Intel/AMD). Crossfades use a wl_subsurface with
+// wp_alpha_modifier_v1. There is no EGL, GL, Mesa or libmpv in this process:
+// it links only wayland-client, libva, libva-drm and libav*.
+//
+// The command line and the JSON-lines control socket are those of
+// omarchy-ambient-video. Anything this engine cannot play before its first
+// frame (audio, a preview, a codec or driver without VAAPI, a compositor that
+// imports neither path) execs omarchy-ambient-video with the same arguments.
+
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <linux/netlink.h>
+#include <malloc.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/timerfd.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <va/va.h>
+#include <va/va_drm.h>
+#include <va/va_drmcommon.h>
+#include <va/va_vpp.h>
+
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vaapi.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
+
+#include <wayland-client.h>
+#include "alpha-modifier-v1-client.h"
+#include "fractional-scale-v1-client.h"
+#include "linux-dmabuf-v1-client.h"
+#include "single-pixel-buffer-v1-client.h"
+#include "viewporter-client.h"
+#include "wlr-layer-shell-unstable-v1-client.h"
+
+#include "drm_dpms.h"
+// Stills are decoded only around a crossfade: one thread, no pool, no
+// malloc arenas left behind.
+#define OM_STILL_MAX_THREADS 1
+#include "still_decode.h"
+#include "vdirect_util.h"
+
+#define PROG "omarchy-ambient-vdirect"
+#define EXIT_FALLBACK 75
+
+#define OM_FOURCC(a, b, c, d) \
+    ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+#define DRMF_NV12 OM_FOURCC('N', 'V', '1', '2')
+#define DRMF_XRGB8888 OM_FOURCC('X', 'R', '2', '4')
+#define DRMF_ARGB8888 OM_FOURCC('A', 'R', '2', '4')
+#define DRMF_R8 OM_FOURCC('R', '8', ' ', ' ')
+#define DRMF_GR88 OM_FOURCC('G', 'R', '8', '8')
+#define DRMF_RG88 OM_FOURCC('R', 'G', '8', '8')
+#define DRM_MOD_INVALID 0x00ffffffffffffffULL
+
+#define MAX_FMODS 512
+#define MAX_VALIDATED 8
+#define MAX_ORPHANS 16
+#define MAX_RECTS 32
+#define MAX_IPC_CLIENTS 4
+#define FRAME_POOL 8
+// Above this rate every commit asks for a frame callback; at or below it the
+// frame timer paces presentation alone and frame callbacks are requested
+// only to recover from a stall.
+#define FRAME_CB_MIN_FPS 45.0
+// Machines with this much RAM or less run as with --low-ram.
+#define LOW_RAM_MIB 2560
+#define VPP_RING 3
+#define RELEASE_WATCHDOG_S 1.5
+#define UNLOAD_AFTER_S 5.0
+#define OCCLUDED_PCT 5.0
+#define STALL_TIMEOUT_S 1.0
+
+enum { BAT_FULL, BAT_20FPS, BAT_POSTER, BAT_OFF };
+enum { FADE_NONE, FADE_FROM_STILL, FADE_TO_STILL };
+
+typedef struct App App;
+
+typedef struct Output {
+    App* app;
+    uint32_t reg_name;
+    struct wl_output* wl_output;
+    char name[64];
+    int32_t scale;
+    uint32_t frac120;
+    int mode_w, mode_h;
+    bool named;
+
+    struct wl_surface* surface;
+    struct zwlr_layer_surface_v1* layer;
+    struct wp_viewport* viewport;
+    struct wp_fractional_scale_v1* fscale;
+    int lw, lh;
+    bool configured, closed, mapped, region_dirty;
+    double configured_at;
+    struct wl_callback* frame_cb;
+    double frame_cb_since;
+    struct wl_buffer* shown;
+    bool video_shown;  // `shown` is a video frame (partial damage applies)
+    // The viewport state last sent, so an unchanged crop is not sent again.
+    bool vp_valid;
+    int32_t vp_src[4];
+    int vp_dw, vp_dh;
+
+    struct wl_surface* sub_surface;
+    struct wl_subsurface* sub;
+    struct wp_viewport* sub_viewport;
+    struct wp_alpha_modifier_surface_v1* sub_alpha;
+    struct wl_callback* sub_frame_cb;
+
+    bool dpms_off;
+    bool hypr_hidden;
+    double visible_pct;
+    OmVdIRect rects[MAX_RECTS];
+    int rect_count;
+    bool rects_valid;
+
+    struct Output* next;
+} Output;
+
+typedef struct {
+    int fd;
+    uint64_t generation;
+    char buf[1024];
+    size_t len;
+} IpcClient;
+
+typedef struct {
+    struct wl_buffer* buf;
+    int w, h;
+    char path[PATH_MAX];
+} ShmStill;
+
+struct App {
+    // Options
+    int argc;
+    char** argv;
+    char video_path[PATH_MAX];
+    char output_filter[64];
+    char ns[128];
+    uint32_t layer;
+    char socket_path[PATH_MAX];
+    char from_still[PATH_MAX];
+    int fade_ms;
+    char to_still[PATH_MAX];
+    int to_fade_ms;
+    bool muted, once, keep_open, low_ram, no_fallback, loop;
+    int user_fps;
+    int backend_req;
+    int battery_mode;
+    const char* fallback_reason;
+
+    // Wayland
+    struct wl_display* dpy;
+    struct wl_registry* reg;
+    struct wl_compositor* comp;
+    struct wl_subcompositor* subcomp;
+    struct wl_shm* shm;
+    struct zwlr_layer_shell_v1* layer_shell;
+    struct wp_viewporter* viewporter;
+    struct wp_fractional_scale_manager_v1* fscale_mgr;
+    struct zwp_linux_dmabuf_v1* dmabuf;
+    struct wp_alpha_modifier_v1* alpha_mgr;
+    struct wp_single_pixel_buffer_manager_v1* spb_mgr;
+    struct { uint32_t fmt; uint64_t mod; } fmods[MAX_FMODS];
+    int n_fmods;
+    struct { uint32_t fmt; uint64_t mod; } validated[MAX_VALIDATED];
+    int n_validated;
+    struct { uint32_t fmt; uint64_t mod; } refused[MAX_VALIDATED];
+    int n_refused;
+    Output* outputs;
+    bool surfaces_enabled;
+    struct wl_buffer* black_buf;
+    struct wl_buffer* orphans[MAX_ORPHANS];
+    int n_orphans;
+
+    // Decode
+    AVFormatContext* fmt;
+    AVCodecContext* dec;
+    AVBufferRef* hw_dev;
+    VADisplay va;
+    AVPacket* pkt;
+    int vs;
+    bool demux_eof, draining;
+    char va_node[64];
+    enum AVCodecID codec_id;
+    int level;
+    int vid_w, vid_h, coded_w, coded_h;
+    double vid_fps;
+    double duration;
+    double start_time;
+    AVRational tb;
+    int extra_surfaces;
+    int pool_size;
+    bool slim_pool_used, slim_pool_failed;
+    int decode_errors;
+
+    OmVdLoopClock lclock;
+    double clock_base;
+    bool need_rebase;
+    int divisor;
+    uint64_t frame_index;
+    AVFrame* pending;
+    double pending_pts, pending_raw, pending_dur;
+    AVFrame* frame_pool[FRAME_POOL];   // unreferenced AVFrames to reuse
+    int n_frame_pool;
+    AVFrame* last_frame;
+    double last_pts, last_raw;
+    double skip_until_raw;
+    bool eof_hold;
+
+    // Presentation
+    int path;
+    OmVdCache cache;
+    VAConfigID vpp_cfg;
+    VAContextID vpp_ctx;
+    VASurfaceID vpp_surf[VPP_RING];
+    struct wl_buffer* vpp_buf[VPP_RING];
+    bool vpp_busy[VPP_RING];
+    double vpp_since[VPP_RING];
+    bool vpp_ready;
+    int vpp_w, vpp_h;
+    struct wl_buffer* current_buf;
+    int current_buf_w, current_buf_h;
+    OmVdRect current_content;
+    bool first_frame_shown;
+    uint64_t presented;
+
+    // Policy
+    bool user_paused, still_paused, occluded, unloaded, battery_paused, stalled;
+    double paused_since;
+    double saved_raw;
+    bool has_charger, on_battery;
+    double last_battery_check;
+    char power_path[PATH_MAX];
+    int uevent_fd;  // kernel uevents: a charger change wakes the loop
+
+    // Stills and fades
+    ShmStill still;     // fading still (sub-surfaces) or the held still (parent)
+    bool still_on_parent;
+    int fade_kind;
+    int fade_ms_active;
+    double fade_start;
+    bool fade_exit_after;
+    bool to_still_started;
+
+    // IPC
+    int ipc_fd;
+    bool ipc_bound;
+    IpcClient clients[MAX_IPC_CLIENTS];
+    uint64_t ipc_gen;
+
+    // Hyprland
+    char hypr_sock[108], hypr_sock2[108];  // sun_path
+    int hypr_fd;
+    char hypr_buf[4096];
+    size_t hypr_len;
+    bool nv12_ext;
+    bool yuv_create_immed;
+    bool hypr_plugin;
+    bool hypr_ambient_events;  // the plugin sends ambient>> itself
+    double hypr_retry_at;
+
+    // Loop
+    int tfd_frame, tfd_house, tfd_fade, sfd;
+    double armed_due;   // what tfd_frame is armed for (0: disarmed)
+    double house_due;   // what tfd_house is armed for (0: disarmed)
+    double house_ran;   // when housekeeping last ran
+    bool tick_wanted;   // something video_tick waits on changed
+    bool house_wanted;  // run housekeeping at the end of this iteration
+    bool quit;
+    int exit_code;
+};
+
+static App* g_app;
+
+// ------------------------------------------------------------------ Small helpers
+
+static double now_mono(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static bool parse_int(const char* s, int* out) {
+    if (!s || !*s) return false;
+    char* end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno || !end || *end || v < INT_MIN || v > INT_MAX) return false;
+    *out = (int)v;
+    return true;
+}
+
+static const char* env_or(const char* name, const char* def) {
+    const char* v = getenv(name);
+    return (v && *v) ? v : def;
+}
+
+static int parse_battery_mode(const char* m) {
+    if (!m) return BAT_FULL;
+    if (strcmp(m, "20fps") == 0) return BAT_20FPS;
+    if (strcmp(m, "poster") == 0 || strcmp(m, "battery_poster") == 0) return BAT_POSTER;
+    if (strcmp(m, "off") == 0) return BAT_OFF;
+    return BAT_FULL;
+}
+
+static void arm_timer_abs(int fd, double when) {
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    if (when > 0) {
+        its.it_value.tv_sec = (time_t)when;
+        its.it_value.tv_nsec = (long)((when - floor(when)) * 1e9);
+        if (its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0) its.it_value.tv_nsec = 1;
+    }
+    timerfd_settime(fd, TFD_TIMER_ABSTIME, &its, NULL);
+}
+
+static void arm_timer_periodic(int fd, int ms) {
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    if (ms > 0) {
+        its.it_value.tv_sec = ms / 1000;
+        its.it_value.tv_nsec = (long)(ms % 1000) * 1000000L;
+        its.it_interval = its.it_value;
+    }
+    timerfd_settime(fd, 0, &its, NULL);
+}
+
+// A timerfd holds one 8-byte expiration count: one read empties it.
+static void drain_fd(int fd) {
+    uint64_t v;
+    (void)!read(fd, &v, sizeof(v));
+}
+
+// The frame timer, re-armed only when its deadline really changes.
+static void arm_frame(App* app, double due) {
+    if (due <= 0) {
+        if (app->armed_due == 0) return;
+        app->armed_due = 0;
+        arm_timer_abs(app->tfd_frame, 0);
+        return;
+    }
+    if (app->armed_due > 0 && fabs(due - app->armed_due) < 1e-4) return;
+    app->armed_due = due;
+    arm_timer_abs(app->tfd_frame, due);
+}
+
+// MemTotal of /proc/meminfo in MiB, or 0 when unknown.
+static long mem_total_mib(void) {
+    FILE* f = fopen("/proc/meminfo", "re");
+    if (!f) return 0;
+    char line[128];
+    long kb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "MemTotal: %ld kB", &kb) == 1) break;
+    }
+    fclose(f);
+    return kb > 0 ? kb / 1024 : 0;
+}
+
+// ------------------------------------------------------------------ AVFrame reuse
+
+// Decoded frames move between a few AVFrame structs instead of one
+// av_frame_alloc()/av_frame_free() pair per frame.
+static AVFrame* frame_get(App* app) {
+    if (app->n_frame_pool > 0) return app->frame_pool[--app->n_frame_pool];
+    return av_frame_alloc();
+}
+
+static void frame_put(App* app, AVFrame** f) {
+    if (!f || !*f) return;
+    av_frame_unref(*f);
+    if (app->n_frame_pool < FRAME_POOL) app->frame_pool[app->n_frame_pool++] = *f;
+    else av_frame_free(f);
+    *f = NULL;
+}
+
+// ------------------------------------------------------------------ Minimal JSON
+
+static const char* json_ws(const char* p) {
+    while (*p && isspace((unsigned char)*p)) p++;
+    return p;
+}
+
+static const char* json_skip_string(const char* p) {
+    if (*p != '"') return p;
+    p++;
+    while (*p && *p != '"') p += (*p == '\\' && p[1]) ? 2 : 1;
+    return *p == '"' ? p + 1 : p;
+}
+
+static const char* json_skip_value(const char* p) {
+    p = json_ws(p);
+    if (*p == '"') return json_skip_string(p);
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') { p = json_skip_string(p); continue; }
+            if (*p == '{' || *p == '[') depth++;
+            else if (*p == '}' || *p == ']') {
+                depth--;
+                p++;
+                if (depth == 0) return p;
+                continue;
+            }
+            p++;
+        }
+        return p;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) p++;
+    return p;
+}
+
+static bool json_string(const char* p, char* out, size_t out_sz) {
+    p = json_ws(p);
+    if (*p != '"' || out_sz == 0) return false;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && *p) {
+            char e = *p++;
+            c = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e;
+        }
+        if (i + 1 < out_sz) out[i++] = c;
+    }
+    out[i] = '\0';
+    return *p == '"';
+}
+
+static const char* json_key(const char* obj, const char* key) {
+    const char* p = json_ws(obj);
+    if (*p != '{') return NULL;
+    p++;
+    while (*p) {
+        p = json_ws(p);
+        if (*p == '}' || !*p) return NULL;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') return NULL;
+        char k[64];
+        if (!json_string(p, k, sizeof(k))) return NULL;
+        p = json_ws(json_skip_string(p));
+        if (*p != ':') return NULL;
+        p = json_ws(p + 1);
+        if (strcmp(k, key) == 0) return p;
+        p = json_skip_value(p);
+    }
+    return NULL;
+}
+
+static void json_escape(const char* src, char* dst, size_t dst_sz) {
+    size_t o = 0;
+    for (const unsigned char* p = (const unsigned char*)(src ? src : ""); *p && o + 3 < dst_sz; p++) {
+        if (*p == '"' || *p == '\\') { dst[o++] = '\\'; dst[o++] = (char)*p; }
+        else if (*p == '\n') { dst[o++] = '\\'; dst[o++] = 'n'; }
+        else if (*p >= 0x20) dst[o++] = (char)*p;
+    }
+    dst[o] = '\0';
+}
+
+// ------------------------------------------------------------------ Fallback
+
+static bool is_executable_other(const char* path) {
+    if (!path || !*path || access(path, X_OK) != 0) return false;
+    char a[PATH_MAX], b[PATH_MAX];
+    if (realpath(path, a) && realpath("/proc/self/exe", b) && strcmp(a, b) == 0) return false;
+    return true;
+}
+
+static bool find_fallback_bin(char* out, size_t out_sz) {
+    const char* env = getenv("OMARCHY_AMBIENT_VDIRECT_FALLBACK");
+    if (env && *env) {
+        if (!is_executable_other(env)) return false;
+        snprintf(out, out_sz, "%s", env);
+        return true;
+    }
+    char self[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (n > 0) {
+        self[n] = '\0';
+        char* slash = strrchr(self, '/');
+        if (slash) {
+            *slash = '\0';
+            char c[PATH_MAX + 64];
+            snprintf(c, sizeof(c), "%s/omarchy-ambient-video", self);
+            if (is_executable_other(c) && snprintf(out, out_sz, "%s", c) < (int)out_sz) return true;
+        }
+    }
+    const char* home = getenv("HOME");
+    char hc[PATH_MAX];
+    snprintf(hc, sizeof(hc), "%s/.local/lib/omarchy-ambient/video/omarchy-ambient-video", home ? home : "/nonexistent");
+    const char* cands[] = { hc, "/usr/lib/omarchy-ambient/video/omarchy-ambient-video",
+                            "/usr/local/lib/omarchy-ambient/video/omarchy-ambient-video" };
+    for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+        if (is_executable_other(cands[i])) { snprintf(out, out_sz, "%s", cands[i]); return true; }
+    }
+    return false;
+}
+
+// Execs omarchy-ambient-video with the original arguments minus the options
+// only this engine knows. Never returns.
+static void fallback_exec(App* app, const char* why) {
+    fprintf(stderr, PROG ": %s; handing over to omarchy-ambient-video\n", why);
+    if (app->no_fallback) exit(EXIT_FALLBACK);
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, NULL);  // the other engine handles SIGTERM itself
+    char bin[PATH_MAX];
+    if (!find_fallback_bin(bin, sizeof(bin))) {
+        fprintf(stderr, PROG ": omarchy-ambient-video not found\n");
+        exit(EXIT_FALLBACK);
+    }
+    if (app->ipc_bound && app->socket_path[0]) unlink(app->socket_path);
+    char** argv = calloc((size_t)app->argc + 1, sizeof(char*));
+    if (!argv) exit(EXIT_FALLBACK);
+    int n = 0;
+    argv[n++] = bin;
+    for (int i = 1; i < app->argc; i++) {
+        const char* a = app->argv[i];
+        if (strcmp(a, "--backend") == 0) { i++; continue; }
+        if (strcmp(a, "--no-fallback") == 0 || strcmp(a, "--loop") == 0 || strcmp(a, "--low-ram") == 0) continue;
+        argv[n++] = app->argv[i];
+    }
+    argv[n] = NULL;
+    fflush(NULL);
+    execv(bin, argv);
+    fprintf(stderr, PROG ": exec %s failed: %s\n", bin, strerror(errno));
+    exit(EXIT_FALLBACK);
+}
+
+// Before the first frame any failure hands over; after it, the error is ours.
+static void fail_or_fallback(App* app, const char* why) {
+    if (!app->first_frame_shown) fallback_exec(app, why);
+    fprintf(stderr, PROG ": %s\n", why);
+    app->quit = true;
+    app->exit_code = 1;
+}
+
+// ------------------------------------------------------------------ Hyprland
+
+static bool hypr_query(const char* sock_path, const char* cmd, char* out, size_t out_sz) {
+    if (!sock_path[0]) return false;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) { close(fd); return false; }
+    size_t len = strlen(cmd);
+    if (send(fd, cmd, len, MSG_NOSIGNAL) != (ssize_t)len) { close(fd); return false; }
+    size_t total = 0;
+    while (total + 1 < out_sz) {
+        ssize_t n = recv(fd, out + total, out_sz - 1 - total, 0);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    out[total] = '\0';
+    return total > 0;
+}
+
+static void hypr_paths(App* app) {
+    const char* sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!sig || !*sig) return;
+    const char* rt = getenv("XDG_RUNTIME_DIR");
+    char fb[64];
+    if (!rt || !*rt) {
+        snprintf(fb, sizeof(fb), "/run/user/%u", (unsigned)getuid());
+        rt = fb;
+    }
+    if (snprintf(app->hypr_sock, sizeof(app->hypr_sock), "%s/hypr/%s/.socket.sock", rt, sig) >= (int)sizeof(app->hypr_sock) ||
+        snprintf(app->hypr_sock2, sizeof(app->hypr_sock2), "%s/hypr/%s/.socket2.sock", rt, sig) >= (int)sizeof(app->hypr_sock2))
+        app->hypr_sock[0] = app->hypr_sock2[0] = '\0';
+}
+
+static void hypr_query_caps(App* app) {
+    char buf[4096];
+    if (hypr_query(app->hypr_sock, "ambient caps", buf, sizeof(buf))) {
+        app->nv12_ext = om_vd_caps_flag(buf, "nv12_ext");
+        app->yuv_create_immed = strstr(buf, "yuv_import=create_immed") != NULL;
+        if (!strstr(buf, "unknown request")) app->hypr_plugin = true;
+    }
+}
+
+static const char* json_find_named(const char* json, const char* name) {
+    const char* p = json_ws(json);
+    if (*p == '{') {  // a single object
+        const char* nv = json_key(p, "name");
+        char n[64];
+        return nv && json_string(nv, n, sizeof(n)) && strcmp(n, name) == 0 ? p : NULL;
+    }
+    if (*p != '[') return NULL;
+    p++;
+    while (*p) {
+        p = json_ws(p);
+        if (*p == ']' || !*p) break;
+        if (*p == ',') { p++; continue; }
+        if (*p == '{') {
+            const char* nv = json_key(p, "name");
+            char n[64];
+            if (nv && json_string(nv, n, sizeof(n)) && strcmp(n, name) == 0) return p;
+        }
+        p = json_skip_value(p);
+    }
+    return NULL;
+}
+
+static void hypr_apply_entry(Output* out, const char* entry) {
+    const char* v_vis = json_key(entry, "visible");
+    const char* v_rects = json_key(entry, "opaque_visible_rects");
+    const char* v_state = json_key(entry, "state");
+    out->visible_pct = v_vis ? strtod(v_vis, NULL) : -1.0;
+    out->rects_valid = false;
+    out->rect_count = 0;
+    if (v_rects && *v_rects == '[') {
+        bool overflow = false;
+        const char* p = v_rects + 1;
+        while (*p) {
+            p = json_ws(p);
+            if (*p == ']' || !*p) break;
+            if (*p == ',') { p++; continue; }
+            int v[4] = { 0, 0, 0, 0 };
+            bool ok = false;
+            if (*p == '[') {
+                int vi = 0;
+                const char* q = p + 1;
+                while (*q && *q != ']' && vi < 4) {
+                    q = json_ws(q);
+                    if (*q == ',') { q++; continue; }
+                    char* e = NULL;
+                    v[vi++] = (int)strtol(q, &e, 10);
+                    if (e == q) break;
+                    q = e;
+                }
+                ok = vi == 4;
+            } else if (*p == '{') {
+                const char* rx = json_key(p, "x");
+                const char* ry = json_key(p, "y");
+                const char* rw = json_key(p, "w");
+                const char* rh = json_key(p, "h");
+                if (!rw) rw = json_key(p, "width");
+                if (!rh) rh = json_key(p, "height");
+                if (rx && ry && rw && rh) {
+                    v[0] = (int)strtol(rx, NULL, 10);
+                    v[1] = (int)strtol(ry, NULL, 10);
+                    v[2] = (int)strtol(rw, NULL, 10);
+                    v[3] = (int)strtol(rh, NULL, 10);
+                    ok = true;
+                }
+            }
+            if (ok && v[2] > 0 && v[3] > 0) {
+                if (out->rect_count < MAX_RECTS) out->rects[out->rect_count++] = (OmVdIRect){ v[0], v[1], v[2], v[3] };
+                else overflow = true;
+            }
+            p = json_skip_value(p);
+        }
+        out->rects_valid = !overflow;
+        if (overflow) out->rect_count = 0;
+        if (out->visible_pct < 0 && out->rects_valid)
+            out->visible_pct = 100.0 * om_vd_visible_fraction(out->rects, out->rect_count, out->lw, out->lh);
+    }
+    bool hidden_state = false;
+    char st[32];
+    if (v_state && json_string(v_state, st, sizeof(st)))
+        hidden_state = !strcmp(st, "covered") || !strcmp(st, "off") || !strcmp(st, "locked") || !strcmp(st, "hidden");
+    bool no_rects = out->rects_valid && out->rect_count == 0 && v_rects;
+    out->hypr_hidden = hidden_state || no_rects || (out->visible_pct >= 0 && out->visible_pct < OCCLUDED_PCT);
+}
+
+static void update_visibility(App* app);
+
+static void hypr_refresh(App* app) {
+    if (!app->hypr_sock[0]) return;
+    char* buf = malloc(65536);
+    if (!buf) return;
+    if (hypr_query(app->hypr_sock, "j/ambient", buf, 65536)) {
+        const char* p = json_ws(buf);
+        if (*p == '[' || *p == '{') {
+            app->hypr_plugin = true;
+            for (Output* o = app->outputs; o; o = o->next) {
+                const char* e = json_find_named(buf, o->name);
+                if (e) hypr_apply_entry(o, e);
+            }
+        }
+    }
+    free(buf);
+    update_visibility(app);
+}
+
+static void hypr_connect2(App* app) {
+    if (app->hypr_fd >= 0 || !app->hypr_sock2[0]) return;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", app->hypr_sock2);
+    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0 && errno != EINPROGRESS) {
+        close(fd);
+        return;
+    }
+    app->hypr_fd = fd;
+    app->hypr_len = 0;
+}
+
+static void hypr_event(App* app, const char* line, bool* refresh) {
+    static const char* const window_events[] = {
+        "workspace>>", "workspacev2>>", "focusedmon>>", "openwindow>>", "closewindow>>", "movewindow>>",
+        "movewindowv2>>", "fullscreen>>", "changefloatingmode>>", "activespecial>>", "minimized>>",
+    };
+    if (!strncmp(line, "ambient>>", 9) || !strncmp(line, "ambient_rects>>", 15)) {
+        app->hypr_ambient_events = true;
+        *refresh = true;
+    } else if (!strncmp(line, "dpms>>", 6)) {
+        for (Output* o = app->outputs; o; o = o->next) o->dpms_off = om_drm_output_is_dpms_off_force(o->name);
+        *refresh = true;
+    } else if (app->hypr_plugin && !app->hypr_ambient_events) {
+        // A plugin that sends ambient>> when coverage changes makes the
+        // window events noise: only an older one needs them to look again.
+        for (size_t i = 0; i < sizeof(window_events) / sizeof(window_events[0]); i++) {
+            if (!strncmp(line, window_events[i], strlen(window_events[i]))) { *refresh = true; break; }
+        }
+    }
+}
+
+static void hypr_drain(App* app) {
+    bool refresh = false;
+    for (;;) {
+        if (app->hypr_len >= sizeof(app->hypr_buf) - 1) app->hypr_len = 0;
+        ssize_t n = read(app->hypr_fd, app->hypr_buf + app->hypr_len, sizeof(app->hypr_buf) - 1 - app->hypr_len);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n <= 0) {
+            close(app->hypr_fd);
+            app->hypr_fd = -1;
+            app->hypr_retry_at = now_mono() + 5.0;
+            break;
+        }
+        app->hypr_len += (size_t)n;
+        app->hypr_buf[app->hypr_len] = '\0';
+        char* start = app->hypr_buf;
+        char* nl;
+        while ((nl = strchr(start, '\n'))) {
+            *nl = '\0';
+            hypr_event(app, start, &refresh);
+            start = nl + 1;
+        }
+        size_t rem = app->hypr_len - (size_t)(start - app->hypr_buf);
+        memmove(app->hypr_buf, start, rem);
+        app->hypr_len = rem;
+    }
+    if (refresh) hypr_refresh(app);
+}
+
+// ------------------------------------------------------------------ Battery
+
+static bool probe_power(const char* dir_path, bool* has_charger, bool* on_battery) {
+    *has_charger = false;
+    *on_battery = false;
+    DIR* d = opendir(dir_path);
+    if (!d) return false;
+    bool any_mains = false, any_online = false;
+    struct dirent* de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char p[PATH_MAX], buf[32] = { 0 };
+        if (snprintf(p, sizeof(p), "%s/%s/type", dir_path, de->d_name) >= (int)sizeof(p)) continue;
+        FILE* f = fopen(p, "r");
+        if (!f) continue;
+        bool mains = fgets(buf, sizeof(buf), f) && strncmp(buf, "Mains", 5) == 0;
+        fclose(f);
+        if (!mains) continue;
+        any_mains = true;
+        if (snprintf(p, sizeof(p), "%s/%s/online", dir_path, de->d_name) >= (int)sizeof(p)) continue;
+        f = fopen(p, "r");
+        if (f) {
+            if (fgets(buf, sizeof(buf), f) && buf[0] == '1') any_online = true;
+            fclose(f);
+        }
+    }
+    closedir(d);
+    *has_charger = any_mains;
+    *on_battery = any_mains && !any_online;
+    return true;
+}
+
+static int fps_cap(const App* app) {
+    int cap = app->user_fps;
+    if (app->on_battery && app->battery_mode == BAT_20FPS) cap = (cap > 0 && cap < 20) ? cap : 20;
+    return cap;
+}
+
+// ------------------------------------------------------------------ Wayland: buffers
+
+static void buffer_release(void* data, struct wl_buffer* buf);
+static const struct wl_buffer_listener buffer_listener = { .release = buffer_release };
+
+static bool fmod_advertised(App* app, uint32_t fmt, uint64_t mod) {
+    for (int i = 0; i < app->n_fmods; i++)
+        if (app->fmods[i].fmt == fmt && app->fmods[i].mod == mod) return true;
+    return false;
+}
+
+static bool fmt_advertised(App* app, uint32_t fmt) {
+    for (int i = 0; i < app->n_fmods; i++)
+        if (app->fmods[i].fmt == fmt) return true;
+    return false;
+}
+
+typedef struct {
+    struct wl_buffer* buf;
+    int state;
+} ParamsResult;
+
+static void params_created(void* data, struct zwp_linux_buffer_params_v1* p, struct wl_buffer* b) {
+    ParamsResult* r = data;
+    r->buf = b;
+    r->state = 1;
+}
+
+static void params_failed(void* data, struct zwp_linux_buffer_params_v1* p) {
+    ParamsResult* r = data;
+    r->state = -1;
+}
+
+static const struct zwp_linux_buffer_params_v1_listener params_listener = {
+    .created = params_created,
+    .failed = params_failed,
+};
+
+static void close_desc(VADRMPRIMESurfaceDescriptor* d) {
+    for (uint32_t i = 0; i < d->num_objects && i < 4; i++) {
+        if (d->objects[i].fd >= 0) close(d->objects[i].fd);
+        d->objects[i].fd = -1;
+    }
+}
+
+static bool export_surface(App* app, VASurfaceID sid, VADRMPRIMESurfaceDescriptor* d, bool* composed) {
+    memset(d, 0, sizeof(*d));
+    VAStatus st = vaExportSurfaceHandle(app->va, sid, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                                        VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, d);
+    if (st == VA_STATUS_SUCCESS) {
+        if (composed) *composed = true;
+        return true;
+    }
+    memset(d, 0, sizeof(*d));
+    st = vaExportSurfaceHandle(app->va, sid, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                               VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, d);
+    if (composed) *composed = false;
+    return st == VA_STATUS_SUCCESS;
+}
+
+typedef struct {
+    uint32_t fmt;
+    int n;
+    int obj[4];
+    uint32_t offset[4], pitch[4];
+} PlaneLayout;
+
+// Flattens an export into one wl_buffer's planes: a composed NV12/BGRX layer,
+// or separate R8 + GR88 layers put back together as NV12. Some drivers (i965)
+// name a VideoProc surface by its VA fourcc, or not at all: fallback_fmt is
+// what the caller created it as (0: no guess).
+static bool desc_layout(const VADRMPRIMESurfaceDescriptor* d, PlaneLayout* pl, uint32_t fallback_fmt) {
+    memset(pl, 0, sizeof(*pl));
+    if (d->num_layers == 1) {
+        pl->fmt = d->layers[0].drm_format;
+        if (pl->fmt == VA_FOURCC_BGRX || pl->fmt == VA_FOURCC_BGRA) pl->fmt = DRMF_XRGB8888;
+        else if (pl->fmt == 0) pl->fmt = fallback_fmt;
+        if (pl->fmt == 0) return false;
+        pl->n = (int)d->layers[0].num_planes;
+        if (pl->n < 1 || pl->n > 4) return false;
+        for (int i = 0; i < pl->n; i++) {
+            pl->obj[i] = (int)d->layers[0].object_index[i];
+            pl->offset[i] = d->layers[0].offset[i];
+            pl->pitch[i] = d->layers[0].pitch[i];
+        }
+    } else if (d->num_layers == 2 && d->layers[0].drm_format == DRMF_R8 &&
+               (d->layers[1].drm_format == DRMF_GR88 || d->layers[1].drm_format == DRMF_RG88)) {
+        pl->fmt = DRMF_NV12;
+        pl->n = 2;
+        for (int i = 0; i < 2; i++) {
+            pl->obj[i] = (int)d->layers[i].object_index[0];
+            pl->offset[i] = d->layers[i].offset[0];
+            pl->pitch[i] = d->layers[i].pitch[0];
+        }
+    } else {
+        return false;
+    }
+    if (pl->fmt == DRMF_ARGB8888) pl->fmt = DRMF_XRGB8888;  // never blend a video with what is under it
+    for (int i = 0; i < pl->n; i++)
+        if (pl->obj[i] < 0 || pl->obj[i] >= (int)d->num_objects) return false;
+    return true;
+}
+
+static bool validated(App* app, uint32_t fmt, uint64_t mod) {
+    for (int i = 0; i < app->n_validated; i++)
+        if (app->validated[i].fmt == fmt && app->validated[i].mod == mod) return true;
+    return false;
+}
+
+static bool refused(App* app, uint32_t fmt, uint64_t mod) {
+    for (int i = 0; i < app->n_refused; i++)
+        if (app->refused[i].fmt == fmt && app->refused[i].mod == mod) return true;
+    return false;
+}
+
+static void remember_refused(App* app, uint32_t fmt, uint64_t mod) {
+    if (refused(app, fmt, mod) || app->n_refused >= MAX_VALIDATED) return;
+    app->refused[app->n_refused].fmt = fmt;
+    app->refused[app->n_refused].mod = mod;
+    app->n_refused++;
+}
+
+static struct zwp_linux_buffer_params_v1* make_params(App* app, const VADRMPRIMESurfaceDescriptor* d,
+                                                      const PlaneLayout* pl, uint64_t mod) {
+    struct zwp_linux_buffer_params_v1* params = zwp_linux_dmabuf_v1_create_params(app->dmabuf);
+    for (int i = 0; i < pl->n; i++) {
+        zwp_linux_buffer_params_v1_add(params, d->objects[pl->obj[i]].fd, (uint32_t)i, pl->offset[i], pl->pitch[i],
+                                       (uint32_t)(mod >> 32), (uint32_t)(mod & 0xffffffffu));
+    }
+    return params;
+}
+
+// create() with a round trip: a refusal arrives as `failed`, never as a
+// protocol error, so the next modifier can be tried.
+static struct wl_buffer* create_checked(App* app, const VADRMPRIMESurfaceDescriptor* d, const PlaneLayout* pl,
+                                        uint64_t mod, int w, int h) {
+    struct zwp_linux_buffer_params_v1* params = make_params(app, d, pl, mod);
+    ParamsResult r = { NULL, 0 };
+    zwp_linux_buffer_params_v1_add_listener(params, &params_listener, &r);
+    zwp_linux_buffer_params_v1_create(params, w, h, pl->fmt, 0);
+    while (r.state == 0) {
+        if (wl_display_roundtrip(app->dpy) < 0) break;
+    }
+    zwp_linux_buffer_params_v1_destroy(params);
+    if (r.buf && app->n_validated < MAX_VALIDATED && !validated(app, pl->fmt, mod)) {
+        app->validated[app->n_validated].fmt = pl->fmt;
+        app->validated[app->n_validated].mod = mod;
+        app->n_validated++;
+    }
+    return r.buf;
+}
+
+// A wl_buffer over an exported surface. A format/modifier pair that already
+// imported is created at once (create_immed); otherwise the surface's real
+// modifier is tried first with a round trip, then the implicit one
+// (DRM_FORMAT_MOD_INVALID: i965's Y-tiled BGRX on Gen7 under a compositor
+// that lists XRGB8888 without that modifier still imports through GEM
+// tiling). A pair the compositor refused is remembered and not tried again.
+static struct wl_buffer* desc_to_buffer(App* app, VADRMPRIMESurfaceDescriptor* d, int w, int h, uint32_t fallback_fmt,
+                                        uint32_t* out_fmt, uint64_t* out_mod) {
+    PlaneLayout pl;
+    if (!app->dmabuf || !desc_layout(d, &pl, fallback_fmt)) return NULL;
+    uint64_t surface_mod = d->objects[pl.obj[0]].drm_format_modifier;
+    uint64_t mod = DRM_MOD_INVALID;
+    bool immed = false;
+    if (pl.fmt == DRMF_NV12 && app->nv12_ext && app->yuv_create_immed) {
+        immed = true;
+        mod = surface_mod;
+    } else if (validated(app, pl.fmt, surface_mod)) {
+        immed = true;
+        mod = surface_mod;
+    } else if (validated(app, pl.fmt, DRM_MOD_INVALID) && refused(app, pl.fmt, surface_mod)) {
+        immed = true;
+        mod = DRM_MOD_INVALID;
+    }
+    struct wl_buffer* buf = NULL;
+    if (immed) {
+        struct zwp_linux_buffer_params_v1* params = make_params(app, d, &pl, mod);
+        buf = zwp_linux_buffer_params_v1_create_immed(params, w, h, pl.fmt, 0);
+        zwp_linux_buffer_params_v1_destroy(params);
+    } else if (fmt_advertised(app, pl.fmt)) {
+        uint64_t tries[2];
+        int n = 0;
+        if (surface_mod != DRM_MOD_INVALID && !refused(app, pl.fmt, surface_mod)) tries[n++] = surface_mod;
+        tries[n++] = DRM_MOD_INVALID;
+        for (int i = 0; i < n && !buf; i++) {
+            buf = create_checked(app, d, &pl, tries[i], w, h);
+            if (buf) mod = tries[i];
+            else remember_refused(app, pl.fmt, tries[i]);
+        }
+    }
+    if (buf) wl_buffer_add_listener(buf, &buffer_listener, app);
+    if (out_fmt) *out_fmt = pl.fmt;
+    if (out_mod) *out_mod = mod;
+    return buf;
+}
+
+static int memfd_sized(size_t size) {
+    int fd = memfd_create("omarchy-ambient-vdirect", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (off_t)size) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// An XRGB8888 wl_shm buffer of a decoded still. Our mapping and fd are gone
+// as soon as the compositor has its own.
+static struct wl_buffer* rgba_to_shm(App* app, const OmStillImage* img) {
+    if (!app->shm || !img->rgba || img->width <= 0 || img->height <= 0) return NULL;
+    int stride = img->width * 4;
+    size_t size = (size_t)stride * (size_t)img->height;
+    int fd = memfd_sized(size);
+    if (fd < 0) return NULL;
+    uint8_t* px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (px == MAP_FAILED) {
+        close(fd);
+        return NULL;
+    }
+    const uint8_t* s = img->rgba;
+    for (size_t i = 0; i < (size_t)img->width * (size_t)img->height; i++, s += 4) {
+        px[i * 4 + 0] = s[2];
+        px[i * 4 + 1] = s[1];
+        px[i * 4 + 2] = s[0];
+        px[i * 4 + 3] = 0xff;
+    }
+    struct wl_shm_pool* pool = wl_shm_create_pool(app->shm, fd, (int32_t)size);
+    struct wl_buffer* buf = wl_shm_pool_create_buffer(pool, 0, img->width, img->height, stride, WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    wl_display_flush(app->dpy);
+    munmap(px, size);
+    close(fd);
+    return buf;
+}
+
+static struct wl_buffer* make_black(App* app) {
+    if (app->spb_mgr)
+        return wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(app->spb_mgr, 0, 0, 0, UINT32_MAX);
+    if (!app->shm) return NULL;
+    int fd = memfd_sized(4);
+    if (fd < 0) return NULL;
+    struct wl_shm_pool* pool = wl_shm_create_pool(app->shm, fd, 4);
+    struct wl_buffer* buf = wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    wl_display_flush(app->dpy);
+    close(fd);
+    return buf;
+}
+
+static void largest_output_px(App* app, int* w, int* h) {
+    *w = 0;
+    *h = 0;
+    for (Output* o = app->outputs; o; o = o->next) {
+        int ow = o->mode_w, oh = o->mode_h;
+        if ((ow <= 0 || oh <= 0) && o->lw > 0) {
+            double s = o->frac120 ? o->frac120 / 120.0 : (o->scale > 0 ? o->scale : 1);
+            ow = (int)lround(o->lw * s);
+            oh = (int)lround(o->lh * s);
+        }
+        if (ow > *w) *w = ow;
+        if (oh > *h) *h = oh;
+    }
+    if (*w <= 0 || *h <= 0) {
+        *w = app->vid_w > 0 ? app->vid_w : 1920;
+        *h = app->vid_h > 0 ? app->vid_h : 1080;
+    }
+}
+
+static void show_current(App* app, Output* o);
+static void sub_set_alpha(App* app, Output* o, double a, bool attach);
+
+// Decodes a still into a new buffer. The one it replaces is destroyed only
+// after every surface that showed it has the new one.
+static bool still_load(App* app, const char* path) {
+    int tw, th;
+    largest_output_px(app, &tw, &th);
+    OmStillImage img;
+    if (!om_still_decode_file(path, tw, th, &img)) return false;
+    struct wl_buffer* buf = rgba_to_shm(app, &img);
+    int w = img.width, h = img.height;
+    om_still_image_free(&img);
+    malloc_trim(0);
+    if (!buf) return false;
+    struct wl_buffer* old = app->still.buf;
+    app->still.buf = buf;
+    app->still.w = w;
+    app->still.h = h;
+    snprintf(app->still.path, sizeof(app->still.path), "%s", path);
+    if (old && app->still_on_parent) {
+        for (Output* o = app->outputs; o; o = o->next) show_current(app, o);
+    }
+    if (old) {
+        // A fade's sub-surfaces take the new still before the old one goes.
+        for (Output* o = app->outputs; o; o = o->next)
+            if (o->sub_surface) sub_set_alpha(app, o, -1, true);
+        wl_buffer_destroy(old);
+    }
+    return true;
+}
+
+static void still_drop(App* app) {
+    if (app->still.buf) wl_buffer_destroy(app->still.buf);
+    app->still.buf = NULL;
+    app->still_on_parent = false;
+    malloc_trim(0);
+}
+
+// ------------------------------------------------------------------ Wayland: surfaces
+
+static void frame_done(void* data, struct wl_callback* cb, uint32_t t);
+static const struct wl_callback_listener frame_listener = { .done = frame_done };
+static void sub_frame_done(void* data, struct wl_callback* cb, uint32_t t);
+static const struct wl_callback_listener sub_frame_listener = { .done = sub_frame_done };
+
+static void frame_done(void* data, struct wl_callback* cb, uint32_t t) {
+    Output* o = data;
+    wl_callback_destroy(cb);
+    if (o->frame_cb == cb) o->frame_cb = NULL;
+    if (o->app->stalled) o->app->tick_wanted = true;
+    o->app->stalled = false;
+}
+
+static void sub_frame_done(void* data, struct wl_callback* cb, uint32_t t) {
+    Output* o = data;
+    wl_callback_destroy(cb);
+    if (o->sub_frame_cb == cb) o->sub_frame_cb = NULL;
+}
+
+static bool output_wanted(App* app, Output* o) {
+    if (!app->output_filter[0] || !strcmp(app->output_filter, "all") || !strcmp(app->output_filter, "*")) return true;
+    return o->named && strcmp(o->name, app->output_filter) == 0;
+}
+
+static bool output_visible(const Output* o) {
+    return o->configured && !o->closed && !o->dpms_off && !o->hypr_hidden;
+}
+
+static void set_opaque(App* app, Output* o) {
+    if (!o->region_dirty) return;
+    struct wl_region* r = wl_compositor_create_region(app->comp);
+    wl_region_add(r, 0, 0, o->lw, o->lh);
+    wl_surface_set_opaque_region(o->surface, r);
+    wl_region_destroy(r);
+    o->region_dirty = false;
+}
+
+// Sends the viewport only when it changes. True when it did.
+static bool set_viewport(Output* o, const int32_t src[4], int dw, int dh) {
+    if (o->vp_valid && !memcmp(o->vp_src, src, sizeof(o->vp_src)) && o->vp_dw == dw && o->vp_dh == dh) return false;
+    wp_viewport_set_source(o->viewport, src[0], src[1], src[2], src[3]);
+    wp_viewport_set_destination(o->viewport, dw, dh);
+    memcpy(o->vp_src, src, sizeof(o->vp_src));
+    o->vp_dw = dw;
+    o->vp_dh = dh;
+    o->vp_valid = true;
+    return true;
+}
+
+static void damage_for(Output* o, OmVdRect src, bool full) {
+    double vis = o->visible_pct;
+    bool partial = !full && o->rects_valid && o->rect_count > 0 && vis >= 0 && vis < 99.9;
+    if (!partial) {
+        wl_surface_damage_buffer(o->surface, 0, 0, INT32_MAX, INT32_MAX);
+        return;
+    }
+    for (int i = 0; i < o->rect_count; i++) {
+        OmVdIRect b;
+        if (om_vd_map_damage(src, o->lw, o->lh, o->rects[i], &b)) wl_surface_damage_buffer(o->surface, b.x, b.y, b.w, b.h);
+    }
+}
+
+// Attaches buf (content = the picture inside it) cover-cropped to the output.
+// A video frame over a video frame with the same crop damages only what the
+// windows above leave visible; anything else is damaged in full.
+static bool attach_cropped(App* app, Output* o, struct wl_buffer* buf, int bw, int bh, OmVdRect content, bool full_damage,
+                           bool is_video) {
+    int32_t fx[4];
+    OmVdRect src = om_vd_cover_crop(0, 0, (int)lround(content.w), (int)lround(content.h), o->lw, o->lh);
+    src.x += content.x;
+    src.y += content.y;
+    if (!om_vd_rect_to_fixed(src, bw, bh, fx)) return false;
+    bool crop_changed = set_viewport(o, fx, o->lw, o->lh);
+    wl_surface_attach(o->surface, buf, 0, 0);
+    damage_for(o, src, full_damage || crop_changed || !is_video || !o->video_shown || !o->mapped);
+    set_opaque(app, o);
+    o->shown = buf;
+    o->video_shown = is_video;
+    return true;
+}
+
+static void attach_black(App* app, Output* o) {
+    if (!app->black_buf) app->black_buf = make_black(app);
+    if (!app->black_buf) return;
+    const int32_t whole[4] = { wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1) };
+    set_viewport(o, whole, o->lw, o->lh);
+    wl_surface_attach(o->surface, app->black_buf, 0, 0);
+    wl_surface_damage_buffer(o->surface, 0, 0, INT32_MAX, INT32_MAX);
+    set_opaque(app, o);
+    o->shown = app->black_buf;
+    o->video_shown = false;
+}
+
+// Frame callbacks pace presentation only above FRAME_CB_MIN_FPS. At 30 fps
+// the frame timer does it alone: one wakeup per frame instead of a timer and
+// a callback each, so the CPU can stay in its deep idle states. A stall
+// (nothing could present) asks for one again to learn when to retry.
+static bool want_frame_cb(const App* app) {
+    double fps = app->vid_fps / (app->divisor > 0 ? app->divisor : 1);
+    return app->stalled || fps > FRAME_CB_MIN_FPS || !app->first_frame_shown || app->fade_kind != FADE_NONE;
+}
+
+static void commit_with_frame(Output* o) {
+    if (o->frame_cb) wl_callback_destroy(o->frame_cb);
+    o->frame_cb = NULL;
+    if (want_frame_cb(o->app)) {
+        o->frame_cb = wl_surface_frame(o->surface);
+        wl_callback_add_listener(o->frame_cb, &frame_listener, o);
+        o->frame_cb_since = now_mono();
+    }
+    wl_surface_commit(o->surface);
+    o->mapped = true;
+}
+
+static OmVdRect still_rect(App* app) {
+    return (OmVdRect){ 0, 0, app->still.w, app->still.h };
+}
+
+// What an output shows when it is (re)configured or comes back.
+static void show_current(App* app, Output* o) {
+    if (!o->configured || o->closed) return;
+    if (app->still_on_parent && app->still.buf) {
+        attach_cropped(app, o, app->still.buf, app->still.w, app->still.h, still_rect(app), true, false);
+    } else if (app->current_buf) {
+        attach_cropped(app, o, app->current_buf, app->current_buf_w, app->current_buf_h, app->current_content, true, true);
+    } else if (app->fade_kind == FADE_FROM_STILL && app->still.buf) {
+        attach_cropped(app, o, app->still.buf, app->still.w, app->still.h, still_rect(app), true, false);
+    } else if (!app->dec || app->unloaded || now_mono() - o->configured_at > 0.3) {
+        attach_black(app, o);
+    } else {
+        return;  // the first frame is moments away: map with it, not with black
+    }
+    commit_with_frame(o);
+}
+
+static void sub_destroy(Output* o) {
+    if (o->sub_frame_cb) wl_callback_destroy(o->sub_frame_cb);
+    o->sub_frame_cb = NULL;
+    if (o->sub_alpha) wp_alpha_modifier_surface_v1_destroy(o->sub_alpha);
+    if (o->sub_viewport) wp_viewport_destroy(o->sub_viewport);
+    if (o->sub) wl_subsurface_destroy(o->sub);
+    if (o->sub_surface) wl_surface_destroy(o->sub_surface);
+    o->sub_alpha = NULL;
+    o->sub_viewport = NULL;
+    o->sub = NULL;
+    o->sub_surface = NULL;
+}
+
+static void sub_set_alpha(App* app, Output* o, double a, bool attach) {
+    if (!o->sub_surface) return;
+    if (attach) {
+        int32_t fx[4];
+        OmVdRect src = om_vd_cover_crop(0, 0, app->still.w, app->still.h, o->lw, o->lh);
+        if (om_vd_rect_to_fixed(src, app->still.w, app->still.h, fx))
+            wp_viewport_set_source(o->sub_viewport, fx[0], fx[1], fx[2], fx[3]);
+        wp_viewport_set_destination(o->sub_viewport, o->lw, o->lh);
+        wl_surface_attach(o->sub_surface, app->still.buf, 0, 0);
+        wl_surface_damage_buffer(o->sub_surface, 0, 0, INT32_MAX, INT32_MAX);
+    }
+    if (o->sub_alpha && a >= 0) {  // a < 0: keep the current multiplier
+        if (a > 1) a = 1;
+        wp_alpha_modifier_surface_v1_set_multiplier(o->sub_alpha, (uint32_t)llround(a * (double)UINT32_MAX));
+    }
+    if (o->sub_frame_cb) wl_callback_destroy(o->sub_frame_cb);
+    o->sub_frame_cb = wl_surface_frame(o->sub_surface);
+    wl_callback_add_listener(o->sub_frame_cb, &sub_frame_listener, o);
+    wl_surface_commit(o->sub_surface);
+}
+
+// A still above the video on a desynchronized sub-surface. One that exists
+// already takes the current still and alpha: a fade to a still that starts
+// while the fade from one still runs must not keep the old picture.
+static bool sub_create(App* app, Output* o, double alpha) {
+    if (o->sub_surface) {
+        if (app->still.buf && o->configured) sub_set_alpha(app, o, alpha, true);
+        return true;
+    }
+    if (!app->subcomp || !app->still.buf || !o->configured) return false;
+    o->sub_surface = wl_compositor_create_surface(app->comp);
+    o->sub = wl_subcompositor_get_subsurface(app->subcomp, o->sub_surface, o->surface);
+    wl_subsurface_set_position(o->sub, 0, 0);
+    wl_subsurface_place_above(o->sub, o->surface);
+    wl_subsurface_set_desync(o->sub);
+    o->sub_viewport = wp_viewporter_get_viewport(app->viewporter, o->sub_surface);
+    if (app->alpha_mgr) o->sub_alpha = wp_alpha_modifier_v1_get_surface(app->alpha_mgr, o->sub_surface);
+    struct wl_region* empty = wl_compositor_create_region(app->comp);
+    wl_surface_set_input_region(o->sub_surface, empty);
+    wl_region_destroy(empty);
+    sub_set_alpha(app, o, alpha, true);
+    return true;
+}
+
+static void layer_configure(void* data, struct zwlr_layer_surface_v1* ls, uint32_t serial, uint32_t w, uint32_t h) {
+    Output* o = data;
+    App* app = o->app;
+    zwlr_layer_surface_v1_ack_configure(ls, serial);
+    if (w == 0 || h == 0) return;
+    bool resized = (int)w != o->lw || (int)h != o->lh;
+    o->lw = (int)w;
+    o->lh = (int)h;
+    if (resized) o->region_dirty = true;
+    if (!o->configured) o->configured_at = now_mono();
+    o->configured = true;
+    if (resized) o->vp_valid = false;
+    show_current(app, o);
+    if (o->sub_surface) sub_set_alpha(app, o, -1, true);
+    app->tick_wanted = true;  // a first frame may have waited for this output
+}
+
+static void output_destroy_surfaces(Output* o);
+
+static void layer_closed(void* data, struct zwlr_layer_surface_v1* ls) {
+    Output* o = data;
+    o->closed = true;
+    output_destroy_surfaces(o);
+    update_visibility(o->app);
+}
+
+static const struct zwlr_layer_surface_v1_listener layer_listener = {
+    .configure = layer_configure,
+    .closed = layer_closed,
+};
+
+static void fscale_preferred(void* data, struct wp_fractional_scale_v1* f, uint32_t scale) {
+    Output* o = data;
+    o->frac120 = scale;
+}
+
+static const struct wp_fractional_scale_v1_listener fscale_listener = { .preferred_scale = fscale_preferred };
+
+static void output_create_surfaces(App* app, Output* o) {
+    if (o->surface || o->closed || !app->surfaces_enabled || !app->layer_shell || !output_wanted(app, o)) return;
+    o->surface = wl_compositor_create_surface(app->comp);
+    o->viewport = wp_viewporter_get_viewport(app->viewporter, o->surface);
+    if (app->fscale_mgr) {
+        o->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(app->fscale_mgr, o->surface);
+        wp_fractional_scale_v1_add_listener(o->fscale, &fscale_listener, o);
+    }
+    struct wl_region* empty = wl_compositor_create_region(app->comp);
+    wl_surface_set_input_region(o->surface, empty);
+    wl_region_destroy(empty);
+    o->layer = zwlr_layer_shell_v1_get_layer_surface(app->layer_shell, o->surface, o->wl_output, app->layer, app->ns);
+    zwlr_layer_surface_v1_add_listener(o->layer, &layer_listener, o);
+    zwlr_layer_surface_v1_set_anchor(o->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                                   ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_size(o->layer, 0, 0);
+    zwlr_layer_surface_v1_set_exclusive_zone(o->layer, -1);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(o->layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    wl_surface_commit(o->surface);
+    o->region_dirty = true;
+}
+
+static void output_destroy_surfaces(Output* o) {
+    sub_destroy(o);
+    if (o->frame_cb) wl_callback_destroy(o->frame_cb);
+    o->frame_cb = NULL;
+    if (o->fscale) wp_fractional_scale_v1_destroy(o->fscale);
+    if (o->layer) zwlr_layer_surface_v1_destroy(o->layer);
+    if (o->viewport) wp_viewport_destroy(o->viewport);
+    if (o->surface) wl_surface_destroy(o->surface);
+    o->fscale = NULL;
+    o->layer = NULL;
+    o->viewport = NULL;
+    o->surface = NULL;
+    o->configured = false;
+    o->mapped = false;
+    o->shown = NULL;
+    o->video_shown = false;
+    o->vp_valid = false;
+}
+
+static void out_geometry(void* d, struct wl_output* w, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sp,
+                         const char* make, const char* model, int32_t tr) {}
+
+static void out_mode(void* d, struct wl_output* w, uint32_t flags, int32_t mw, int32_t mh, int32_t refresh) {
+    Output* o = d;
+    if (flags & WL_OUTPUT_MODE_CURRENT) {
+        o->mode_w = mw;
+        o->mode_h = mh;
+    }
+}
+
+static void out_done(void* d, struct wl_output* w) {
+    Output* o = d;
+    output_create_surfaces(o->app, o);
+}
+
+static void out_scale(void* d, struct wl_output* w, int32_t s) {
+    ((Output*)d)->scale = s;
+}
+
+static void out_name(void* d, struct wl_output* w, const char* name) {
+    Output* o = d;
+    snprintf(o->name, sizeof(o->name), "%s", name);
+    o->named = true;
+}
+
+static void out_desc(void* d, struct wl_output* w, const char* desc) {}
+
+static const struct wl_output_listener output_listener = {
+    .geometry = out_geometry,
+    .mode = out_mode,
+    .done = out_done,
+    .scale = out_scale,
+    .name = out_name,
+    .description = out_desc,
+};
+
+static void dmabuf_format(void* d, struct zwp_linux_dmabuf_v1* z, uint32_t fmt) {
+    App* app = d;
+    if (!fmt_advertised(app, fmt) && app->n_fmods < MAX_FMODS) {
+        app->fmods[app->n_fmods].fmt = fmt;
+        app->fmods[app->n_fmods].mod = DRM_MOD_INVALID;
+        app->n_fmods++;
+    }
+}
+
+static void dmabuf_modifier(void* d, struct zwp_linux_dmabuf_v1* z, uint32_t fmt, uint32_t hi, uint32_t lo) {
+    App* app = d;
+    uint64_t mod = ((uint64_t)hi << 32) | lo;
+    if (!fmod_advertised(app, fmt, mod) && app->n_fmods < MAX_FMODS) {
+        app->fmods[app->n_fmods].fmt = fmt;
+        app->fmods[app->n_fmods].mod = mod;
+        app->n_fmods++;
+    }
+}
+
+static const struct zwp_linux_dmabuf_v1_listener dmabuf_listener = {
+    .format = dmabuf_format,
+    .modifier = dmabuf_modifier,
+};
+
+static void reg_global(void* data, struct wl_registry* reg, uint32_t name, const char* iface, uint32_t ver) {
+    App* app = data;
+#define BIND(ptr, ifc, v) ptr = wl_registry_bind(reg, name, &ifc, ver < (v) ? ver : (v))
+    if (!strcmp(iface, wl_compositor_interface.name)) BIND(app->comp, wl_compositor_interface, 4);
+    else if (!strcmp(iface, wl_subcompositor_interface.name)) BIND(app->subcomp, wl_subcompositor_interface, 1);
+    else if (!strcmp(iface, wl_shm_interface.name)) BIND(app->shm, wl_shm_interface, 1);
+    else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) BIND(app->layer_shell, zwlr_layer_shell_v1_interface, 4);
+    else if (!strcmp(iface, wp_viewporter_interface.name)) BIND(app->viewporter, wp_viewporter_interface, 1);
+    else if (!strcmp(iface, wp_fractional_scale_manager_v1_interface.name))
+        BIND(app->fscale_mgr, wp_fractional_scale_manager_v1_interface, 1);
+    else if (!strcmp(iface, wp_alpha_modifier_v1_interface.name)) BIND(app->alpha_mgr, wp_alpha_modifier_v1_interface, 1);
+    else if (!strcmp(iface, wp_single_pixel_buffer_manager_v1_interface.name))
+        BIND(app->spb_mgr, wp_single_pixel_buffer_manager_v1_interface, 1);
+    else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name) && ver >= 3) {
+        // Version 3 still sends format+modifier events: no feedback table to map.
+        app->dmabuf = wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface, 3);
+        zwp_linux_dmabuf_v1_add_listener(app->dmabuf, &dmabuf_listener, app);
+    } else if (!strcmp(iface, wl_output_interface.name)) {
+        Output* o = calloc(1, sizeof(*o));
+        if (!o) return;
+        o->app = app;
+        o->reg_name = name;
+        o->scale = 1;
+        o->visible_pct = -1;
+        o->wl_output = wl_registry_bind(reg, name, &wl_output_interface, ver < 4 ? ver : 4);
+        wl_output_add_listener(o->wl_output, &output_listener, o);
+        o->next = app->outputs;
+        app->outputs = o;
+    }
+#undef BIND
+}
+
+static void reg_remove(void* data, struct wl_registry* reg, uint32_t name) {
+    App* app = data;
+    for (Output** pp = &app->outputs; *pp; pp = &(*pp)->next) {
+        Output* o = *pp;
+        if (o->reg_name != name) continue;
+        output_destroy_surfaces(o);
+        if (wl_output_get_version(o->wl_output) >= 3) wl_output_release(o->wl_output);
+        else wl_output_destroy(o->wl_output);
+        *pp = o->next;
+        free(o);
+        update_visibility(app);
+        return;
+    }
+}
+
+static const struct wl_registry_listener reg_listener = { .global = reg_global, .global_remove = reg_remove };
+
+// ------------------------------------------------------------------ Decoder
+
+// ud: the App, whose AVFrame pool takes the struct back.
+static void entry_drop_frame(OmVdCacheEntry* e, void* ud) {
+    if (e->frame) {
+        AVFrame* f = e->frame;
+        frame_put((App*)ud, &f);
+        e->frame = NULL;
+    }
+}
+
+// Another output may still show a buffer one output let go of: a
+// compositor that releases per surface must not free it under the other.
+// One that is never released again is let go by the watchdog (housekeeping).
+static bool buffer_still_shown(App* app, struct wl_buffer* buf) {
+    if (buf == app->current_buf) return true;
+    for (Output* o = app->outputs; o; o = o->next)
+        if (o->shown == buf && o->surface) return true;
+    return false;
+}
+
+static void buffer_release(void* data, struct wl_buffer* buf) {
+    App* app = data;
+    OmVdCacheEntry* e = om_vd_cache_find_buffer(&app->cache, buf);
+    if (e) {
+        if (!buffer_still_shown(app, buf)) {
+            entry_drop_frame(e, app);
+            e->busy = false;
+            if (!app->pending || app->stalled) app->tick_wanted = true;  // backpressure may have cleared
+        }
+        return;
+    }
+    for (int i = 0; i < VPP_RING; i++) {
+        if (app->vpp_buf[i] == buf && !buffer_still_shown(app, buf)) {
+            app->vpp_busy[i] = false;
+            if (app->stalled) app->tick_wanted = true;
+        }
+    }
+    for (int i = 0; i < app->n_orphans; i++) {
+        if (app->orphans[i] == buf) {
+            wl_buffer_destroy(buf);
+            app->orphans[i] = app->orphans[--app->n_orphans];
+            return;
+        }
+    }
+}
+
+static int pool_codec(enum AVCodecID id) {
+    return id == AV_CODEC_ID_H264 ? OM_VD_CODEC_H264
+           : id == AV_CODEC_ID_HEVC ? OM_VD_CODEC_HEVC
+           : id == AV_CODEC_ID_VP9 ? OM_VD_CODEC_VP9
+           : OM_VD_CODEC_OTHER;
+}
+
+static enum AVPixelFormat get_format(AVCodecContext* ctx, const enum AVPixelFormat* fmts) {
+    App* app = ctx->opaque;
+    for (const enum AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; p++) {
+        if (*p != AV_PIX_FMT_VAAPI) continue;
+        // The decoder has parsed the sequence header by now: its level and
+        // reference count are the stream's own. VideoProc copies each frame
+        // out at once, so it needs one spare surface, not the compositor's.
+        int level = ctx->level > 0 ? ctx->level : app->level;
+        int extra = app->path == OM_VD_PATH_VPP ? 1 : app->extra_surfaces;
+        int want = app->slim_pool_failed ? 0
+                   : om_vd_pool_size(pool_codec(ctx->codec_id), level, ctx->refs, ctx->has_b_frames,
+                                     ctx->coded_width, ctx->coded_height, extra);
+        app->slim_pool_used = false;
+        AVBufferRef* fr = NULL;
+        if (avcodec_get_hw_frames_parameters(ctx, ctx->hw_device_ctx, AV_PIX_FMT_VAAPI, &fr) >= 0) {
+            AVHWFramesContext* fc = (AVHWFramesContext*)fr->data;
+            if (want > 0 && (fc->initial_pool_size == 0 || fc->initial_pool_size > want)) {
+                fc->initial_pool_size = want;
+                app->slim_pool_used = true;
+            } else if (fc->initial_pool_size > 0) {
+                fc->initial_pool_size += app->extra_surfaces;
+            }
+            app->pool_size = fc->initial_pool_size;
+            if (av_hwframe_ctx_init(fr) >= 0) {
+                av_buffer_unref(&ctx->hw_frames_ctx);
+                ctx->hw_frames_ctx = fr;
+                return AV_PIX_FMT_VAAPI;
+            }
+            av_buffer_unref(&fr);
+            app->slim_pool_used = false;
+        }
+        ctx->extra_hw_frames = app->extra_surfaces;
+        return AV_PIX_FMT_VAAPI;
+    }
+    return AV_PIX_FMT_NONE;  // no software decode in this engine
+}
+
+static bool read_hex_file(const char* path, unsigned* out) {
+    FILE* f = fopen(path, "re");
+    if (!f) return false;
+    bool ok = fscanf(f, "%x", out) == 1;
+    fclose(f);
+    return ok;
+}
+
+// On Intel Gen6-Gen7.5 libva would try iHD first and keep iHD_drv_video.so
+// and libstdc++ mapped (some 1.7 MB of PSS) before settling on i965: name
+// i965 up front when it is installed and nobody chose a driver.
+static void prefer_i965_for(const char* node) {
+    const char* set = getenv("LIBVA_DRIVER_NAME");
+    if ((set && *set) || access("/usr/lib/dri/i965_drv_video.so", R_OK) != 0) return;
+    const char* base = strrchr(node, '/');
+    base = base ? base + 1 : node;
+    if (strncmp(base, "renderD", 7) != 0) return;
+    char p[128];
+    unsigned vendor = 0, device = 0;
+    snprintf(p, sizeof(p), "/sys/class/drm/%s/device/vendor", base);
+    if (!read_hex_file(p, &vendor)) return;
+    snprintf(p, sizeof(p), "/sys/class/drm/%s/device/device", base);
+    if (!read_hex_file(p, &device)) return;
+    if (om_vd_intel_prefers_i965(vendor, device)) setenv("LIBVA_DRIVER_NAME", "i965", 0);
+}
+
+static bool open_hw_device(App* app) {
+    const char* forced = getenv("OMARCHY_AMBIENT_VAAPI_DEVICE");
+    char node[64];
+    for (int i = forced && *forced ? -1 : 0; i < 8; i++) {
+        if (i < 0) snprintf(node, sizeof(node), "%s", forced);
+        else snprintf(node, sizeof(node), "/dev/dri/renderD%d", 128 + i);
+        if (access(node, R_OK | W_OK) != 0) {
+            if (i < 0) return false;
+            continue;
+        }
+        prefer_i965_for(node);
+        if (av_hwdevice_ctx_create(&app->hw_dev, AV_HWDEVICE_TYPE_VAAPI, node, NULL, 0) >= 0) {
+            AVHWDeviceContext* dc = (AVHWDeviceContext*)app->hw_dev->data;
+            VADisplay va = ((AVVAAPIDeviceContext*)dc->hwctx)->display;
+            const char* vend = va ? vaQueryVendorString(va) : NULL;
+            if (vend && app->backend_req == OM_VD_REQ_AUTO && !getenv("OMARCHY_AMBIENT_ALLOW_NVIDIA_VAAPI") &&
+                (strstr(vend, "NVIDIA") || strstr(vend, "nvidia") || strstr(vend, "NVDEC"))) {
+                // nvidia-vaapi-driver is fragile (can wedge NVRM); stay on libmpv nvdec by default.
+                av_buffer_unref(&app->hw_dev);
+                if (i < 0) return false;
+                continue;
+            }
+            app->va = va;
+            snprintf(app->va_node, sizeof(app->va_node), "%s", node);
+            return true;
+        }
+        if (i < 0) return false;
+    }
+    return false;
+}
+
+static bool codec_supported(enum AVCodecID id) {
+    return id == AV_CODEC_ID_H264 || id == AV_CODEC_ID_HEVC || id == AV_CODEC_ID_VP9 || id == AV_CODEC_ID_AV1;
+}
+
+// What the container header said is enough to decode: no probing pass.
+static bool header_complete(const AVFormatContext* fmt) {
+    int vs = av_find_best_stream((AVFormatContext*)fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (vs < 0) return false;
+    const AVCodecParameters* par = fmt->streams[vs]->codecpar;
+    return par->codec_id != AV_CODEC_ID_NONE && par->width > 0 && par->height > 0 && par->extradata &&
+           par->extradata_size > 0;
+}
+
+// Opens the container (and reports an audio stream for the mute rule). MP4
+// and Matroska headers carry the codec, size and parameter sets, so the
+// stream-info pass (which decodes frames in software to learn them) runs
+// only when they are missing, and then on a short leash.
+static const char* media_open(App* app, bool* has_audio) {
+    AVDictionary* opts = NULL;
+    av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    int rc = avformat_open_input(&app->fmt, app->video_path, NULL, &opts);
+    av_dict_free(&opts);
+    if (rc < 0) return "cannot open media";
+    if (!header_complete(app->fmt)) {
+        app->fmt->probesize = 256 * 1024;
+        app->fmt->max_analyze_duration = 500000;
+        if (avformat_find_stream_info(app->fmt, NULL) < 0) return "cannot read stream info";
+    }
+    app->vs = av_find_best_stream(app->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (app->vs < 0) return "no video stream";
+    if (has_audio) *has_audio = av_find_best_stream(app->fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) >= 0;
+    AVStream* st = app->fmt->streams[app->vs];
+    AVCodecParameters* par = st->codecpar;
+    if (!codec_supported(par->codec_id)) return "codec without a VAAPI path here";
+    app->codec_id = par->codec_id;
+    app->level = par->level;
+    app->vid_w = par->width;
+    app->vid_h = par->height;
+    app->tb = st->time_base;
+    if (app->tb.num <= 0 || app->tb.den <= 0) return "no time base";
+    AVRational fr = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
+    app->vid_fps = fr.num && fr.den ? av_q2d(fr) : 30.0;
+    if (app->vid_fps <= 0 || app->vid_fps > 240) app->vid_fps = 30.0;
+    app->start_time = st->start_time != AV_NOPTS_VALUE ? (double)st->start_time * av_q2d(st->time_base) : 0.0;
+    app->duration = app->fmt->duration > 0 ? (double)app->fmt->duration / AV_TIME_BASE : 0.0;
+    return NULL;
+}
+
+static void decoder_close(App* app) {
+    frame_put(app, &app->pending);
+    frame_put(app, &app->last_frame);
+    for (int i = 0; i < app->cache.count; i++) entry_drop_frame(&app->cache.e[i], app);
+    if (app->dec) avcodec_free_context(&app->dec);
+    if (app->pkt) av_packet_free(&app->pkt);
+    if (app->fmt) avformat_close_input(&app->fmt);
+}
+
+// The container stays open from the start (main opened it to decide between
+// the engines); it is opened again only after an unload closed it.
+static const char* decoder_open(App* app, double seek_raw) {
+    if (!app->fmt) {
+        const char* err = media_open(app, NULL);
+        if (err) return err;
+    }
+    if (!app->hw_dev && !open_hw_device(app)) return "no usable VAAPI render node";
+    const AVCodec* codec = avcodec_find_decoder(app->codec_id);
+    if (!codec) return "no decoder";
+    app->dec = avcodec_alloc_context3(codec);
+    if (!app->dec) return "out of memory";
+    avcodec_parameters_to_context(app->dec, app->fmt->streams[app->vs]->codecpar);
+    app->dec->hw_device_ctx = av_buffer_ref(app->hw_dev);
+    app->dec->get_format = get_format;
+    app->dec->opaque = app;
+    app->dec->thread_count = 1;
+    app->dec->pkt_timebase = app->tb;
+    if (avcodec_open2(app->dec, codec, NULL) < 0) return "cannot open decoder";
+    app->pkt = av_packet_alloc();
+    if (!app->pkt) return "out of memory";
+    app->demux_eof = false;
+    app->draining = false;
+    app->skip_until_raw = -1;
+    if (seek_raw > 0) {
+        int64_t ts = (int64_t)(seek_raw / av_q2d(app->tb));
+        if (av_seek_frame(app->fmt, app->vs, ts, AVSEEK_FLAG_BACKWARD) >= 0) app->skip_until_raw = seek_raw;
+    }
+    app->unloaded = false;
+    return NULL;
+}
+
+// The next decoded frame (1), the end of a --once file (0), or an error (<0).
+// At the end of the demuxer with looping on, the decoder is drained, then the
+// demuxer seeks back to the first packet and the decoder is flushed: no
+// re-open, no packet cache, and the presentation clock keeps running.
+static int decode_next(App* app, AVFrame** out, double* raw, double* dur) {
+    AVFrame* f = frame_get(app);  // a pooled struct: no allocation per frame
+    if (!f) return AVERROR(ENOMEM);
+    int wraps = 0;
+    for (int spins = 0; spins < 100000; spins++) {
+        int r = avcodec_receive_frame(app->dec, f);
+        if (r == 0) {
+            int64_t ts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+            double fd = f->duration > 0 ? (double)f->duration * av_q2d(app->tb) : 1.0 / app->vid_fps;
+            *raw = ts != AV_NOPTS_VALUE ? (double)ts * av_q2d(app->tb) : app->last_raw + fd;
+            *dur = fd;
+            *out = f;
+            return 1;
+        }
+        if (r == AVERROR_EOF) {
+            if (!app->loop || ++wraps > 1) {
+                frame_put(app, &f);
+                return wraps > 1 ? AVERROR_INVALIDDATA : 0;
+            }
+            om_vd_loop_wrap(&app->lclock);
+            int64_t ts = (int64_t)(app->start_time / av_q2d(app->tb));
+            if (av_seek_frame(app->fmt, app->vs, ts, AVSEEK_FLAG_BACKWARD) < 0)
+                av_seek_frame(app->fmt, -1, 0, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_BYTE);
+            avcodec_flush_buffers(app->dec);
+            app->demux_eof = false;
+            app->draining = false;
+            continue;
+        }
+        if (r != AVERROR(EAGAIN)) {
+            frame_put(app, &f);
+            return r;
+        }
+        if (app->demux_eof) {
+            if (app->draining) {  // a decoder that never reports EOF after a flush packet
+                frame_put(app, &f);
+                return AVERROR_INVALIDDATA;
+            }
+            avcodec_send_packet(app->dec, NULL);
+            app->draining = true;
+            continue;
+        }
+        r = av_read_frame(app->fmt, app->pkt);
+        if (r == AVERROR_EOF || (r < 0 && app->fmt->pb && avio_feof(app->fmt->pb))) {
+            app->demux_eof = true;
+            continue;
+        }
+        if (r < 0) {
+            frame_put(app, &f);
+            return r;
+        }
+        if (app->pkt->stream_index != app->vs) {
+            av_packet_unref(app->pkt);
+            continue;
+        }
+        r = avcodec_send_packet(app->dec, app->pkt);
+        av_packet_unref(app->pkt);
+        if (r < 0 && r != AVERROR(EAGAIN) && r != AVERROR_INVALIDDATA) {
+            frame_put(app, &f);
+            return r;
+        }
+    }
+    frame_put(app, &f);
+    return AVERROR(EIO);
+}
+
+// ------------------------------------------------------------------ VideoProc path
+
+static void vpp_destroy(App* app, bool keep_latched) {
+    for (int i = 0; i < VPP_RING; i++) {
+        if (!app->vpp_buf[i]) continue;
+        bool shown = false;
+        for (Output* o = app->outputs; o; o = o->next) shown |= o->shown == app->vpp_buf[i];
+        if (keep_latched && shown && app->n_orphans < MAX_ORPHANS) app->orphans[app->n_orphans++] = app->vpp_buf[i];
+        else wl_buffer_destroy(app->vpp_buf[i]);
+        app->vpp_buf[i] = NULL;
+        app->vpp_busy[i] = false;
+    }
+    if (app->va && app->vpp_ready) {
+        vaDestroyContext(app->va, app->vpp_ctx);
+        vaDestroySurfaces(app->va, app->vpp_surf, VPP_RING);
+        vaDestroyConfig(app->va, app->vpp_cfg);
+    }
+    app->vpp_ready = false;
+}
+
+static bool vpp_supported(App* app) {
+    int max = vaMaxNumEntrypoints(app->va);
+    if (max <= 0) return false;
+    VAEntrypoint* eps = calloc((size_t)max, sizeof(*eps));
+    if (!eps) return false;
+    int n = 0;
+    bool ok = false;
+    if (vaQueryConfigEntrypoints(app->va, VAProfileNone, eps, &n) == VA_STATUS_SUCCESS) {
+        for (int i = 0; i < n; i++) ok |= eps[i] == VAEntrypointVideoProc;
+    }
+    free(eps);
+    return ok;
+}
+
+// A VideoProc surface exported and wrapped as a wl_buffer, once.
+static bool vpp_wrap(App* app, int slot) {
+    if (app->vpp_buf[slot]) return true;
+    VADRMPRIMESurfaceDescriptor d;
+    if (!export_surface(app, app->vpp_surf[slot], &d, NULL)) return false;
+    app->vpp_buf[slot] = desc_to_buffer(app, &d, app->vpp_w, app->vpp_h, DRMF_XRGB8888, NULL, NULL);
+    close_desc(&d);
+    return app->vpp_buf[slot] != NULL;
+}
+
+// Three BGRX surfaces at the video's size, each exported and wrapped once.
+// A surface some drivers (i965 on Gen7) export only after it was rendered to
+// is wrapped after its first conversion instead (present_frame); init fails
+// only when none of them would ever do.
+static bool vpp_init(App* app, bool wrap_buffers) {
+    if (app->vpp_ready) return true;
+    if (!vpp_supported(app)) return false;
+    int w = app->vid_w, h = app->vid_h;
+    if (vaCreateConfig(app->va, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &app->vpp_cfg) != VA_STATUS_SUCCESS)
+        return false;
+    // Driver-allocated (VA) memory: what i965 can tile, export and import.
+    VASurfaceAttrib attrs[2] = {
+        { .type = VASurfaceAttribPixelFormat,
+          .flags = VA_SURFACE_ATTRIB_SETTABLE,
+          .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_FOURCC_BGRX } } },
+        { .type = VASurfaceAttribMemoryType,
+          .flags = VA_SURFACE_ATTRIB_SETTABLE,
+          .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_SURFACE_ATTRIB_MEM_TYPE_VA } } },
+    };
+    if (vaCreateSurfaces(app->va, VA_RT_FORMAT_RGB32, (unsigned)w, (unsigned)h, app->vpp_surf, VPP_RING, attrs, 2) !=
+            VA_STATUS_SUCCESS &&
+        vaCreateSurfaces(app->va, VA_RT_FORMAT_RGB32, (unsigned)w, (unsigned)h, app->vpp_surf, VPP_RING, attrs, 1) !=
+            VA_STATUS_SUCCESS) {
+        vaDestroyConfig(app->va, app->vpp_cfg);
+        return false;
+    }
+    if (vaCreateContext(app->va, app->vpp_cfg, w, h, VA_PROGRESSIVE, app->vpp_surf, VPP_RING, &app->vpp_ctx) !=
+        VA_STATUS_SUCCESS) {
+        vaDestroySurfaces(app->va, app->vpp_surf, VPP_RING);
+        vaDestroyConfig(app->va, app->vpp_cfg);
+        return false;
+    }
+    app->vpp_ready = true;
+    app->vpp_w = w;
+    app->vpp_h = h;
+    if (!wrap_buffers) return true;
+    for (int i = 0; i < VPP_RING; i++) {
+        if (!vpp_wrap(app, i) && !fmt_advertised(app, DRMF_XRGB8888)) {
+            vpp_destroy(app, false);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool vpp_convert(App* app, const AVFrame* f, int slot) {
+    VASurfaceID src = (VASurfaceID)(uintptr_t)f->data[3];
+    VARectangle in = { (int16_t)f->crop_left, (int16_t)f->crop_top, (uint16_t)f->width, (uint16_t)f->height };
+    VARectangle outr = { 0, 0, (uint16_t)app->vpp_w, (uint16_t)app->vpp_h };
+    bool bt709 = f->colorspace == AVCOL_SPC_BT709 ||
+                 (f->colorspace != AVCOL_SPC_BT470BG && f->colorspace != AVCOL_SPC_SMPTE170M && f->height >= 720);
+    VAProcPipelineParameterBuffer p;
+    memset(&p, 0, sizeof(p));
+    p.surface = src;
+    p.surface_region = &in;
+    p.output_region = &outr;
+    p.output_background_color = 0xff000000;
+    p.surface_color_standard = bt709 ? VAProcColorStandardBT709 : VAProcColorStandardBT601;
+    p.output_color_standard = VAProcColorStandardBT709;
+    p.filter_flags = VA_FRAME_PICTURE | VA_FILTER_SCALING_DEFAULT | ((bt709 ? VA_SRC_BT709 : VA_SRC_BT601) & VA_SRC_COLOR_MASK);
+    p.input_color_properties.color_range = f->color_range == AVCOL_RANGE_JPEG ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
+    p.output_color_properties.color_range = VA_SOURCE_RANGE_FULL;
+    VABufferID buf;
+    if (vaCreateBuffer(app->va, app->vpp_ctx, VAProcPipelineParameterBufferType, sizeof(p), 1, &p, &buf) != VA_STATUS_SUCCESS)
+        return false;
+    bool ok = vaBeginPicture(app->va, app->vpp_ctx, app->vpp_surf[slot]) == VA_STATUS_SUCCESS &&
+              vaRenderPicture(app->va, app->vpp_ctx, &buf, 1) == VA_STATUS_SUCCESS &&
+              vaEndPicture(app->va, app->vpp_ctx) == VA_STATUS_SUCCESS;
+    vaDestroyBuffer(app->va, buf);
+    return ok && vaSyncSurface(app->va, app->vpp_surf[slot]) == VA_STATUS_SUCCESS;
+}
+
+// ------------------------------------------------------------------ Presentation
+
+static void destroy_video_buffers(App* app, bool keep_latched) {
+    for (int i = 0; i < app->cache.count; i++) {
+        OmVdCacheEntry* e = &app->cache.e[i];
+        if (!e->used) continue;
+        entry_drop_frame(e, app);
+        bool shown = false;
+        for (Output* o = app->outputs; o; o = o->next) shown |= o->shown == e->buffer;
+        if (keep_latched && shown && app->n_orphans < MAX_ORPHANS) app->orphans[app->n_orphans++] = e->buffer;
+        else wl_buffer_destroy(e->buffer);
+    }
+    memset(&app->cache, 0, sizeof(app->cache));
+    vpp_destroy(app, keep_latched);
+    app->current_buf = NULL;
+}
+
+static bool can_present(const Output* o, double now) {
+    if (!output_visible(o) || !o->surface) return false;
+    if (o->frame_cb) return false;  // the compositor has not drawn the last one: never queue another
+    (void)now;
+    return true;
+}
+
+// The video buffer to every output that can take it now.
+static int present_buffer(App* app, struct wl_buffer* buf, int bw, int bh, OmVdRect content) {
+    double now = now_mono();
+    int n = 0;
+    for (Output* o = app->outputs; o; o = o->next) {
+        if (!can_present(o, now)) continue;
+        if (app->fade_kind == FADE_FROM_STILL && !o->sub_surface && o->shown == app->still.buf && app->still.buf)
+            sub_create(app, o, 1.0);
+        if (!attach_cropped(app, o, buf, bw, bh, content, false, true)) continue;
+        commit_with_frame(o);
+        n++;
+    }
+    if (n > 0) {
+        app->current_buf = buf;
+        app->current_buf_w = bw;
+        app->current_buf_h = bh;
+        app->current_content = content;
+    }
+    return n;  // the main loop flushes once per iteration
+}
+
+static void start_fade(App* app, int kind, int ms);
+
+// Shows a decoded frame. Takes the frame when it returns > 0.
+static int present_frame(App* app, AVFrame* f) {
+    VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
+    if (vaSyncSurface(app->va, sid) != VA_STATUS_SUCCESS) return -1;
+    OmVdRect content = { (double)f->crop_left, (double)f->crop_top, (double)f->width, (double)f->height };
+    int n;
+    if (app->path == OM_VD_PATH_VPP) {
+        int slot = -1;
+        for (int i = 0; i < VPP_RING && slot < 0; i++)
+            if (!app->vpp_busy[i] && (!app->vpp_buf[i] || app->vpp_buf[i] != app->current_buf)) slot = i;
+        if (slot < 0) return 0;
+        if (!vpp_convert(app, f, slot)) return -1;
+        if (!vpp_wrap(app, slot)) return -1;  // rendered once now: exportable on every driver
+        n = present_buffer(app, app->vpp_buf[slot], app->vpp_w, app->vpp_h,
+                           (OmVdRect){ 0, 0, app->vpp_w, app->vpp_h });
+        if (n <= 0) return n;
+        app->vpp_busy[slot] = true;
+        app->vpp_since[slot] = now_mono();
+        frame_put(app, &app->last_frame);
+        app->last_frame = f;  // ownership moves: the converted copy is on screen
+    } else {
+        OmVdCacheEntry* e = om_vd_cache_find(&app->cache, sid);
+        if (!e) {
+            // First sight of this pool surface: export it once, wrap it once.
+            VADRMPRIMESurfaceDescriptor d;
+            if (!export_surface(app, sid, &d, NULL)) return -1;
+            struct wl_buffer* buf = desc_to_buffer(app, &d, (int)d.width, (int)d.height, 0, NULL, NULL);
+            if ((int)d.width > app->coded_w) app->coded_w = (int)d.width;
+            if ((int)d.height > app->coded_h) app->coded_h = (int)d.height;
+            close_desc(&d);
+            if (!buf) return -1;
+            e = om_vd_cache_add(&app->cache, sid, buf);
+            if (!e) {
+                // A dynamic pool went past the cache: let an idle wrapper go.
+                for (int i = 0; i < app->cache.count && !e; i++) {
+                    OmVdCacheEntry* old = &app->cache.e[i];
+                    bool shown = false;
+                    for (Output* o = app->outputs; o; o = o->next) shown |= o->shown == old->buffer;
+                    if (!old->used || old->busy || old->frame || shown) continue;
+                    wl_buffer_destroy(old->buffer);
+                    old->used = false;
+                    e = om_vd_cache_add(&app->cache, sid, buf);
+                }
+            }
+            if (!e) {
+                wl_buffer_destroy(buf);
+                return 0;  // every wrapper is on screen: skip this frame
+            }
+        }
+        // Buffers are the surfaces' own (coded) size; the viewport crops the picture.
+        int bw = app->coded_w > 0 ? app->coded_w : f->width, bh = app->coded_h > 0 ? app->coded_h : f->height;
+        n = present_buffer(app, e->buffer, bw, bh, content);
+        if (n <= 0) return n;
+        if (e->frame) entry_drop_frame(e, app);  // a stale hold the watchdog had let go
+        e->frame = f;
+        e->busy = true;
+        e->busy_since = now_mono();
+        // The entry of current_buf keeps the frame on screen (shown_frame):
+        // no clone per frame.
+        frame_put(app, &app->last_frame);
+    }
+    app->presented++;
+    if (!app->first_frame_shown) {
+        app->first_frame_shown = true;
+        if (app->fade_kind == FADE_FROM_STILL) start_fade(app, FADE_FROM_STILL, app->fade_ms);
+        // Opening the file, the driver and the first decode left their
+        // scratch in the heap: give it back once.
+        malloc_trim(0);
+    }
+    return n;
+}
+
+// ------------------------------------------------------------------ Policy
+
+static bool decode_wanted(const App* app) {
+    return !app->user_paused && !app->still_paused && !app->occluded && !app->battery_paused && !app->eof_hold;
+}
+
+static void decoder_unload(App* app) {
+    if (!app->dec || app->unloaded) return;
+    app->saved_raw = app->last_raw;
+    destroy_video_buffers(app, true);  // the last frame stays on screen, held by the compositor
+    decoder_close(app);
+    if (app->hw_dev) av_buffer_unref(&app->hw_dev);
+    app->va = NULL;
+    app->unloaded = true;
+    malloc_trim(0);
+}
+
+static bool decoder_reload(App* app) {
+    if (!app->unloaded) return true;
+    const char* err = decoder_open(app, app->saved_raw);
+    if (!err && app->path == OM_VD_PATH_VPP && !vpp_init(app, true)) err = "VideoProc re-init failed";
+    if (err) {
+        fprintf(stderr, PROG ": reload failed: %s\n", err);
+        decoder_close(app);
+        app->unloaded = true;
+        return false;
+    }
+    app->need_rebase = true;
+    return true;
+}
+
+static void update_visibility(App* app) {
+    bool any_cfg = false, any_vis = false;
+    for (Output* o = app->outputs; o; o = o->next) {
+        if (!o->configured || o->closed) continue;
+        any_cfg = true;
+        o->dpms_off = om_drm_output_is_dpms_off(o->name);
+        if (output_visible(o)) any_vis = true;
+    }
+    bool occ = any_cfg && !any_vis;
+    if (occ != app->occluded) {
+        app->occluded = occ;
+        app->tick_wanted = true;
+        app->house_wanted = true;  // unload later, or reload now
+        if (occ) app->paused_since = now_mono();
+        else {
+            app->need_rebase = true;
+            for (Output* o = app->outputs; o; o = o->next)
+                if (output_visible(o) && o->frame_cb && now_mono() - o->frame_cb_since > STALL_TIMEOUT_S) {
+                    wl_callback_destroy(o->frame_cb);  // a callback lost while it was dark
+                    o->frame_cb = NULL;
+                }
+        }
+    }
+}
+
+static void refresh_battery(App* app, double now, bool force) {
+    if (!force && now - app->last_battery_check < 5.0) return;
+    app->last_battery_check = now;
+    bool hc, ob;
+    probe_power(app->power_path, &hc, &ob);
+    app->has_charger = hc;
+    if (ob == app->on_battery) return;
+    app->on_battery = ob;
+    bool bp = ob && (app->battery_mode == BAT_POSTER || app->battery_mode == BAT_OFF);
+    if (bp != app->battery_paused) {
+        app->battery_paused = bp;
+        if (bp) app->paused_since = now;
+        else app->need_rebase = true;
+    }
+    app->divisor = om_vd_frame_divisor(app->vid_fps, fps_cap(app));
+    app->tick_wanted = true;
+    app->house_wanted = true;
+}
+
+// Kernel uevents: a charger plugged in or out wakes the loop at once, so on
+// AC nothing polls /sys/class/power_supply. Without them (or with a test's
+// fake power path) the supplies are polled as before.
+static int uevent_open(void) {
+    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    if (fd < 0) return -1;
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_groups = 1 };
+    if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void uevent_drain(App* app) {
+    char buf[2048];
+    bool power = false;
+    for (;;) {
+        ssize_t n = recv(app->uevent_fd, buf, sizeof(buf) - 1, 0);
+        if (n <= 0) break;
+        buf[n] = '\0';
+        // NUL-separated KEY=value fields after the header.
+        for (ssize_t i = 0; i < n; i += (ssize_t)strlen(buf + i) + 1)
+            if (!strcmp(buf + i, "SUBSYSTEM=power_supply")) power = true;
+    }
+    if (power && app->has_charger) refresh_battery(app, now_mono(), true);
+}
+
+// ------------------------------------------------------------------ Fades
+
+static void finish_to_still(App* app) {
+    for (Output* o = app->outputs; o; o = o->next) {
+        if (o->configured && !o->closed && o->surface) {
+            attach_cropped(app, o, app->still.buf, app->still.w, app->still.h, still_rect(app), true, false);
+            commit_with_frame(o);
+        }
+        sub_destroy(o);
+    }
+    app->still_on_parent = true;
+    app->still_paused = true;
+    wl_display_flush(app->dpy);  // the still is up before the decoder goes
+    // The still is on screen: nothing of the video needs to stay.
+    destroy_video_buffers(app, false);
+    decoder_close(app);
+    if (app->hw_dev) av_buffer_unref(&app->hw_dev);
+    app->va = NULL;
+    app->unloaded = true;
+    malloc_trim(0);
+    if (app->fade_exit_after) app->quit = true;
+}
+
+// The still the video faded in from is gone; the one it fades out to at its
+// end (--once --to-still) is decoded now, so the end never hitches.
+static void from_still_done(App* app) {
+    for (Output* o = app->outputs; o; o = o->next) sub_destroy(o);
+    still_drop(app);
+    if (app->to_still[0] && !app->to_still_started && access(app->to_still, R_OK) == 0)
+        still_load(app, app->to_still);
+}
+
+static void start_fade(App* app, int kind, int ms) {
+    app->fade_kind = kind;
+    app->fade_ms_active = ms;
+    app->fade_start = now_mono();
+    bool instant = ms <= 0 || !app->alpha_mgr;
+    if (kind == FADE_TO_STILL) {
+        for (Output* o = app->outputs; o; o = o->next) sub_create(app, o, instant ? 1.0 : 0.0);
+    }
+    if (instant) {
+        // No alpha modifier: a cut.
+        app->fade_kind = FADE_NONE;
+        if (kind == FADE_TO_STILL) finish_to_still(app);
+        else from_still_done(app);
+        return;
+    }
+    arm_timer_periodic(app->tfd_fade, 8);
+}
+
+static void fade_tick(App* app) {
+    if (app->fade_kind == FADE_NONE) {
+        arm_timer_periodic(app->tfd_fade, 0);
+        return;
+    }
+    double t = (now_mono() - app->fade_start) * 1000.0 / (double)app->fade_ms_active;
+    if (t > 1.0) t = 1.0;
+    double e = t * t * (3.0 - 2.0 * t);  // smoothstep
+    double a = app->fade_kind == FADE_FROM_STILL ? 1.0 - e : e;
+    for (Output* o = app->outputs; o; o = o->next) {
+        if (o->sub_surface && !o->sub_frame_cb) sub_set_alpha(app, o, a, false);
+    }
+    if (t < 1.0) return;
+    int kind = app->fade_kind;
+    app->fade_kind = FADE_NONE;
+    arm_timer_periodic(app->tfd_fade, 0);
+    if (kind == FADE_TO_STILL) finish_to_still(app);
+    else from_still_done(app);
+}
+
+static bool begin_to_still(App* app, const char* path, int ms) {
+    if (!(app->still.buf && strcmp(app->still.path, path) == 0 && !app->still_on_parent)) {
+        if (!still_load(app, path)) return false;
+    }
+    app->to_still_started = true;
+    start_fade(app, FADE_TO_STILL, ms);
+    return true;
+}
+
+// Back from a held still to the video: the still fades out over it.
+static void resume_from_still(App* app) {
+    if (!app->still_paused) return;
+    app->still_paused = false;
+    if (app->unloaded && !decoder_reload(app)) return;
+    if (app->still.buf && app->still_on_parent) {
+        app->still_on_parent = false;
+        app->fade_kind = FADE_FROM_STILL;  // starts once the first frame is up
+        app->first_frame_shown = false;
+        for (Output* o = app->outputs; o; o = o->next) {
+            if (o->configured && !o->closed) {
+                sub_create(app, o, 1.0);
+                o->shown = NULL;
+            }
+        }
+    }
+    app->need_rebase = true;
+}
+
+// ------------------------------------------------------------------ Video clock
+
+static int held_frames(const App* app) {
+    return om_vd_cache_held(&app->cache) + (app->pending ? 1 : 0);
+}
+
+static void handle_eof(App* app) {
+    if (app->to_still[0] && !app->to_still_started) {
+        app->fade_exit_after = app->once && !app->keep_open;
+        if (!begin_to_still(app, app->to_still, app->to_fade_ms)) app->quit = !app->keep_open;
+        app->eof_hold = true;
+        return;
+    }
+    if (app->to_still_started) {
+        app->eof_hold = true;  // the fade is running over the last frame
+        return;
+    }
+    if (app->keep_open) app->eof_hold = true;
+    else app->quit = true;
+}
+
+static void video_tick(App* app) {
+    if (!app->dec || app->unloaded || !decode_wanted(app) || app->quit) return;
+    for (int guard = 0; guard < 256; guard++) {
+        if (!app->pending) {
+            // Backpressure: the compositor holds as many frames as the pool
+            // has spares; decoding another would wait on (or overrun) it.
+            if (app->path == OM_VD_PATH_NV12 && held_frames(app) >= app->extra_surfaces) return;
+            AVFrame* f = NULL;
+            double raw = 0, dur = 0;
+            int r = decode_next(app, &f, &raw, &dur);
+            if (r == 0) {
+                handle_eof(app);
+                return;
+            }
+            if (r < 0) {
+                if (app->slim_pool_used && !app->slim_pool_failed) {
+                    // The right-sized pool was too small for this stream: the default one.
+                    app->slim_pool_failed = true;
+                    double at = app->last_raw;
+                    destroy_video_buffers(app, true);
+                    decoder_close(app);
+                    const char* err = decoder_open(app, app->first_frame_shown ? at : 0);
+                    if (!err && app->path == OM_VD_PATH_VPP && !vpp_init(app, true)) err = "VideoProc re-init failed";
+                    if (err) fail_or_fallback(app, err);
+                    continue;
+                }
+                if (++app->decode_errors > 30 || !app->first_frame_shown) {
+                    char why[128];
+                    snprintf(why, sizeof(why), "decode failed: %s", av_err2str(r));
+                    fail_or_fallback(app, why);
+                }
+                return;
+            }
+            app->decode_errors = 0;
+            if (app->skip_until_raw >= 0 && raw + dur * 0.5 < app->skip_until_raw) {
+                frame_put(app, &f);
+                continue;
+            }
+            app->skip_until_raw = -1;
+            double pts = om_vd_loop_map(&app->lclock, raw, dur);
+            app->frame_index++;
+            if (app->divisor > 1 && (app->frame_index % (uint64_t)app->divisor) != 0 && app->first_frame_shown) {
+                frame_put(app, &f);
+                continue;
+            }
+            app->pending = f;
+            app->pending_pts = pts;
+            app->pending_raw = raw;
+            app->pending_dur = dur;
+        }
+        double now = now_mono();
+        if (app->need_rebase || !app->first_frame_shown) {
+            app->clock_base = now - app->pending_pts;
+            app->need_rebase = false;
+        }
+        double due = app->clock_base + app->pending_pts;
+        if (due - now > 0.002) {
+            arm_frame(app, due);
+            return;
+        }
+        if (now - due > 0.25) app->clock_base = now - app->pending_pts;  // late: re-anchor, never burst
+        int n = present_frame(app, app->pending);
+        if (n < 0) {
+            if (!app->first_frame_shown && app->path == OM_VD_PATH_NV12 && app->backend_req == OM_VD_REQ_AUTO &&
+                vpp_init(app, true)) {
+                app->path = OM_VD_PATH_VPP;  // NV12 import refused: BGRX instead
+                continue;
+            }
+            fail_or_fallback(app, "the compositor did not import the decoded surface");
+            frame_put(app, &app->pending);
+            return;
+        }
+        if (n == 0) {
+            app->stalled = true;  // no output drew the last frame yet: wait for a frame callback
+            return;
+        }
+        app->pending = NULL;
+        app->stalled = false;
+        app->last_pts = app->pending_pts;
+        app->last_raw = app->pending_raw;
+        if (app->to_still[0] && !app->to_still_started && app->once && app->duration > 0 &&
+            app->pending_raw + app->pending_dur >= app->duration + app->start_time - app->to_fade_ms / 1000.0) {
+            app->fade_exit_after = !app->keep_open;
+            if (!begin_to_still(app, app->to_still, app->to_fade_ms)) app->to_still_started = true;
+        }
+    }
+}
+
+static bool idle_now(const App* app) {
+    return app->occluded || app->battery_paused || app->user_paused;
+}
+
+static void housekeeping(App* app) {
+    double now = now_mono();
+    app->house_ran = now;
+    om_vd_cache_expire(&app->cache, now, RELEASE_WATCHDOG_S, app->current_buf, entry_drop_frame, app);
+    for (int i = 0; i < VPP_RING; i++)
+        if (app->vpp_busy[i] && app->vpp_buf[i] != app->current_buf && now - app->vpp_since[i] > RELEASE_WATCHDOG_S)
+            app->vpp_busy[i] = false;
+    for (Output* o = app->outputs; o; o = o->next)
+        if (o->configured && !o->mapped && !o->closed) show_current(app, o);
+    if (app->has_charger && (app->on_battery || app->uevent_fd < 0)) refresh_battery(app, now, false);
+    if (app->hypr_fd < 0 && app->hypr_sock2[0] && now >= app->hypr_retry_at) {
+        hypr_connect2(app);
+        app->hypr_retry_at = now + 5.0;
+    }
+    update_visibility(app);
+    bool idle = idle_now(app);
+    if (idle && app->dec && !app->unloaded && now - app->paused_since >= UNLOAD_AFTER_S - 0.01 &&
+        app->fade_kind == FADE_NONE)
+        decoder_unload(app);
+    if (!idle && app->unloaded && !app->still_paused && decoder_reload(app)) app->tick_wanted = true;
+    if (idle || app->still_paused) arm_frame(app, 0);
+    app->tick_wanted = true;  // whatever changed here, the video looks again
+}
+
+// When housekeeping has something to do next, or 0 for nothing: on AC,
+// visible and with every buffer released it sleeps until an event wakes it.
+static double house_next(const App* app, double now) {
+    double next = 0;
+#define HOUSE_AT(t)                              \
+    do {                                         \
+        double t_ = (t);                         \
+        if (next == 0 || t_ < next) next = t_;   \
+    } while (0)
+    // The release watchdog. A buffer replaced a frame ago is normally
+    // released within one refresh: only one that is late, or one the decoder
+    // is waiting on, arms it, so steady playback never wakes for it.
+    bool blocked = app->stalled || (app->path == OM_VD_PATH_NV12 && held_frames(app) >= app->extra_surfaces);
+    for (int i = 0; i < app->cache.count; i++) {
+        const OmVdCacheEntry* e = &app->cache.e[i];
+        if (e->used && e->busy && e->buffer != app->current_buf && (blocked || now - e->busy_since >= 0.25))
+            HOUSE_AT(e->busy_since + RELEASE_WATCHDOG_S + 0.01);
+    }
+    for (int i = 0; i < VPP_RING; i++)
+        if (app->vpp_busy[i] && app->vpp_buf[i] != app->current_buf && (blocked || now - app->vpp_since[i] >= 0.25))
+            HOUSE_AT(app->vpp_since[i] + RELEASE_WATCHDOG_S + 0.01);
+    bool any_off = false;
+    for (const Output* o = app->outputs; o; o = o->next) {
+        if (o->configured && !o->mapped && !o->closed) HOUSE_AT(o->configured_at + 0.35);
+        any_off |= o->configured && !o->closed && o->dpms_off;
+    }
+    // On battery the supplies are read every 5 s; on AC a uevent says when.
+    if (app->has_charger && (app->on_battery || app->uevent_fd < 0)) HOUSE_AT(app->last_battery_check + 5.0);
+    if (app->hypr_fd < 0 && app->hypr_sock2[0]) HOUSE_AT(app->hypr_retry_at);
+    // Without Hyprland's dpms>> events, or while an output is blanked, the
+    // connectors are looked at once a second.
+    if (app->hypr_fd < 0 || any_off) HOUSE_AT(now + 1.0);
+    // Hidden, paused or on the battery poster: the decoder goes after a while.
+    if (idle_now(app) && app->dec && !app->unloaded && app->fade_kind == FADE_NONE)
+        HOUSE_AT(app->paused_since + UNLOAD_AFTER_S);
+#undef HOUSE_AT
+    return next;
+}
+
+static void house_schedule(App* app) {
+    double now = now_mono();
+    double next = house_next(app, now);
+    if (next <= 0) return;  // an armed deadline fires once and finds nothing
+    // A deadline housekeeping has just run for and could not settle (an
+    // output whose black buffer could not be made) is retried, not spun on.
+    if (next < now + 0.001) next = now - app->house_ran < 0.01 ? now + 0.25 : now + 0.001;
+    if (app->house_due > now && app->house_due <= next + 1e-3) return;  // armed early enough
+    app->house_due = next;
+    arm_timer_abs(app->tfd_house, next);
+}
+
+// ------------------------------------------------------------------ Snapshot
+
+// A temporary file of its own (mkstemp: O_EXCL, mode 0600) renamed over
+// path. A symlink at path is never written through nor replaced.
+static bool write_ppm_atomic(const char* path, const uint8_t* rgb, int w, int h) {
+    struct stat st;
+    if (lstat(path, &st) == 0 && (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))) return false;
+    char tmp[PATH_MAX + 16];
+    if (snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path) >= (int)sizeof(tmp)) return false;
+    int fd = mkostemp(tmp, O_CLOEXEC);
+    if (fd < 0) return false;
+    FILE* f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        unlink(tmp);
+        return false;
+    }
+    fprintf(f, "P6\n%d %d\n255\n", w, h);
+    bool ok = fwrite(rgb, 3, (size_t)w * (size_t)h, f) == (size_t)w * (size_t)h;
+    ok = (fclose(f) == 0) && ok;
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+static void snapshot_size(App* app, int* w, int* h) {
+    *w = 0;
+    *h = 0;
+    for (Output* o = app->outputs; o; o = o->next) {
+        if (!o->configured || o->closed) continue;
+        double s = o->frac120 ? o->frac120 / 120.0 : (o->scale > 0 ? o->scale : 1);
+        int pw = (int)lround(o->lw * s), ph = (int)lround(o->lh * s);
+        if (pw * ph > *w * *h) {
+            *w = pw;
+            *h = ph;
+        }
+    }
+    if (*w <= 0 || *h <= 0) largest_output_px(app, w, h);
+}
+
+// Cover-crops planes of fmt (src_w x src_h) into an RGB24 dw x dh image:
+// the crop is a pointer offset into each plane, by the step and subsampling
+// of the components that plane carries.
+static bool scale_cover(const uint8_t* const planes[4], const int strides[4], enum AVPixelFormat fmt, int src_w,
+                        int src_h, int dw, int dh, uint8_t* rgb) {
+    OmVdRect c = om_vd_cover_crop(0, 0, src_w, src_h, dw, dh);
+    int cx = (int)c.x & ~1, cy = (int)c.y & ~1;
+    int cw = (int)c.w & ~1, ch = (int)c.h & ~1;
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
+    if (!desc || cw < 2 || ch < 2) return false;
+    const uint8_t* src[4] = { NULL, NULL, NULL, NULL };
+    for (int i = 0; i < 4; i++) {
+        if (!planes[i]) continue;
+        int step = 1, sx = 0, sy = 0;
+        for (int k = 0; k < desc->nb_components; k++) {
+            if (desc->comp[k].plane != i) continue;
+            step = desc->comp[k].step;
+            bool chroma = (k == 1 || k == 2) && !(desc->flags & AV_PIX_FMT_FLAG_RGB);
+            sx = chroma ? desc->log2_chroma_w : 0;
+            sy = chroma ? desc->log2_chroma_h : 0;
+            break;
+        }
+        src[i] = planes[i] + (size_t)(cy >> sy) * (size_t)strides[i] + (size_t)(cx >> sx) * (size_t)step;
+    }
+    struct SwsContext* sws = sws_getContext(cw, ch, fmt, dw, dh, AV_PIX_FMT_RGB24, SWS_BILINEAR, NULL, NULL, NULL);
+    if (!sws) return false;
+    uint8_t* dst[4] = { rgb, NULL, NULL, NULL };
+    int dst_stride[4] = { dw * 3, 0, 0, 0 };
+    int r = sws_scale(sws, src, strides, 0, ch, dst, dst_stride);
+    sws_freeContext(sws);
+    return r > 0;
+}
+
+static bool snapshot_still(App* app, const char* path, int dw, int dh) {
+    OmStillImage img;
+    if (!app->still.path[0] || !om_still_decode_file(app->still.path, dw, dh, &img)) return false;
+    uint8_t* rgb = malloc((size_t)dw * (size_t)dh * 3);
+    const uint8_t* planes[4] = { img.rgba, NULL, NULL, NULL };
+    int strides[4] = { img.width * 4, 0, 0, 0 };
+    bool ok = rgb && scale_cover(planes, strides, AV_PIX_FMT_RGBA, img.width, img.height, dw, dh, rgb) &&
+              write_ppm_atomic(path, rgb, dw, dh);
+    free(rgb);
+    om_still_image_free(&img);
+    return ok;
+}
+
+// The decoded frame on screen: the one its cache entry holds (NV12), or the
+// last one VideoProc converted.
+static const AVFrame* shown_frame(App* app) {
+    if (app->last_frame) return app->last_frame;
+    OmVdCacheEntry* e = om_vd_cache_find_buffer(&app->cache, app->current_buf);
+    return e && e->frame ? (const AVFrame*)e->frame : NULL;
+}
+
+static bool snapshot(App* app, const char* path) {
+    int dw, dh;
+    snapshot_size(app, &dw, &dh);
+    if (dw <= 0 || dh <= 0 || (int64_t)dw * dh > 64LL * 1024 * 1024) return false;
+    if (app->still_on_parent) return snapshot_still(app, path, dw, dh);
+    if (!shown_frame(app) && app->unloaded) {
+        // The decoder was let go while hidden: bring it back for the frame it showed.
+        if (!decoder_reload(app)) return false;
+        for (int i = 0; i < 512 && !app->last_frame; i++) {
+            AVFrame* f = NULL;
+            double raw = 0, dur = 0;
+            if (decode_next(app, &f, &raw, &dur) != 1) break;
+            if (app->skip_until_raw >= 0 && raw + dur * 0.5 < app->skip_until_raw) {
+                frame_put(app, &f);
+                continue;
+            }
+            app->skip_until_raw = -1;
+            app->pending = f;
+            app->pending_raw = raw;
+            app->pending_dur = dur;
+            app->pending_pts = om_vd_loop_map(&app->lclock, raw, dur);
+            app->last_frame = av_frame_clone(f);
+        }
+        app->paused_since = now_mono();
+    }
+    const AVFrame* shown = shown_frame(app);
+    if (!shown) return false;
+    AVFrame* sw = av_frame_alloc();
+    if (!sw) return false;
+    bool ok = false;
+    if (av_hwframe_transfer_data(sw, shown, 0) >= 0) {
+        uint8_t* rgb = malloc((size_t)dw * (size_t)dh * 3);
+        int vw = shown->width, vh = shown->height;
+        const uint8_t* planes[4] = { sw->data[0], sw->data[1], sw->data[2], sw->data[3] };
+        int strides[4] = { sw->linesize[0], sw->linesize[1], sw->linesize[2], sw->linesize[3] };
+        ok = rgb && scale_cover(planes, strides, (enum AVPixelFormat)sw->format, vw, vh, dw, dh, rgb) &&
+             write_ppm_atomic(path, rgb, dw, dh);
+        free(rgb);
+    }
+    av_frame_free(&sw);
+    return ok;
+}
+
+// ------------------------------------------------------------------ IPC
+
+static bool ipc_init(App* app) {
+    app->ipc_fd = -1;
+    for (int i = 0; i < MAX_IPC_CLIENTS; i++) app->clients[i].fd = -1;
+    if (!app->socket_path[0]) return true;
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    size_t slen = strlen(app->socket_path);
+    if (slen >= sizeof(addr.sun_path)) return false;
+    struct stat st;
+    if (lstat(app->socket_path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            fprintf(stderr, PROG ": refusing to overwrite non-socket %s\n", app->socket_path);
+            return false;
+        }
+        unlink(app->socket_path);
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    memcpy(addr.sun_path, app->socket_path, slen + 1);
+    mode_t old = umask(0077);
+    int rc = bind(fd, (struct sockaddr*)&addr, sizeof(addr));
+    umask(old);
+    if (rc != 0 || listen(fd, MAX_IPC_CLIENTS) != 0) {
+        close(fd);
+        return false;
+    }
+    app->ipc_fd = fd;
+    app->ipc_bound = true;
+    return true;
+}
+
+static void ipc_send(IpcClient* c, const char* line) {
+    if (c->fd < 0) return;
+    struct iovec iov[2] = { { (void*)line, strlen(line) }, { (void*)"\n", 1 } };
+    struct msghdr h = { .msg_iov = iov, .msg_iovlen = 2 };
+    (void)sendmsg(c->fd, &h, MSG_NOSIGNAL);
+}
+
+static void status_json(App* app, char* out, size_t out_sz) {
+    char media[PATH_MAX * 2];
+    json_escape(app->video_path, media, sizeof(media));
+    int outs = 0, vis = 0;
+    for (Output* o = app->outputs; o; o = o->next) {
+        if (!o->configured || o->closed) continue;
+        outs++;
+        vis += output_visible(o);
+    }
+    bool paused = !decode_wanted(app) || app->stalled || app->unloaded;
+    double fps = app->vid_fps / (app->divisor > 0 ? app->divisor : 1);
+    snprintf(out, out_sz,
+             "{\"ok\":true,\"status\":\"ok\",\"backend\":\"vdirect\",\"path\":\"%s\",\"media\":\"%s\","
+             "\"ready\":%s,\"paused\":%s,\"user_paused\":%s,\"still_paused\":%s,\"occluded\":%s,"
+             "\"occlusion_paused\":%s,\"unloaded\":%s,\"battery_paused\":%s,\"stalled\":%s,\"eof\":%s,"
+             "\"width\":%d,\"height\":%d,\"video_width\":%d,\"video_height\":%d,\"fps\":%.3f,"
+             "\"pts\":%.3f,\"time_pos\":%.3f,\"loops\":%d,\"pool\":%d,\"slim_pool\":%s,\"nv12_ext\":%s,"
+             "\"outputs\":%d,\"visible_outputs\":%d,\"frames\":%" PRIu64 ",\"device\":\"%s\"}",
+             om_vd_path_name(app->path), media, app->first_frame_shown || app->still_on_parent ? "true" : "false",
+             paused ? "true" : "false", app->user_paused ? "true" : "false",
+             app->still_paused || (app->battery_paused && app->battery_mode == BAT_POSTER) ? "true" : "false",
+             app->occluded ? "true" : "false", app->occluded ? "true" : "false", app->unloaded ? "true" : "false",
+             app->battery_paused ? "true" : "false", app->stalled ? "true" : "false", app->eof_hold ? "true" : "false",
+             app->vid_w, app->vid_h, app->vid_w, app->vid_h, fps, app->last_pts, app->last_raw, app->lclock.passes,
+             app->pool_size, app->slim_pool_used ? "true" : "false", app->nv12_ext ? "true" : "false", outs, vis,
+             app->presented, app->va_node);
+}
+
+static void ipc_line(App* app, IpcClient* c, const char* line) {
+    const char* root = json_ws(line);
+    if (!*root) return;
+    char cmd[64];
+    const char* v = *root == '{' ? json_key(root, "cmd") : NULL;
+    if (!v || !json_string(v, cmd, sizeof(cmd))) {
+        ipc_send(c, "{\"ok\":false,\"status\":\"error\",\"error\":\"missing cmd\"}");
+        return;
+    }
+    if (!strcmp(cmd, "status")) {
+        char reply[PATH_MAX * 2 + 1024];
+        status_json(app, reply, sizeof(reply));
+        ipc_send(c, reply);
+    } else if (!strcmp(cmd, "snapshot")) {
+        char path[PATH_MAX];
+        const char* vp = json_key(root, "path");
+        if (!vp || !json_string(vp, path, sizeof(path)) || path[0] != '/') {
+            ipc_send(c, "{\"ok\":false,\"status\":\"error\",\"error\":\"invalid absolute path\"}");
+            return;
+        }
+        if (snapshot(app, path)) {
+            char esc[PATH_MAX * 2], reply[PATH_MAX * 2 + 128];
+            json_escape(path, esc, sizeof(esc));
+            snprintf(reply, sizeof(reply), "{\"ok\":true,\"status\":\"ok\",\"path\":\"%s\"}", esc);
+            ipc_send(c, reply);
+        } else {
+            ipc_send(c, "{\"ok\":false,\"status\":\"error\",\"error\":\"snapshot failed\"}");
+        }
+    } else if (!strcmp(cmd, "fade-to-still")) {
+        char path[PATH_MAX];
+        const char* vp = json_key(root, "path");
+        if (!vp || !json_string(vp, path, sizeof(path)) || path[0] != '/' || access(path, R_OK) != 0) {
+            ipc_send(c, "{\"ok\":false,\"status\":\"error\",\"error\":\"invalid image path\"}");
+            return;
+        }
+        int ms = 350;
+        const char* vm = json_key(root, "ms");
+        if (vm) {
+            long p = strtol(vm, NULL, 10);
+            if (p >= 0 && p <= 10000) ms = (int)p;
+        }
+        app->fade_exit_after = false;
+        if (app->still_paused && app->still_on_parent) {
+            // Already on a still: show the new one in its place.
+            if (still_load(app, path)) ipc_send(c, "{\"ok\":true,\"status\":\"ok\",\"fading\":false}");
+            else ipc_send(c, "{\"ok\":false,\"status\":\"error\",\"error\":\"failed to decode still\"}");
+            return;
+        }
+        if (app->fade_kind != FADE_NONE) {
+            for (Output* o = app->outputs; o; o = o->next) sub_destroy(o);
+            app->fade_kind = FADE_NONE;
+        }
+        app->still_on_parent = false;
+        if (begin_to_still(app, path, ms)) ipc_send(c, "{\"ok\":true,\"status\":\"ok\",\"fading\":true}");
+        else ipc_send(c, "{\"ok\":false,\"status\":\"error\",\"error\":\"failed to decode still\"}");
+    } else if (!strcmp(cmd, "pause")) {
+        if (!app->user_paused) app->paused_since = now_mono();  // the decoder goes after UNLOAD_AFTER_S
+        app->user_paused = true;
+        app->house_wanted = true;
+        ipc_send(c, "{\"ok\":true,\"status\":\"ok\",\"paused\":true}");
+    } else if (!strcmp(cmd, "resume")) {
+        app->user_paused = false;
+        app->need_rebase = true;
+        if (app->still_paused) resume_from_still(app);
+        else if (app->unloaded && !app->occluded && !app->battery_paused) decoder_reload(app);
+        app->tick_wanted = true;
+        ipc_send(c, "{\"ok\":true,\"status\":\"ok\",\"paused\":false}");
+    } else if (!strcmp(cmd, "quit")) {
+        ipc_send(c, "{\"ok\":true,\"status\":\"ok\"}");
+        app->quit = true;
+    } else {
+        ipc_send(c, "{\"ok\":false,\"status\":\"error\",\"error\":\"unknown cmd\"}");
+    }
+}
+
+static void ipc_accept(App* app) {
+    for (;;) {
+        int fd = accept4(app->ipc_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0) return;
+        int slot = -1;
+        for (int i = 0; i < MAX_IPC_CLIENTS && slot < 0; i++)
+            if (app->clients[i].fd < 0) slot = i;
+        if (slot < 0) {
+            close(fd);
+            continue;
+        }
+        app->clients[slot] = (IpcClient){ .fd = fd, .generation = ++app->ipc_gen };
+    }
+}
+
+static void ipc_drain(App* app, IpcClient* c) {
+    for (;;) {
+        if (c->len >= sizeof(c->buf) - 1) c->len = 0;
+        ssize_t n = recv(c->fd, c->buf + c->len, sizeof(c->buf) - 1 - c->len, 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (n <= 0) {
+            if (c->len > 0) {
+                c->buf[c->len] = '\0';
+                ipc_line(app, c, c->buf);
+            }
+            close(c->fd);
+            c->fd = -1;
+            c->len = 0;
+            return;
+        }
+        c->len += (size_t)n;
+        c->buf[c->len] = '\0';
+        char* start = c->buf;
+        char* nl;
+        while ((nl = strchr(start, '\n'))) {
+            *nl = '\0';
+            if (nl > start && nl[-1] == '\r') nl[-1] = '\0';
+            ipc_line(app, c, start);
+            start = nl + 1;
+        }
+        size_t rem = c->len - (size_t)(start - c->buf);
+        memmove(c->buf, start, rem);
+        c->len = rem;
+    }
+}
+
+// ------------------------------------------------------------------ Probe (headless)
+
+static const char* fourcc_str(uint32_t f, char out[5]) {
+    for (int i = 0; i < 4; i++) {
+        char c = (char)((f >> (8 * i)) & 0xff);
+        out[i] = isprint((unsigned char)c) ? c : '?';
+    }
+    out[4] = '\0';
+    return out;
+}
+
+// Decodes the first frame and exports it the way playback would, without a
+// compositor: what a machine's driver can do, as one JSON line.
+static int run_probe(App* app) {
+    const char* err = decoder_open(app, 0);
+    AVFrame* f = NULL;
+    double raw, dur;
+    int r = err ? -1 : decode_next(app, &f, &raw, &dur);
+    if (!err && r != 1) err = "no frame decoded";
+    if (err) {
+        printf("{\"ok\":false,\"error\":\"%s\",\"device\":\"%s\"}\n", err, app->va_node);
+        fflush(stdout);
+        _exit(1);
+    }
+    VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
+    vaSyncSurface(app->va, sid);
+    VADRMPRIMESurfaceDescriptor d;
+    bool composed = false;
+    bool exp = export_surface(app, sid, &d, &composed);
+    PlaneLayout pl;
+    bool lay = exp && desc_layout(&d, &pl, 0);
+    char fc[5] = "none";
+    if (lay) fourcc_str(pl.fmt, fc);
+    uint64_t mod = exp && d.num_objects ? d.objects[0].drm_format_modifier : 0;
+    int layers = exp ? (int)d.num_layers : 0;
+    if (exp) close_desc(&d);
+    bool vpp = vpp_init(app, false);
+    bool vpp_exp = false;
+    uint64_t vpp_mod = 0;
+    if (vpp && vpp_convert(app, f, 0)) {
+        VADRMPRIMESurfaceDescriptor vd;
+        if (export_surface(app, app->vpp_surf[0], &vd, NULL)) {
+            vpp_exp = true;
+            vpp_mod = vd.num_objects ? vd.objects[0].drm_format_modifier : 0;
+            close_desc(&vd);
+        }
+    }
+    const char* vendor = vaQueryVendorString(app->va);
+    char vesc[256];
+    json_escape(vendor ? vendor : "", vesc, sizeof(vesc));
+    printf("{\"ok\":%s,\"device\":\"%s\",\"driver\":\"%s\",\"codec\":\"%s\",\"width\":%d,\"height\":%d,"
+           "\"surface_width\":%u,\"surface_height\":%u,\"pool\":%d,\"slim_pool\":%s,\"export\":\"%s\","
+           "\"fourcc\":\"%s\",\"modifier\":\"0x%016" PRIx64 "\",\"layers\":%d,\"vpp\":%s,\"vpp_export\":%s,"
+           "\"vpp_modifier\":\"0x%016" PRIx64 "\"}\n",
+           lay ? "true" : "false", app->va_node, vesc, avcodec_get_name(app->codec_id), f->width, f->height,
+           exp ? d.width : 0u, exp ? d.height : 0u, app->pool_size, app->slim_pool_used ? "true" : "false",
+           !exp ? "none" : composed ? "composed" : "separate", fc, mod, layers, vpp ? "true" : "false",
+           vpp_exp ? "true" : "false", vpp_mod);
+    fflush(stdout);
+    _exit(lay ? 0 : 1);  // no driver teardown: see app_cleanup
+}
+
+// ------------------------------------------------------------------ Main
+
+static void usage(FILE* f) {
+    fprintf(f,
+            "Usage: " PROG " [options] <video>\n"
+            "Zero-GL VAAPI video wallpaper (wayland-client + libva + libav only).\n\n"
+            "  --output <name|all>       Output to cover (default: all)\n"
+            "  --layer <background|bottom|top|overlay>\n"
+            "  --namespace <ns>          Layer-shell namespace\n"
+            "  --mute                    No audio (a file with audio and no --mute plays in omarchy-ambient-video)\n"
+            "  --loop | --once           Loop (default) or play once\n"
+            "  --keep-open               With --once: hold the last frame\n"
+            "  --fps <N>                 Cap the frame rate (an integer divisor of the video's)\n"
+            "  --on-battery <mode>       full | 20fps | poster | off\n"
+            "  --from-still <path>       Crossfade from this still into the video\n"
+            "  --fade-ms <ms>            Its duration (default 300)\n"
+            "  --to-still <path>         With --once: crossfade into this still at the end\n"
+            "  --to-fade-ms <ms>         Its duration (default 750)\n"
+            "  --socket <path>           JSON-lines control socket (status, snapshot, fade-to-still,\n"
+            "                            pause, resume, quit)\n"
+            "  --low-ram                 Fewer spare decode surfaces (automatic with 2.5 GiB of RAM or less)\n"
+            "  --backend <auto|nv12|vpp> Presentation path (env OMARCHY_AMBIENT_VDIRECT_PATH)\n"
+            "  --no-fallback             Exit 75 instead of running omarchy-ambient-video\n"
+            "  --probe <video>           Decode and export one frame headlessly; print JSON\n"
+            "  -h, --help\n");
+}
+
+static uint32_t parse_layer(const char* s) {
+    if (!strcmp(s, "background")) return ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
+    if (!strcmp(s, "top")) return ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+    if (!strcmp(s, "overlay")) return ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+    return ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+}
+
+static void app_cleanup(App* app) {
+    for (int i = 0; i < MAX_IPC_CLIENTS; i++)
+        if (app->clients[i].fd >= 0) close(app->clients[i].fd);
+    if (app->ipc_fd >= 0) close(app->ipc_fd);
+    if (app->ipc_bound) unlink(app->socket_path);
+    if (app->hypr_fd >= 0) close(app->hypr_fd);
+    if (!app->dpy) return;
+    // The surfaces go first, so the compositor unmaps them at once. The decoder
+    // and the VAAPI device are left to process exit: some drivers' teardown
+    // (NVIDIA's CUDA-backed one) can block, and a wallpaper must stop when told.
+    for (Output* o = app->outputs; o; o = o->next) output_destroy_surfaces(o);
+    wl_display_flush(app->dpy);
+    wl_display_disconnect(app->dpy);
+}
+
+int main(int argc, char** argv) {
+    // One process, one decode thread: two malloc arenas are plenty, freed
+    // memory goes back to the kernel early, and large blocks (still
+    // decodes, packets) are mmapped so they never pin the heap.
+    mallopt(M_ARENA_MAX, 2);
+    mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    static App appst;
+    App* app = &appst;
+    g_app = app;
+    app->argc = argc;
+    app->argv = argv;
+    app->fade_ms = 300;
+    app->to_fade_ms = 750;
+    app->loop = true;
+    app->ipc_fd = -1;
+    app->hypr_fd = -1;
+    app->uevent_fd = -1;
+    app->tfd_frame = app->tfd_house = app->tfd_fade = app->sfd = -1;
+    app->vs = -1;
+    app->skip_until_raw = -1;
+    app->layer = ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+    snprintf(app->ns, sizeof(app->ns), "omarchy-ambient-video");
+    snprintf(app->power_path, sizeof(app->power_path), "%s", env_or("OMARCHY_AMBIENT_POWER_SUPPLIES", "/sys/class/power_supply"));
+    app->battery_mode = parse_battery_mode(env_or("OMARCHY_AMBIENT_ON_BATTERY", "full"));
+    app->backend_req = om_vd_parse_backend(env_or("OMARCHY_AMBIENT_VDIRECT_PATH", "auto"));
+    if (app->backend_req < 0) app->backend_req = OM_VD_REQ_AUTO;
+    int fps = 0;
+    if (parse_int(env_or("OMARCHY_AMBIENT_SETTING_FPS", ""), &fps) && fps > 0) app->user_fps = fps;
+
+    bool probe = false;
+    const char* defer = NULL;  // an option only omarchy-ambient-video has
+    for (int i = 1; i < argc; i++) {
+        const char* a = argv[i];
+        bool has = i + 1 < argc;
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            usage(stdout);
+            return 0;
+        } else if (!strcmp(a, "--output") && has) {
+            snprintf(app->output_filter, sizeof(app->output_filter), "%s", argv[++i]);
+        } else if (!strcmp(a, "--layer") && has) {
+            app->layer = parse_layer(argv[++i]);
+        } else if (!strcmp(a, "--namespace") && has) {
+            snprintf(app->ns, sizeof(app->ns), "%s", argv[++i]);
+        } else if (!strcmp(a, "--mute")) {
+            app->muted = true;
+        } else if (!strcmp(a, "--loop")) {
+            app->loop = true;
+            app->once = false;
+        } else if (!strcmp(a, "--once")) {
+            app->once = true;
+            app->loop = false;
+        } else if (!strcmp(a, "--keep-open")) {
+            app->keep_open = true;
+        } else if (!strcmp(a, "--low-ram")) {
+            app->low_ram = true;
+        } else if (!strcmp(a, "--no-fallback")) {
+            app->no_fallback = true;
+        } else if (!strcmp(a, "--probe")) {
+            probe = true;
+        } else if (!strcmp(a, "--fps") && has) {
+            int v = 0;
+            app->user_fps = parse_int(argv[++i], &v) && v > 0 ? v : 0;
+        } else if (!strcmp(a, "--on-battery") && has) {
+            app->battery_mode = parse_battery_mode(argv[++i]);
+        } else if (!strcmp(a, "--from-still") && has) {
+            snprintf(app->from_still, sizeof(app->from_still), "%s", argv[++i]);
+        } else if ((!strcmp(a, "--fade-ms") || !strcmp(a, "--to-fade-ms")) && has) {
+            int ms = 0;
+            if (!parse_int(argv[++i], &ms) || ms < 0 || ms > 10000) {
+                fprintf(stderr, PROG ": invalid %s\n", a);
+                return 2;
+            }
+            if (!strcmp(a, "--fade-ms")) app->fade_ms = ms;
+            else app->to_fade_ms = ms;
+        } else if (!strcmp(a, "--to-still") && has) {
+            snprintf(app->to_still, sizeof(app->to_still), "%s", argv[++i]);
+        } else if (!strcmp(a, "--socket") && has) {
+            snprintf(app->socket_path, sizeof(app->socket_path), "%s", argv[++i]);
+        } else if (!strcmp(a, "--backend") && has) {
+            int b = om_vd_parse_backend(argv[++i]);
+            if (b < 0) {
+                fprintf(stderr, PROG ": invalid --backend %s (auto, nv12 or vpp)\n", argv[i]);
+                return 2;
+            }
+            app->backend_req = b;
+        } else if (!strcmp(a, "--allow-4k")) {
+            // Whatever the driver decodes plays here.
+        } else if (!strcmp(a, "--preview") || !strcmp(a, "--screensaver") || !strcmp(a, "--check") ||
+                   !strcmp(a, "--prepare-gif") || !strcmp(a, "--extract-poster")) {
+            defer = a;
+            if (!strcmp(a, "--preview") && has) {
+                int sk;
+                if (parse_int(argv[i + 1], &sk)) i++;
+            }
+        } else if ((!strcmp(a, "--preview-rect") || !strcmp(a, "--poster") || !strcmp(a, "--hwdec")) && has) {
+            defer = a;
+            i++;
+        } else if (a[0] == '-' && a[1]) {
+            fprintf(stderr, PROG ": unknown option %s\n", a);
+            usage(stderr);
+            return 2;
+        } else if (!app->video_path[0]) {
+            snprintf(app->video_path, sizeof(app->video_path), "%s", a);
+        } else {
+            fprintf(stderr, PROG ": unexpected argument %s\n", a);
+            return 2;
+        }
+    }
+    if (defer) {
+        char why[96];
+        snprintf(why, sizeof(why), "%s is omarchy-ambient-video's", defer);
+        fallback_exec(app, why);
+    }
+    if (!app->video_path[0]) {
+        usage(stderr);
+        return 2;
+    }
+    if (app->to_still[0] && !app->once) app->to_still[0] = '\0';  // only an ending has a last frame
+    // A small machine (2 GiB Mac mini) runs as with --low-ram on its own.
+    if (!app->low_ram && om_vd_low_ram(mem_total_mib(), LOW_RAM_MIB)) app->low_ram = true;
+    app->extra_surfaces = app->low_ram ? 3 : 4;
+    av_log_set_level(getenv("OMARCHY_AMBIENT_VDIRECT_DEBUG") ? AV_LOG_VERBOSE : AV_LOG_FATAL);
+
+    if (probe) return run_probe(app);
+
+    // Everything that decides between this engine and the other happens
+    // before a surface exists, so a hand-over never flashes. The container
+    // opened here is the one the decoder reads: it is opened once.
+    bool has_audio = false;
+    const char* err = media_open(app, &has_audio);
+    if (err) fallback_exec(app, err);
+    if (has_audio && !app->muted) fallback_exec(app, "the video has sound and --mute was not given");
+
+    signal(SIGPIPE, SIG_IGN);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGHUP);
+    sigprocmask(SIG_BLOCK, &mask, NULL);
+    app->sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+
+    app->dpy = wl_display_connect(NULL);
+    if (!app->dpy) {
+        fallback_exec(app, "no Wayland display");
+    }
+    app->reg = wl_display_get_registry(app->dpy);
+    wl_registry_add_listener(app->reg, &reg_listener, app);
+    wl_display_roundtrip(app->dpy);
+    wl_display_roundtrip(app->dpy);  // dmabuf formats, output names and modes
+    if (!app->comp || !app->layer_shell || !app->viewporter || !app->dmabuf) {
+        fallback_exec(app, "the compositor lacks layer-shell, viewporter or linux-dmabuf");
+    }
+
+    hypr_paths(app);
+    hypr_query_caps(app);
+    err = decoder_open(app, 0);
+    if (err) {
+        fallback_exec(app, err);
+    }
+    bool nv12_dmabuf_ok = fmt_advertised(app, DRMF_NV12) || (app->nv12_ext && app->yuv_create_immed);
+    bool vpp_ok = fmt_advertised(app, DRMF_XRGB8888) && vpp_supported(app);
+    app->path = om_vd_choose_path(app->backend_req, app->nv12_ext, nv12_dmabuf_ok, vpp_ok);
+    if (app->path == OM_VD_PATH_NONE) {
+        fallback_exec(app, app->backend_req == OM_VD_REQ_NV12 ? "the compositor lists no NV12 dmabuf format"
+                           : app->backend_req == OM_VD_REQ_VPP ? "VAAPI VideoProc to BGRX is unavailable"
+                           : "neither NV12 sampling (nv12_ext) nor VAAPI VideoProc is available");
+    }
+    if (app->path == OM_VD_PATH_VPP && !vpp_init(app, true)) {
+        fallback_exec(app, "VideoProc BGRX surfaces could not be exported");
+    }
+    // Decode and import frame 1 now: a refusal still hands over cleanly.
+    {
+        AVFrame* f = NULL;
+        double raw = 0, dur = 0;
+        int r = decode_next(app, &f, &raw, &dur);
+        if (r != 1 && app->slim_pool_used) {
+            app->slim_pool_failed = true;
+            decoder_close(app);
+            err = decoder_open(app, 0);
+            r = err ? -1 : decode_next(app, &f, &raw, &dur);
+        }
+        if (r != 1) fallback_exec(app, "VAAPI could not decode the first frame");
+        VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
+        vaSyncSurface(app->va, sid);
+        if (app->path == OM_VD_PATH_NV12) {
+            VADRMPRIMESurfaceDescriptor d;
+            struct wl_buffer* buf = NULL;
+            if (export_surface(app, sid, &d, NULL)) {
+                buf = desc_to_buffer(app, &d, (int)d.width, (int)d.height, 0, NULL, NULL);
+                app->coded_w = (int)d.width;
+                app->coded_h = (int)d.height;
+                close_desc(&d);
+            }
+            if (buf) om_vd_cache_add(&app->cache, sid, buf);
+            else if (app->backend_req == OM_VD_REQ_AUTO && vpp_ok && vpp_init(app, true)) app->path = OM_VD_PATH_VPP;
+            else fallback_exec(app, "the compositor did not import the NV12 surface");
+        }
+        app->pending = f;
+        app->pending_raw = raw;
+        app->pending_dur = dur;
+        app->pending_pts = om_vd_loop_map(&app->lclock, raw, dur);
+        app->frame_index = 1;
+    }
+    app->divisor = om_vd_frame_divisor(app->vid_fps, fps_cap(app));
+    if (app->from_still[0] && access(app->from_still, R_OK) == 0 && still_load(app, app->from_still))
+        app->fade_kind = FADE_FROM_STILL;  // the fade starts with frame 1
+    if (app->to_still[0] && access(app->to_still, R_OK) == 0 && app->fade_kind == FADE_NONE)
+        still_load(app, app->to_still);  // ready before the end, so the end never hitches
+
+    app->tfd_frame = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    app->tfd_house = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    app->tfd_fade = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (!ipc_init(app)) fprintf(stderr, PROG ": control socket unavailable: %s\n", app->socket_path);
+    probe_power(app->power_path, &app->has_charger, &app->on_battery);
+    // Uevents only stand for the real supplies, not a path a test points at.
+    if (app->has_charger && !strcmp(app->power_path, "/sys/class/power_supply")) app->uevent_fd = uevent_open();
+    app->last_battery_check = now_mono();
+    app->battery_paused = app->on_battery && (app->battery_mode == BAT_POSTER || app->battery_mode == BAT_OFF);
+    app->divisor = om_vd_frame_divisor(app->vid_fps, fps_cap(app));
+    if (app->battery_paused) app->paused_since = now_mono();
+
+    app->surfaces_enabled = true;
+    for (Output* o = app->outputs; o; o = o->next) output_create_surfaces(app, o);
+    wl_display_roundtrip(app->dpy);
+    hypr_refresh(app);
+    hypr_connect2(app);
+    if (app->battery_paused) {
+        // Poster mode on battery from the start: frame 1, then nothing.
+        app->battery_paused = false;
+        video_tick(app);
+        app->battery_paused = true;
+    }
+
+    int fd_wl = wl_display_get_fd(app->dpy);
+    app->tick_wanted = true;
+    house_schedule(app);
+    enum { PF_WL, PF_FRAME, PF_HOUSE, PF_FADE, PF_SIG, PF_IPC, PF_HYPR, PF_UEVENT, PF_FIXED };
+    while (!app->quit) {
+        while (wl_display_prepare_read(app->dpy) != 0) wl_display_dispatch_pending(app->dpy);
+        // The one flush of the iteration: everything video_tick, the fades
+        // and the IPC queued goes out together.
+        if (wl_display_flush(app->dpy) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(app->dpy);
+            app->exit_code = 1;
+            break;
+        }
+        // Only descriptors that exist are polled; slot[] maps them back.
+        struct pollfd pfd[PF_FIXED + MAX_IPC_CLIENTS];
+        int slot[PF_FIXED + MAX_IPC_CLIENTS];
+        int fds[PF_FIXED] = { fd_wl, app->tfd_frame, app->tfd_house, app->tfd_fade, app->sfd, app->ipc_fd, app->hypr_fd,
+                              app->uevent_fd };
+        int n = 0;
+        for (int k = 0; k < PF_FIXED; k++) {
+            if (fds[k] < 0) continue;
+            slot[n] = k;
+            pfd[n++] = (struct pollfd){ fds[k], POLLIN, 0 };
+        }
+        for (int i = 0; i < MAX_IPC_CLIENTS; i++) {
+            if (app->clients[i].fd < 0) continue;
+            slot[n] = PF_FIXED + i;
+            pfd[n++] = (struct pollfd){ app->clients[i].fd, POLLIN, 0 };
+        }
+        int pr = poll(pfd, (nfds_t)n, -1);
+        if (pr < 0 && errno != EINTR) {
+            wl_display_cancel_read(app->dpy);
+            app->exit_code = 1;
+            break;
+        }
+        short rev[PF_FIXED + MAX_IPC_CLIENTS] = { 0 };
+        for (int i = 0; pr > 0 && i < n; i++) rev[slot[i]] = pfd[i].revents;
+        if (rev[PF_WL] & POLLIN) {
+            if (wl_display_read_events(app->dpy) < 0) {
+                app->exit_code = 1;
+                break;
+            }
+        } else {
+            wl_display_cancel_read(app->dpy);
+        }
+        if (rev[PF_WL] & (POLLERR | POLLHUP)) {
+            app->exit_code = 1;
+            break;
+        }
+        if (wl_display_dispatch_pending(app->dpy) < 0) {
+            app->exit_code = 1;
+            break;
+        }
+        if (pr <= 0) continue;
+        if (rev[PF_SIG] & POLLIN) {
+            struct signalfd_siginfo si;
+            while (read(app->sfd, &si, sizeof(si)) == (ssize_t)sizeof(si)) app->quit = true;
+        }
+        if (rev[PF_FRAME] & POLLIN) {
+            drain_fd(app->tfd_frame);
+            app->armed_due = 0;
+            app->tick_wanted = true;
+        }
+        if (rev[PF_FADE] & POLLIN) {
+            drain_fd(app->tfd_fade);
+            fade_tick(app);
+        }
+        if (rev[PF_HOUSE] & POLLIN) {
+            drain_fd(app->tfd_house);
+            app->house_due = 0;
+            app->house_wanted = true;
+        }
+        if (rev[PF_UEVENT] & POLLIN) uevent_drain(app);
+        if (rev[PF_IPC] & POLLIN) ipc_accept(app);
+        if (rev[PF_HYPR] & (POLLIN | POLLHUP | POLLERR)) hypr_drain(app);
+        for (int i = 0; i < MAX_IPC_CLIENTS; i++) {
+            if (app->clients[i].fd >= 0 && (rev[PF_FIXED + i] & (POLLIN | POLLHUP | POLLERR))) {
+                ipc_drain(app, &app->clients[i]);
+                app->tick_wanted = app->house_wanted = true;  // a command may have changed anything
+            }
+        }
+        if (app->house_wanted) {
+            app->house_wanted = false;
+            housekeeping(app);
+        }
+        // The video looks again only when its timer fired or what it waits
+        // on changed: a buffer release or frame callback by itself is not
+        // a reason to run the decode loop.
+        if (app->tick_wanted || app->stalled) {
+            app->tick_wanted = false;
+            video_tick(app);
+        }
+        house_schedule(app);
+    }
+    app_cleanup(app);
+    fflush(NULL);
+    _exit(app->exit_code);
+}

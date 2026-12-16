@@ -93,6 +93,56 @@ eventually() {
   return 1
 }
 
+# A user systemd that runs owed.service (OWE's daemon), kept in $HOME/.owed:
+# owed_systemd both|enabled|active|none. Starting owed honours the
+# ExecCondition= of its drop-ins, run as systemd would run it.
+owed_systemd() {
+  rm -rf "$HOME/.owed"
+  mkdir -p "$HOME/.owed"
+  case $1 in
+    both) echo enabled >"$HOME/.owed/enabled"; : >"$HOME/.owed/active" ;;
+    enabled) echo enabled >"$HOME/.owed/enabled" ;;
+    active) : >"$HOME/.owed/active" ;;
+  esac
+  stub systemctl '
+printf "%s\n" "$*" >>"$HOME/systemctl.calls"
+st=$HOME/.owed quiet=false args=()
+for a in "$@"; do
+  case $a in
+    -q | --quiet) quiet=true ;;
+    --user | --no-block) ;;
+    *) args+=("$a") ;;
+  esac
+done
+owed_start() {
+  local conf cond
+  for conf in "${XDG_CONFIG_HOME:-$HOME/.config}"/systemd/user/owed.service.d/*.conf; do
+    [[ -f $conf ]] || continue
+    cond=$(sed -n "s|^ExecCondition=||p" "$conf" | sed "s|%h|$HOME|g")
+    [[ -z $cond ]] || eval "$cond" || return 0
+  done
+  : >"$st/active"
+}
+case "${args[*]}" in
+  "is-enabled owed.service")
+    s=$(cat "$st/enabled" 2>/dev/null || echo disabled)
+    $quiet || echo "$s"
+    [[ $s == enabled ]] ;;
+  "is-active owed.service")
+    if [[ -f $st/active ]]; then $quiet || echo active; else $quiet || echo inactive; exit 3; fi ;;
+  "stop owed.service") rm -f "$st/active" ;;
+  "start owed.service") owed_start ;;
+  "enable --now owed.service") echo enabled >"$st/enabled"; owed_start ;;
+  "enable --now omarchy-ambient-bg.path") : >"$st/bg-path" ;;
+  "disable --now omarchy-ambient-bg.path") rm -f "$st/bg-path" ;;
+  daemon-reload | "stop omarchy-ambient-bg.service") ;;
+  is-active*) $quiet || echo inactive; exit 3 ;;
+  *) exit 1 ;;
+esac'
+}
+owed_active() { [[ -f $HOME/.owed/active ]]; }
+owed_enabled() { [[ -f $HOME/.owed/enabled ]]; }
+
 finish_tests() {
   ((failures == 0)) || { echo "$failures failed"; exit 1; }
 }

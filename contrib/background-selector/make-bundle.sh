@@ -28,6 +28,12 @@ if [[ -x $root/build/omarchy-ambient-video ]]; then
   install -Dm755 "$root/build/omarchy-ambient-video" "$b/ambient/lib/omarchy-ambient/video/omarchy-ambient-video"
   strip "$b/ambient/lib/omarchy-ambient/video/omarchy-ambient-video" 2>/dev/null || true
 fi
+# The zero-GL engine beside it: the sources' run script prefers it and it
+# hands over to omarchy-ambient-video by itself.
+if [[ -x $root/build/omarchy-ambient-vdirect ]]; then
+  install -Dm755 "$root/build/omarchy-ambient-vdirect" "$b/ambient/lib/omarchy-ambient/video/omarchy-ambient-vdirect"
+  strip "$b/ambient/lib/omarchy-ambient/video/omarchy-ambient-vdirect" 2>/dev/null || true
+fi
 cp "$renderer" "$b/selector/omarchy-ttfx-layer"
 cp "$here/background_selector.py" "$here/catalog.json" "$here/run-preview.py" "$b/selector/"
 # The scenes the carousel offers; install.sh copies them beside the user's sources.

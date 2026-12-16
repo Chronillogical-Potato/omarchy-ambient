@@ -1,13 +1,14 @@
 #!/bin/bash
 
 # omarchy:summary=Run a live program (screensaver, Amiga demo, game...) as the background or the screensaver
-# omarchy:args=list [background|screensaver] | start <source> [choice] | stop | status [--verbose] | run <source> [choice] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|off | --available] | selector [enable | disable] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]
+# omarchy:args=list [background|screensaver] | start <source> [choice] | stop | enable | disable | owe-takeover [on|off|status] | status [--verbose] | run <source> [choice] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|off | --available] | selector [enable | disable] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]
 # omarchy:examples=omarchy-ambient start screensaver
 
 # A live background is a program drawing behind the windows instead of a still
 # or a video. Each one comes from a source: a directory with a source.conf and
 # a run executable (see docs/creating-sources.md). While one runs, OWE is
-# paused, and the program is stopped with SIGSTOP whenever nothing can see it:
+# stopped or paused (and while Ambient is enabled, replaced outright; see
+# owe_takeover), and the program is stopped with SIGSTOP whenever nothing can see it:
 # its output is off or shows a fullscreen window, the session is locked, or
 # the computer runs on battery and the user chose to turn it off then (see
 # battery_mode). Setting an ordinary background, or a theme, ends it.
@@ -27,6 +28,7 @@ if [[ -d $root/sources ]]; then
   web_host=$root/web/host.py
   svg_host=$root/build/omarchy-ambient-svg
   video_host=$root/build/omarchy-ambient-video
+  vdirect_host=$root/build/omarchy-ambient-vdirect
 else
   builtin_sources=$root/share/omarchy-ambient/sources
   layer_lib=$root/lib/omarchy-ambient/omarchy-ambient-layer.so
@@ -34,6 +36,7 @@ else
   web_host=$root/lib/omarchy-ambient/web/host.py
   svg_host=$root/lib/omarchy-ambient/svg/omarchy-ambient-svg
   video_host=$root/lib/omarchy-ambient/video/omarchy-ambient-video
+  vdirect_host=$root/lib/omarchy-ambient/video/omarchy-ambient-vdirect
 fi
 dismiss_helper=${OMARCHY_AMBIENT_DISMISS:-$dismiss_helper}
 
@@ -62,6 +65,30 @@ BLOCKLIST_CONF=$CONFIG_DIR/blocklist
 ALWAYS_ANIMATE_FILE=$RUN_DIR/always-animate
 # Control Unix socket exposed by omarchy-ambient-video for snapshots & fades.
 VIDEO_SOCK=$RUN_DIR/video.sock
+# While Ambient is enabled it replaces OWE (owed.service) for good: the marker
+# holds what owed was before (enabled or active), a drop-in keeps systemd from
+# starting owed while the marker exists, and a path unit routes video
+# backgrounds picked through Omarchy's own menu to Ambient. Disabling or
+# removing Ambient undoes all of it, and starts owed again.
+OWE_SERVICE=owed.service
+SYSTEMD_USER_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+OWE_TAKEOVER_MARKER=$STATE_DIR/ambient-replaced-owe
+OWE_DROPIN=$SYSTEMD_USER_DIR/$OWE_SERVICE.d/50-omarchy-ambient.conf
+BG_WATCH_PATH=$SYSTEMD_USER_DIR/omarchy-ambient-bg.path
+BG_WATCH_SERVICE=$SYSTEMD_USER_DIR/omarchy-ambient-bg.service
+# The background link Ambient is about to write itself (under a theme loop or
+# intro), so _on-bg-change lets that one write go by. Read once, then gone.
+BG_EXPECT_FILE=$RUN_DIR/bg-expect
+# A supervisor that stopped owed for its session, ending because another
+# takes its place, hands owed over (still stopped) instead of starting it.
+# owe-replacing older than this many seconds is a leftover, not a hand-over.
+OWE_REPLACING=$RUN_DIR/owe-replacing
+OWE_REPLACING_MAX_AGE=15
+OWE_HANDOFF=$RUN_DIR/owe-handoff
+# Written while a supervisor holds owed stopped. The unit's ExecStopPost
+# (_owe-handback) starts owed again from it when the supervisor could not:
+# SIGKILL, the OOM killer, a crash.
+OWE_STOPPED=$RUN_DIR/owe-stopped
 # A note about the background carries Omarchy's logo: a scene's poster,
 # cropped to the notification's square, shows only a scrap of it.
 OMARCHY_ICON=${OMARCHY_PATH:-/usr/share/omarchy}/icon.png
@@ -203,6 +230,34 @@ video_bin() {
     [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
   done
   return 1
+}
+
+# Locates omarchy-ambient-vdirect, the zero-GL engine (VAAPI surfaces handed
+# to the compositor as dmabufs; no libmpv or EGL). An explicit
+# OMARCHY_AMBIENT_VIDEO_BIN pins the libmpv engine unless
+# OMARCHY_AMBIENT_VDIRECT_BIN is set too.
+video_direct_bin() {
+  if [[ -n ${OMARCHY_AMBIENT_VDIRECT_BIN+x} ]]; then
+    [[ -n $OMARCHY_AMBIENT_VDIRECT_BIN && -x $OMARCHY_AMBIENT_VDIRECT_BIN ]] && echo "$OMARCHY_AMBIENT_VDIRECT_BIN" && return 0
+    return 1
+  fi
+  [[ -z ${OMARCHY_AMBIENT_VIDEO_BIN+x} ]] || return 1
+  local candidate
+  for candidate in "$vdirect_host" "$root/lib/omarchy-ambient/video/omarchy-ambient-vdirect" "$root/build/omarchy-ambient-vdirect" "$HOME/.local/lib/omarchy-ambient/video/omarchy-ambient-vdirect" /usr/lib/omarchy-ambient/video/omarchy-ambient-vdirect; do
+    # One that lacks a shared library dies in the loader, before its hand-over.
+    [[ -n $candidate && -x $candidate ]] && "$candidate" --help >/dev/null 2>&1 && echo "$candidate" && return 0
+  done
+  return 1
+}
+
+# The engine that plays a muted background clip, by OMARCHY_AMBIENT_VIDEO_BACKEND
+# (auto, the default: vdirect when installed; vdirect; mpv). vdirect hands over
+# to omarchy-ambient-video by itself when it cannot play a file.
+video_play_bin() {
+  if [[ ${OMARCHY_AMBIENT_VIDEO_BACKEND:-auto} != mpv ]] && video_direct_bin; then
+    return 0
+  fi
+  video_bin
 }
 
 is_video_path() {
@@ -511,7 +566,7 @@ set_battery_mode() {
   temp=$(mktemp "$BATTERY_CONF.XXXXXX")
   echo "on_battery=$mode" >"$temp"
   mv -f "$temp" "$BATTERY_CONF"
-  if systemctl --user -q is-active "$UNIT" && read -r id choice <"$LIVE_FILE" 2>/dev/null && [[ -n $id ]]; then
+  if systemctl --user -q is-active "$UNIT" && read -r id choice 2>/dev/null <"$LIVE_FILE" && [[ -n $id ]]; then
     "$self" start "$id" "$choice"
   fi
 }
@@ -972,6 +1027,15 @@ cleanup() {
   ((${#program[@]} > 0)) && end_groups "${program[@]}"
   [[ -n $listener ]] && kill -- -"$listener" 2>/dev/null
   $owe_paused && owe resume >/dev/null
+  if $owe_stopped; then
+    if $session_ended; then
+      # Hyprland is gone: owed has no session to draw in. It starts with the
+      # next one by itself, so nothing (ExecStopPost included) starts it now.
+      rm -f "$OWE_STOPPED"
+    else
+      owe_session_handback
+    fi
+  fi
   rm -rf "$runtime"
   if [[ $placement == screensaver ]]; then
     $cursor_hidden && cursor false
@@ -998,9 +1062,22 @@ await_dismiss_helper() {
 }
 
 supervise() {
-  id=$1 choice=$2 owe_paused=false cursor_hidden=false listener= power= compositor=false scene_kind= scene_file= sleeping=false
+  id=$1 choice=$2 owe_paused=false owe_stopped=false cursor_hidden=false listener= power= compositor=false scene_kind= scene_file= sleeping=false session_ended=false
   declare -gA program=() started=() paused=() seen=() failures=() ambient_state=()
   local last_ambient_sync=0 ambient_resync=60
+
+  # An owed the supervisor this one replaces left stopped is this one's
+  # first, before anything below can end it early: an early exit starts it.
+  if [[ -f $OWE_HANDOFF ]]; then
+    rm -f "$OWE_HANDOFF"
+    if [[ ! -f $OWE_TAKEOVER_MARKER ]] && ! owe_is_active; then
+      owe_stopped=true
+      mkdir -p "$RUN_DIR" && : >"$OWE_STOPPED"
+      trap 'owe_session_handback' EXIT
+    else
+      rm -f "$OWE_STOPPED"
+    fi
+  fi
 
   dir=$(source_dir "$id") || exit 1
   outputs=$(setting "$id" "$dir" outputs each)
@@ -1018,8 +1095,24 @@ supervise() {
   mkdir -p "$RUN_DIR"
 
   # Leave OWE alone if the user paused it; it is theirs to resume. Under a
-  # live background it is already paused, by that background.
-  if command -v owe >/dev/null && ! { [[ $placement == screensaver ]] && status_id >/dev/null; } &&
+  # live background it is already paused, by that background. When Ambient
+  # replaced OWE for good (owe_takeover) there is nothing to pause at all.
+  #
+  # A background stops a running owed.service for its session instead of
+  # pausing it, so the two never hold a GPU context and decoder side by side,
+  # and starts it again when it ends. A screensaver lasts minutes: it only
+  # pauses OWE, as a restart would play owed's startup intro again. So does
+  # an owe that systemd does not run. (A handed-over owed was taken above.)
+  if [[ -f $OWE_TAKEOVER_MARKER ]] || $owe_stopped || { [[ $placement == screensaver ]] && status_id >/dev/null; }; then
+    :
+  elif [[ $placement != screensaver ]] && owe_is_active; then
+    if [[ $(owe status 2>/dev/null | jq -r '.manual_pause' 2>/dev/null) != true ]] &&
+      systemctl --user stop "$OWE_SERVICE" >/dev/null 2>&1 && ! owe_is_active; then
+      owe_stopped=true
+      : >"$OWE_STOPPED"
+      omarchy-shell -q background setSuspended false >/dev/null 2>&1 || true
+    fi
+  elif command -v owe >/dev/null &&
     [[ $(owe status 2>/dev/null | jq -r '.manual_pause') != true ]] && owe pause >/dev/null 2>&1; then
     owe_paused=true
   fi
@@ -1081,12 +1174,12 @@ supervise() {
     fi
     if read -r -t "$remaining" event <&3; then
       case $event in
-        background\>\>background) clear_background; exit 0 ;;
+        background\>\>background) background_changed; exit 0 ;;
         fs\>\>*)
           IFS='|' read -r fs_dir fs_ev fs_file <<<"${event#fs>>}"
           fs_dir=${fs_dir%/}
           if [[ $fs_dir == "$STATE_DIR/current" && ($fs_ev == *CREATE* || $fs_ev == *MOVED_TO*) ]]; then
-            [[ $fs_file == background ]] && { clear_background; exit 0; }
+            [[ $fs_file == background ]] && { background_changed; exit 0; }
             if ((SECONDS >= next_tick)); then next_tick=$((SECONDS + tick)); evaluate; fi
             continue
           elif [[ $fs_dir == "$RUN_DIR" && ($fs_ev == *CLOSE_WRITE* || $fs_ev == *CREATE* || $fs_ev == *DELETE*) ]]; then
@@ -1101,7 +1194,7 @@ supervise() {
           ;;
         activity) echo "the user is back" && exit 0 ;;
         dismiss\>\>*) echo "the dismiss helper ended" && exit 1 ;;
-        hyprland\>\>ended) echo "Hyprland ended" && exit 0 ;;
+        hyprland\>\>ended) session_ended=true && echo "Hyprland ended" && exit 0 ;;
         monitoradded\>\>*)
           [[ $outputs == each ]] && launch "${event#*>>}"
           if $compositor; then sync_ambient_state || true; fi
@@ -1182,14 +1275,65 @@ clear_background() {
   rm -f "$BACKGROUND_CONF"
 }
 
+# An ordinary background ends the live one, and its saved choice with it.
+# While Ambient replaces OWE, a video or theme loop picked through Omarchy's
+# menu comes straight back to Ambient (_on-bg-change), which saves it itself:
+# clearing here could race with that save and lose it at the next login.
+background_changed() {
+  local target
+  if [[ -f $OWE_TAKEOVER_MARKER ]] && target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) &&
+    { is_video_path "$target" || [[ -n $(find_theme_loop "$target") ]]; }; then
+    return 0
+  fi
+  clear_background
+}
+
+# How the unit runs `omarchy-ambient <args>` after its supervisor stopped.
+unit_self_command() {
+  local safe
+  if safe=$(unit_safe_self); then
+    echo "$safe $*"
+  else
+    echo "/bin/sh -c 'exec omarchy-ambient $*'"
+  fi
+}
+
 start_unit() {
-  local id=$1 choice=$2 from_still=
+  local id=$1 choice=$2 from_still= rc=0
   from_still=$(capture_outgoing_still 2>/dev/null || true)
+  # A supervisor that stopped owed for its session leaves it stopped for this one.
+  if systemctl --user -q is-active "$UNIT" 2>/dev/null; then
+    mkdir -p "$RUN_DIR"
+    : >"$OWE_REPLACING"
+  fi
   systemctl --user stop "$UNIT" 2>/dev/null
+  rm -f "$OWE_REPLACING"
+  # ExecStopPost runs however the supervisor ended, SIGKILL and the OOM
+  # killer included: an owed it held stopped never stays down.
   systemd-run --user --quiet --collect --unit="$UNIT" -p KillMode=mixed -p TimeoutStopSec=10 \
+    -p ExecStopPost="$(unit_self_command _owe-handback)" \
     -E PATH="$PATH" -E WAYLAND_DISPLAY -E HYPRLAND_INSTANCE_SIGNATURE -E OMARCHY_PATH -E OMARCHY_AMBIENT_PATH \
     -E OMARCHY_AMBIENT_FROM_STILL="$from_still" -E OMARCHY_AMBIENT_FADE_MS="${OMARCHY_AMBIENT_FADE_MS:-300}" \
-    "$self" supervise "$id" "$choice"
+    -E OMARCHY_AMBIENT_VIDEO_BACKEND="${OMARCHY_AMBIENT_VIDEO_BACKEND:-auto}" \
+    "$self" supervise "$id" "$choice" || rc=$?
+  # Nothing took the handed-over owed: it is not left stopped.
+  if ((rc != 0)) && [[ -f $OWE_HANDOFF ]]; then
+    rm -f "$OWE_HANDOFF" "$OWE_STOPPED"
+    [[ -f $OWE_TAKEOVER_MARKER ]] || systemctl --user --no-block start "$OWE_SERVICE" >/dev/null 2>&1
+  fi
+  return "$rc"
+}
+
+# The link Ambient is about to write itself, for _on-bg-change to let by.
+expect_background() {
+  [[ -f $OWE_TAKEOVER_MARKER ]] || return 0
+  mkdir -p "$RUN_DIR" && printf '%s\n' "$1" >"$BG_EXPECT_FILE"
+}
+
+theme_bg_set() {
+  command -v omarchy-theme-bg-set >/dev/null || return 0
+  expect_background "$1"
+  omarchy-theme-bg-set "$1"
 }
 
 # Sets a video, GIF, theme loop, theme intro, or still wallpaper with smooth
@@ -1198,7 +1342,11 @@ set_background_media() {
   local target=$1 vbin prev intro loop
   [[ -r $target ]] || fail "Background file not found: $target"
   target=$(realpath "$target" 2>/dev/null || echo "$target")
-  vbin=$(video_bin 2>/dev/null || true)
+  vbin=$(video_play_bin 2>/dev/null || true)
+  # The engine vdirect execs for a file it cannot play.
+  local mpv_bin
+  mpv_bin=$(video_bin 2>/dev/null || true)
+  [[ -z $mpv_bin || $vbin == "$mpv_bin" ]] || export OMARCHY_AMBIENT_VDIRECT_FALLBACK=$mpv_bin
 
   if is_video_path "$target"; then
     if [[ -x $vbin ]]; then
@@ -1208,7 +1356,7 @@ set_background_media() {
     fi
     clear_background
     systemctl --user stop "$UNIT" 2>/dev/null
-    command -v omarchy-theme-bg-set >/dev/null && omarchy-theme-bg-set "$target"
+    theme_bg_set "$target"
     return 0
   fi
 
@@ -1226,13 +1374,13 @@ set_background_media() {
     local intro_pid=$!
     sleep 0.15
     systemctl --user stop "$UNIT" 2>/dev/null || true
-    command -v omarchy-theme-bg-set >/dev/null && omarchy-theme-bg-set "$target" >/dev/null 2>&1 || true
+    theme_bg_set "$target" >/dev/null 2>&1 || true
     wait "$intro_pid" 2>/dev/null || true
     return 0
   fi
 
   if [[ -n $loop && -x $vbin ]] && ! on_battery && hypr_animations_enabled; then
-    command -v omarchy-theme-bg-set >/dev/null && omarchy-theme-bg-set "$target" >/dev/null 2>&1 || true
+    theme_bg_set "$target" >/dev/null 2>&1 || true
     save_background video "$loop"
     start_unit video "$loop"
     return 0
@@ -1242,7 +1390,7 @@ set_background_media() {
   if [[ -S $VIDEO_SOCK ]]; then
     video_ipc "$(jq -cn --arg path "$target" '{cmd:"fade-to-still",path:$path,ms:350}')" >/dev/null 2>&1 || true
     clear_background
-    command -v omarchy-theme-bg-set >/dev/null && omarchy-theme-bg-set "$target" >/dev/null 2>&1 || true
+    theme_bg_set "$target" >/dev/null 2>&1 || true
     sleep 0.4
     systemctl --user stop "$UNIT" 2>/dev/null || true
     return 0
@@ -1250,7 +1398,7 @@ set_background_media() {
 
   clear_background
   systemctl --user stop "$UNIT" 2>/dev/null || true
-  command -v omarchy-theme-bg-set >/dev/null && omarchy-theme-bg-set "$target"
+  theme_bg_set "$target"
 }
 
 restore_background() {
@@ -1259,6 +1407,294 @@ restore_background() {
   id=$(background_selected) || return 0
   choice=$(background_choice)
   start_unit "$id" "$choice"
+}
+
+# ---------------------------------------------------------------- OWE takeover
+#
+# Ambient enabled means OWE (owed.service) is off; Ambient disabled, removed
+# or deleted means OWE is back as it was. Nothing here needs root: a drop-in
+# and two units under ~/.config/systemd/user, and a marker in the state dir.
+#
+# Why a drop-in with ExecCondition rather than `systemctl disable`: an Omarchy
+# update or migration may enable or start owed again, and ExecCondition makes
+# systemd skip starting it cleanly (no failure, no Restart=on-failure loop) for
+# as long as the marker exists. The condition also lets owed start once
+# omarchy-ambient is gone without having run its uninstall, so a deleted
+# Ambient never leaves the desktop without its wallpaper engine.
+
+# Only the words systemd prints count: a stub or a missing unit says nothing.
+owe_is_enabled() {
+  [[ $(systemctl --user is-enabled "$OWE_SERVICE" 2>/dev/null) =~ ^(enabled|enabled-runtime)$ ]]
+}
+
+owe_is_active() {
+  [[ $(systemctl --user is-active "$OWE_SERVICE" 2>/dev/null) == active ]]
+}
+
+# This command's path as unit files may name it: anything else (spaces,
+# quotes, % or $, which systemd and sh would both read) falls back to PATH.
+unit_safe_self() {
+  [[ $self =~ ^/[A-Za-z0-9/._+-]+$ ]] && echo "$self"
+}
+
+# Writes $2 to $1 unless it already holds exactly that. Fails when unchanged.
+write_if_changed() {
+  local file=$1 content=$2 temp
+  [[ -f $file && $(<"$file") == "$content" ]] && return 1
+  mkdir -p "${file%/*}"
+  temp=$(mktemp "$file.XXXXXX")
+  printf '%s\n' "$content" >"$temp"
+  chmod 644 "$temp"
+  mv -f "$temp" "$file"
+}
+
+# A shell test for "omarchy-ambient is still installed", for unit files.
+owe_present_test() {
+  local present='command -v omarchy-ambient >/dev/null 2>&1' safe
+  safe=$(unit_safe_self) && present+=" || [ -x \"$safe\" ]"
+  echo "$present"
+}
+
+# The bg service's ExecCondition: the marker is there and so is Ambient.
+owe_present_condition() {
+  echo "/bin/sh -c '[ -f \"%h/.local/state/omarchy/ambient-replaced-owe\" ] && { $(owe_present_test); }'"
+}
+
+owe_dropin_content() {
+  local present
+  present=$(owe_present_test)
+  cat <<EOF
+[Unit]
+# Managed by omarchy-ambient; removed automatically on disable/uninstall.
+# Self-heals if omarchy-ambient is deleted without running uninstall.
+
+[Service]
+# Skip (exit 1) while Ambient replaces OWE and is still installed.
+ExecCondition=/bin/sh -c '! [ -f "%h/.local/state/omarchy/ambient-replaced-owe" ] || ! { $present; }'
+EOF
+}
+
+# A video, GIF, theme loop or intro chosen through Omarchy's own menu while
+# owed is down goes to Ambient: inotify in systemd, no resident process.
+bg_watch_path_content() {
+  cat <<'EOF'
+[Unit]
+Description=omarchy-ambient: play video backgrounds while it replaces OWE
+# Managed by omarchy-ambient; removed automatically on disable/uninstall.
+
+[Path]
+PathChanged=%h/.local/state/omarchy/current/background
+Unit=omarchy-ambient-bg.service
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+bg_watch_service_content() {
+  local exec
+  if exec=$(unit_safe_self); then
+    exec="$exec _on-bg-change"
+  else
+    exec="/bin/sh -c 'exec omarchy-ambient _on-bg-change'"
+  fi
+  cat <<EOF
+[Unit]
+Description=omarchy-ambient: hand a new video background to omarchy-ambient
+# Managed by omarchy-ambient; removed automatically on disable/uninstall.
+
+[Service]
+Type=oneshot
+# Runs only while Ambient replaces OWE and is still installed: a deleted
+# Ambient leaves no failing unit behind.
+ExecCondition=$(owe_present_condition)
+ExecStart=$exec
+EOF
+}
+
+# A runnable video engine: without one, video backgrounds are OWE's alone.
+video_engine_present() {
+  video_bin >/dev/null 2>&1 || video_direct_bin >/dev/null 2>&1
+}
+
+owe_takeover() {
+  local prior changed=false
+  if [[ ! -f $OWE_TAKEOVER_MARKER ]] && ! video_engine_present; then
+    echo "owe: not replaced: neither omarchy-ambient-vdirect nor omarchy-ambient-video can run here, so OWE keeps playing video backgrounds (build them with make, or install mpv, ffmpeg and libva)" >&2
+    return 1
+  fi
+  if [[ ! -f $OWE_TAKEOVER_MARKER ]]; then
+    if owe_is_enabled; then
+      prior=enabled
+    elif owe_is_active; then
+      prior=active
+    else
+      # No OWE here (or it is off already): nothing to replace, nothing to
+      # bring back later. owed is never enabled where it was not.
+      return 0
+    fi
+    mkdir -p "$STATE_DIR"
+    echo "$prior" >"$OWE_TAKEOVER_MARKER"
+    changed=true
+  fi
+  write_if_changed "$OWE_DROPIN" "$(owe_dropin_content)" && changed=true
+  write_if_changed "$BG_WATCH_PATH" "$(bg_watch_path_content)" && changed=true
+  write_if_changed "$BG_WATCH_SERVICE" "$(bg_watch_service_content)" && changed=true
+  $changed && systemctl --user daemon-reload >/dev/null 2>&1
+  systemctl --user enable --now "${BG_WATCH_PATH##*/}" >/dev/null 2>&1
+  if owe_is_active; then
+    systemctl --user stop "$OWE_SERVICE" >/dev/null 2>&1
+  fi
+  # owed hands the background back to the shell as it stops; a shell left
+  # suspended would show black.
+  if ! owe_is_active; then
+    omarchy-shell -q background setSuspended false >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+owe_restore() {
+  local prior= changed=false
+  rm -f "$OWE_REPLACING" "$BG_EXPECT_FILE"
+  if [[ -e $BG_WATCH_PATH || -e $BG_WATCH_SERVICE ]]; then
+    systemctl --user disable --now "${BG_WATCH_PATH##*/}" >/dev/null 2>&1
+    systemctl --user stop "${BG_WATCH_SERVICE##*/}" >/dev/null 2>&1
+    rm -f "$BG_WATCH_PATH" "$BG_WATCH_SERVICE"
+    changed=true
+  fi
+  if [[ -e $OWE_DROPIN ]]; then
+    rm -f "$OWE_DROPIN"
+    changed=true
+  fi
+  rmdir "${OWE_DROPIN%/*}" 2>/dev/null
+  if [[ ! -f $OWE_TAKEOVER_MARKER ]]; then
+    # Never replaced here: owed stays as it is.
+    $changed && systemctl --user daemon-reload >/dev/null 2>&1
+    return 0
+  fi
+  # owed and a live background of Ambient's never run side by side.
+  systemctl --user stop "$UNIT" >/dev/null 2>&1
+  read -r prior 2>/dev/null <"$OWE_TAKEOVER_MARKER"
+  rm -f "$OWE_TAKEOVER_MARKER" "$OWE_STOPPED"
+  systemctl --user daemon-reload >/dev/null 2>&1
+  if [[ $prior == enabled ]] && ! owe_is_enabled; then
+    systemctl --user enable --now "$OWE_SERVICE" >/dev/null 2>&1
+  else
+    systemctl --user start "$OWE_SERVICE" >/dev/null 2>&1
+  fi
+  return 0
+}
+
+owe_takeover_status() {
+  local prior=
+  if [[ -f $OWE_TAKEOVER_MARKER ]]; then
+    read -r prior 2>/dev/null <"$OWE_TAKEOVER_MARKER"
+    echo "replaced (was ${prior:-unknown})"
+  elif owe_is_active; then
+    echo active
+  elif owe_is_enabled; then
+    echo enabled
+  else
+    echo inactive
+  fi
+}
+
+# A start_unit replacing this supervisor right now; an older file is a
+# leftover of one that never finished.
+owe_replacing_fresh() {
+  local mtime now
+  [[ -f $OWE_REPLACING ]] || return 1
+  mtime=$(stat -c %Y "$OWE_REPLACING" 2>/dev/null) || return 1
+  printf -v now '%(%s)T' -1
+  ((now - mtime <= OWE_REPLACING_MAX_AGE)) && return 0
+  rm -f "$OWE_REPLACING"
+  return 1
+}
+
+# The end of a supervisor that stopped owed for its session: owed starts
+# again, unless Ambient replaced it meanwhile or another supervisor takes over.
+owe_session_handback() {
+  if [[ -f $OWE_TAKEOVER_MARKER ]]; then
+    rm -f "$OWE_STOPPED"
+    return 0
+  fi
+  if owe_replacing_fresh; then
+    : >"$OWE_HANDOFF"
+    return 0
+  fi
+  systemctl --user --no-block start "$OWE_SERVICE" >/dev/null 2>&1
+  rm -f "$OWE_STOPPED"
+}
+
+# The unit's ExecStopPost: what a supervisor that never reached its cleanup
+# (SIGKILL, the OOM killer) left undone. Idempotent: after a clean end the
+# flag is gone and this does nothing.
+owe_after_unit_stop() {
+  [[ -f $OWE_STOPPED ]] || return 0
+  if [[ -f $OWE_TAKEOVER_MARKER ]]; then
+    rm -f "$OWE_STOPPED"
+    return 0
+  fi
+  # Handed to the supervisor that replaces this one: it owns the flag now.
+  [[ -f $OWE_HANDOFF ]] && return 0
+  owe_replacing_fresh && { : >"$OWE_HANDOFF"; return 0; }
+  systemctl --user --no-block start "$OWE_SERVICE" >/dev/null 2>&1
+  rm -f "$OWE_STOPPED"
+}
+
+# Run by omarchy-ambient-bg.service when ~/.local/state/omarchy/current/background
+# changes. A plain still is the shell's to draw and ends it at once; a video,
+# GIF, or a still with a theme loop or intro goes to set-background. The one
+# link Ambient writes itself (the still under an intro or a loop) is
+# expected once (bg-expect) and let by; a video or loop that already plays
+# is not started over. A link that changed again while this ran is looked
+# at too, since systemd merges a trigger that arrives meanwhile into this run.
+on_background_change() {
+  local cur=$STATE_DIR/current/background target handled= rounds=0
+  [[ -f $OWE_TAKEOVER_MARKER && -e $cur ]] || return 0
+  while target=$(realpath "$cur" 2>/dev/null) && [[ $target != "$handled" ]] && ((rounds++ < 4)); do
+    handle_background_link "$target"
+    handled=$target
+    [[ -f $OWE_TAKEOVER_MARKER ]] || return 0
+  done
+  return 0
+}
+
+# Ambient's own write, read once; a stale expectation is dropped.
+background_expected() {
+  local expected= mtime now
+  [[ -f $BG_EXPECT_FILE ]] || return 1
+  read -r expected 2>/dev/null <"$BG_EXPECT_FILE"
+  mtime=$(stat -c %Y "$BG_EXPECT_FILE" 2>/dev/null || echo 0)
+  printf -v now '%(%s)T' -1
+  rm -f "$BG_EXPECT_FILE"
+  [[ $expected == "$1" ]] && ((now - mtime <= 10))
+}
+
+# The live background already plays this file.
+playing() {
+  local id= choice=
+  systemctl --user -q is-active "$UNIT" 2>/dev/null || return 1
+  read -r id choice 2>/dev/null <"$LIVE_FILE" || return 1
+  [[ $id == video && $choice == "$1" ]]
+}
+
+handle_background_link() {
+  local target=$1 loop
+  if background_expected "$target"; then
+    return 0
+  fi
+  if is_video_path "$target"; then
+    playing "$target" && return 0
+  else
+    loop=$(find_theme_loop "$target")
+    if [[ -n $loop ]]; then
+      playing "$loop" && return 0
+    elif [[ -z $(find_theme_intro "$target") ]]; then
+      return 0  # a plain still
+    fi
+  fi
+  set_background_media "$target"
 }
 
 # The selected screensaver's id, or "text" for Omarchy's own.
@@ -1650,6 +2086,10 @@ omarchy_install() {
       echo "screensaver: the idle timeout runs $LAUNCHER"
     fi
   fi
+
+  owe_takeover
+  [[ -f $OWE_TAKEOVER_MARKER ]] && echo "owe: replaced by omarchy-ambient; remove brings it back"
+  return 0
 }
 
 omarchy_uninstall() {
@@ -1658,6 +2098,12 @@ omarchy_uninstall() {
   uninstall_idle
   rm -f "$LAUNCHER"
   rmdir "${LAUNCHER%/*}" 2>/dev/null
+  # OWE draws the background again; a live one of Ambient's would cover it.
+  # (install.sh --uninstall keeps the takeover when an omarchy-ambient stays.)
+  if [[ ${OMARCHY_AMBIENT_KEEP_OWE_TAKEOVER:-} != 1 ]]; then
+    systemctl --user -q is-active "$UNIT" 2>/dev/null && systemctl --user stop "$UNIT" 2>/dev/null
+    owe_restore
+  fi
   echo "removed; Omarchy's own menu and idle service are back"
 }
 
@@ -1747,7 +2193,7 @@ selector_disable() {
   return 0
 }
 
-usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background <file> | stop | restore | status [--verbose] | run <source> [choice] | always-animate [on|off|status] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
+usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background <file> | stop | restore | enable | disable | owe-takeover [on|off|status] | status [--verbose] | run <source> [choice] | always-animate [on|off|status] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
 
 case $1 in
   list)
@@ -1777,6 +2223,8 @@ case $1 in
     ;;
   stop)
     clear_background
+    # A plain stop is no hand-over: the supervisor starts owed again.
+    rm -f "$OWE_REPLACING"
     systemctl --user stop "$UNIT" 2>/dev/null
     ;;
   status)
@@ -1812,6 +2260,34 @@ case $1 in
     ;;
   remove)
     omarchy_uninstall
+    ;;
+  # Ambient on: OWE off for good, and the saved live background back.
+  enable)
+    owe_takeover
+    restore_background
+    ;;
+  # Ambient off: its live background ends and OWE is back as it was.
+  disable)
+    rm -f "$OWE_REPLACING"
+    systemctl --user stop "$UNIT" 2>/dev/null
+    clear_background
+    owe_restore
+    ;;
+  owe-takeover)
+    case ${2:-status} in
+      on) owe_takeover ;;
+      off) owe_restore ;;
+      status) owe_takeover_status ;;
+      *) echo "Usage: omarchy-ambient owe-takeover [on|off|status]" >&2; exit 1 ;;
+    esac
+    ;;
+  # Run by omarchy-ambient-bg.service; not for people.
+  _on-bg-change)
+    on_background_change
+    ;;
+  # The ExecStopPost of the live background's unit; not for people.
+  _owe-handback)
+    owe_after_unit_stop
     ;;
   selector)
     case ${2:-enable} in

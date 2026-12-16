@@ -10,11 +10,14 @@ license=('MIT')
 depends=('glibc' 'gcc-libs' 'bash' 'jq' 'socat' 'inotify-tools' 'hyprland' 'wayland' 'libnotify' 'util-linux' 'python'
          'librsvg' 'cairo' 'libxml2' 'libglvnd'
          'qt6-base' 'qt6-declarative' 'omarchy-ttfx-layer>=0.5.2')
-makedepends=('git' 'wayland-protocols' 'pkgconf' 'qt6-shadertools' 'mpv' 'ffmpeg' 'libepoxy')
+makedepends=('git' 'wayland-protocols' 'pkgconf' 'qt6-shadertools' 'mpv' 'ffmpeg' 'libepoxy' 'libva')
 optdepends=(
   'mpv: native single-decode video and GIF wallpapers (omarchy-ambient-video)'
   'ffmpeg: GIF-to-MP4 caching and video poster extraction'
   'libepoxy: OpenGL/GLES dispatch for omarchy-ambient-video'
+  'libva: zero-GL VAAPI video wallpapers (omarchy-ambient-vdirect)'
+  'intel-media-driver: VAAPI for Broadwell and newer Intel GPUs (omarchy-ambient-vdirect)'
+  'libva-intel-driver: VAAPI for Ivy Bridge and Haswell Intel GPUs (omarchy-ambient-vdirect)'
   'fs-uae: the Amiga Demos source'
   'curl: downloading the Amiga demos'
   'libarchive: unpacking the Amiga demos'

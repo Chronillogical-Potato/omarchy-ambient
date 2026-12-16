@@ -16,7 +16,12 @@ SVG_EXTRA_XML := $(PROTOCOLS)/staging/fractional-scale/fractional-scale-v1.xml \
 SVG_XML := $(VENDOR)/protocol/wlr-layer-shell-unstable-v1.xml \
 	$(PROTOCOLS)/stable/xdg-shell/xdg-shell.xml \
 	$(SVG_EXTRA_XML)
-XML := $(LAYER_XML) $(DISMISS_XML) $(SVG_EXTRA_XML)
+# The zero-GL video engine: dmabuf buffers, crossfades with an alpha
+# multiplier, and a one-pixel placeholder.
+VDIRECT_EXTRA_XML := $(PROTOCOLS)/stable/linux-dmabuf/linux-dmabuf-v1.xml \
+	$(PROTOCOLS)/staging/alpha-modifier/alpha-modifier-v1.xml \
+	$(PROTOCOLS)/staging/single-pixel-buffer/single-pixel-buffer-v1.xml
+XML := $(LAYER_XML) $(DISMISS_XML) $(SVG_EXTRA_XML) $(VDIRECT_EXTRA_XML)
 
 protocol_headers = $(patsubst %,$(BUILD)/%-client.h,$(basename $(notdir $(1))))
 protocol_glue = $(patsubst %,$(BUILD)/%.c,$(basename $(notdir $(1))))
@@ -27,9 +32,38 @@ SVG_SOURCES := svg/omarchy-ambient-svg.c $(call protocol_glue,$(SVG_XML))
 SVG_DEPS := librsvg-2.0 cairo libxml-2.0 egl glesv2 wayland-client wayland-egl
 VIDEO_XML := $(SVG_XML)
 VIDEO_SOURCES := video/omarchy-ambient-video.c $(call protocol_glue,$(VIDEO_XML))
-VIDEO_HEADERS := video/drm_dpms.h video/still_decode.h video/transcode.h
+VIDEO_HEADERS := video/drm_dpms.h video/source_res.h video/still_decode.h video/transcode.h
 VIDEO_DEPS := mpv libavformat libavcodec libswscale libavutil epoxy egl wayland-client wayland-egl
 HAVE_VIDEO := $(shell pkg-config --exists $(VIDEO_DEPS) 2>/dev/null && echo yes)
+# omarchy-ambient-vdirect links wayland-client, libva and libav* only: no
+# libmpv, EGL, GL or epoxy. With SLIM_FFMPEG_DIR (the prefix
+# video/build-slim-ffmpeg.sh installs into) libav* is linked statically from
+# there instead of the system's shared libraries.
+VDIRECT_XML := $(SVG_XML) $(VDIRECT_EXTRA_XML)
+VDIRECT_SOURCES := video/omarchy-ambient-vdirect.c $(call protocol_glue,$(VDIRECT_XML))
+VDIRECT_HEADERS := video/drm_dpms.h video/still_decode.h video/vdirect_util.h
+VDIRECT_SYS_DEPS := libva libva-drm wayland-client
+VDIRECT_AV_DEPS := libavformat libavcodec libswscale libavutil
+SLIM_FFMPEG_DIR ?=
+ifneq ($(SLIM_FFMPEG_DIR),)
+SLIM_FFMPEG_ABS := $(abspath $(SLIM_FFMPEG_DIR))
+VDIRECT_AV_CFLAGS := -I$(SLIM_FFMPEG_ABS)/include
+# The archives by path, so no shared libav* on the system is ever picked up;
+# their own system dependencies (libva, zlib, libm) stay shared.
+VDIRECT_AV_LIBS := $(SLIM_FFMPEG_ABS)/lib/libavformat.a $(SLIM_FFMPEG_ABS)/lib/libavcodec.a \
+	$(SLIM_FFMPEG_ABS)/lib/libswscale.a $(SLIM_FFMPEG_ABS)/lib/libavutil.a -lz
+HAVE_VDIRECT := $(shell test -f $(SLIM_FFMPEG_ABS)/lib/libavcodec.a && pkg-config --exists $(VDIRECT_SYS_DEPS) 2>/dev/null && echo yes)
+# The static archives were built with -ffunction-sections -fdata-sections:
+# the linker keeps only what the engine reaches.
+VDIRECT_OPT_CFLAGS := -Os -ffunction-sections -fdata-sections
+VDIRECT_OPT_LDFLAGS := -Wl,--gc-sections
+else
+VDIRECT_AV_CFLAGS := $(shell pkg-config --cflags $(VDIRECT_AV_DEPS) 2>/dev/null)
+VDIRECT_AV_LIBS := $(shell pkg-config --libs $(VDIRECT_AV_DEPS) 2>/dev/null)
+HAVE_VDIRECT := $(shell pkg-config --exists $(VDIRECT_SYS_DEPS) $(VDIRECT_AV_DEPS) 2>/dev/null && echo yes)
+VDIRECT_OPT_CFLAGS :=
+VDIRECT_OPT_LDFLAGS :=
+endif
 
 CFLAGS ?= -O2
 CFLAGS += -std=gnu11 -fPIC -Wall -I$(BUILD) -I$(VENDOR)/src $(shell pkg-config --cflags wayland-client)
@@ -39,6 +73,7 @@ LAYER := $(BUILD)/omarchy-ambient-layer.so
 DISMISS := $(BUILD)/omarchy-ambient-dismiss
 SVG := $(BUILD)/omarchy-ambient-svg
 VIDEO := $(BUILD)/omarchy-ambient-video
+VDIRECT := $(BUILD)/omarchy-ambient-vdirect
 
 SELECTOR := contrib/background-selector
 NATIVE_SRC := $(SELECTOR)/live-preview/native/AmbientCells
@@ -48,7 +83,7 @@ QT_LIBEXEC ?= /usr/lib/qt6
 HAVE_QT := $(shell pkg-config --exists $(QT_MODULES) 2>/dev/null && [ -x $(QT_LIBEXEC)/moc ] && [ -x $(QT_LIBEXEC)/rcc ] && [ -x $(QT_LIBEXEC)/bin/qsb ] && echo yes)
 PLUGIN_DIR = $(DESTDIR)$(PREFIX)/share/omarchy-ambient/plugin
 
-all: $(LAYER) $(DISMISS) $(SVG) video native
+all: $(LAYER) $(DISMISS) $(SVG) video vdirect native
 
 $(BUILD):
 	mkdir -p $@
@@ -78,6 +113,18 @@ endif
 $(VIDEO): $(VIDEO_SOURCES) $(VIDEO_HEADERS) $(call protocol_headers,$(VIDEO_XML))
 	$(CC) $(CFLAGS) -Wextra -Ivideo $(shell pkg-config --cflags $(VIDEO_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(VIDEO_SOURCES) $(shell pkg-config --libs $(VIDEO_DEPS)) -lpthread -lm
 
+ifeq ($(HAVE_VDIRECT),yes)
+vdirect: $(VDIRECT)
+else
+vdirect:
+	@echo "No libva/libav development files: the zero-GL video engine is unavailable" >&2
+endif
+
+# Protocol callbacks receive arguments they have no use for: unused
+# parameters are the one warning not worth spelling out.
+$(VDIRECT): $(VDIRECT_SOURCES) $(VDIRECT_HEADERS) $(call protocol_headers,$(VDIRECT_XML))
+	$(CC) $(CFLAGS) $(VDIRECT_OPT_CFLAGS) -Wextra -Wno-unused-parameter -Ivideo $(VDIRECT_AV_CFLAGS) $(shell pkg-config --cflags $(VDIRECT_SYS_DEPS)) $(LDFLAGS) $(VDIRECT_OPT_LDFLAGS) -Wl,--as-needed -o $@ $(VDIRECT_SOURCES) $(VDIRECT_AV_LIBS) $(shell pkg-config --libs $(VDIRECT_SYS_DEPS)) -lpthread -lm
+
 # The GPU painter for the carousel previews. Without Qt's development files
 # and shader tools the carousel draws them with Canvas instead.
 ifeq ($(HAVE_QT),yes)
@@ -97,13 +144,16 @@ $(NATIVE): $(NATIVE_SRC)/cellpreview.cpp $(NATIVE_SRC)/cells.vert $(NATIVE_SRC)/
 
 install: install-core install-selector
 
-install-core: $(LAYER) $(DISMISS) $(SVG) video
+install-core: $(LAYER) $(DISMISS) $(SVG) video vdirect
 	install -Dm755 bin/omarchy-ambient $(DESTDIR)$(PREFIX)/bin/omarchy-ambient
 	install -Dm755 $(LAYER) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-layer.so
 	install -Dm755 $(DISMISS) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-dismiss
 	install -Dm755 $(SVG) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/svg/omarchy-ambient-svg
 	if [ -x $(VIDEO) ]; then \
 		install -Dm755 $(VIDEO) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/video/omarchy-ambient-video; \
+	fi
+	if [ -x $(VDIRECT) ]; then \
+		install -Dm755 $(VDIRECT) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/video/omarchy-ambient-vdirect; \
 	fi
 	mkdir -p $(DESTDIR)$(PREFIX)/share/omarchy-ambient
 	cp -r sources $(DESTDIR)$(PREFIX)/share/omarchy-ambient/
@@ -159,4 +209,4 @@ test:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all video native install install-core install-selector uninstall test clean
+.PHONY: all video vdirect native install install-core install-selector uninstall test clean

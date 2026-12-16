@@ -183,6 +183,60 @@ and:
 - remembers the active live background in `~/.config/omarchy/ambient/background.conf` and restores it automatically on the next login (`omarchy-ambient restore`);
 - ends and clears the saved choice when you run `omarchy-ambient stop` or set an ordinary background or theme.
 
+### Video wallpapers without GL
+
+A muted video plays in `omarchy-ambient-vdirect`, a process that links only
+`wayland-client`, `libva` and FFmpeg's libraries: no libmpv, EGL, GL or Mesa.
+One VAAPI decode feeds every monitor, and the decoded surfaces go to the
+compositor as dmabufs, each wrapped once and reused:
+
+- `vaapi-nv12`, when the compositor samples NV12 on layer surfaces
+  (`hyprctl ambient caps` reports `nv12_ext=1` with
+  [omarchy-hyprland-ambient](docs/hyprland-plugin.md)): the decoder's own
+  surfaces, with no conversion at all;
+- `vaapi-vpp`, on a stock compositor whose driver has VAAPI VideoProc
+  (Intel, AMD): one hardware pass to BGRX into a ring of three surfaces.
+
+Loops seek back at the packet level and keep the clock running, so the seam
+neither freezes nor jumps. Crossfades from and to stills use a sub-surface
+with `wp_alpha_modifier_v1`. A covered or switched-off monitor stops the
+decode at once; after 5 seconds hidden the decoder is let go entirely and
+the last frame stays on screen until the background shows again.
+
+Background clips play muted unless their source sets `audio=on`, so a clip
+that carries a sound track still plays here. The decode pool is sized from
+the stream's own reference frames (H.264, HEVC, VP9); with 2.5 GiB of RAM or
+less it keeps the smaller `--low-ram` margin by itself, and on Intel Gen6 to
+Gen7.5 (Sandy Bridge, Ivy Bridge, Haswell) it asks libva for `i965` up front
+unless `LIBVA_DRIVER_NAME` is set. At 45 fps or less the frame timer alone
+paces presentation (no frame callbacks), and housekeeping sleeps until
+something needs it: steady playback wakes for its frame timer and the
+compositor's buffer releases, not for polling.
+
+Anything it cannot play before its first frame (a clip with sound, the
+selector's previews, a codec or driver without VAAPI, a compositor that
+imports neither path) it hands to `omarchy-ambient-video` (libmpv), with the
+same arguments, before a surface exists. `OMARCHY_AMBIENT_VIDEO_BACKEND`
+chooses: `auto` (the default), `vdirect` or `mpv`;
+`OMARCHY_AMBIENT_VDIRECT_PATH` forces `nv12` or `vpp`.
+`omarchy-ambient-vdirect --probe <clip>` reports, without a compositor, what
+this machine's driver decodes and exports.
+
+To leave FFmpeg's shared libraries out of the process too, build the slim
+static FFmpeg it needs once (it downloads only when asked) and link it:
+
+```sh
+video/build-slim-ffmpeg.sh --fetch        # or --src ffmpeg-7.1.1.tar.xz
+make SLIM_FFMPEG_DIR=build/slim-ffmpeg
+```
+
+The slim build is configured with `--enable-small` and `-Os` with function
+and data sections, the engine is linked with `--gc-sections`, and the
+script patches FFmpeg's H.264 decoder (idempotently, in its own copy of the
+sources) to split packets with small padding when a VAAPI device decodes,
+as FFmpeg's HEVC decoder already does: no per-frame slice copy into a
+256 KiB RBSP buffer.
+
 ### Performance & optimization
 
 Measured live across Apple M2 Pro (`3456×2234@120Hz`, scale 2, Asahi AGX), MacBook Pro 2015 (`2560×1600@60Hz`, Iris 6100), Mac mini Late 2012 (`1920×1080@60Hz`, 1.8 GiB RAM, HD 4000), and NVIDIA RTX 3070 Ti (`omarchy-ambient 0.7.4` + `omarchy-ttfx-layer 0.5.2` + optional [`omarchy-hyprland-ambient 0.1.3`](docs/hyprland-plugin.md)):
@@ -300,6 +354,10 @@ selector: `omarchy-ambient-select`, the shell plugin it opens, and the scene
 posters. `omarchy-ambient selector enable` links that plugin into
 `~/.config/omarchy/plugins` and enables it; the selector also does it the first
 time it opens. `omarchy-ambient selector disable` takes it back.
+
+Video wallpapers build with `mpv`, `ffmpeg` and `libepoxy` (the libmpv engine)
+and `libva` (the zero-GL engine), and play in hardware with the GPU's VAAPI
+driver (`intel-media-driver`, `libva-intel-driver` or Mesa's).
 
 At run time it needs `bash`, `jq`, `socat`, `inotifywait` (inotify-tools),
 `python3` and Hyprland; HTML scenes need WebKitGTK 4.1 and PyGObject

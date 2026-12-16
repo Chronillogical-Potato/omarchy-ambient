@@ -1,0 +1,407 @@
+#ifndef OMARCHY_AMBIENT_VDIRECT_UTIL_H
+#define OMARCHY_AMBIENT_VDIRECT_UTIL_H
+
+// Pure helpers of omarchy-ambient-vdirect: cover-crop viewport math, the
+// monotonic presentation clock across packet-level loops, integer frame
+// divisors, the H.264 decode-pool sizing, damage mapping, the per-surface
+// wl_buffer cache, and the presentation-path choice. No libva, libav or
+// Wayland here, so test/video-test.sh compiles it alone with -Werror.
+
+#include <limits.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef struct {
+    double x, y, w, h;
+} OmVdRect;
+
+typedef struct {
+    int x, y, w, h;
+} OmVdIRect;
+
+// ------------------------------------------------------------------ Cover crop
+
+// The part of a video_w x video_h picture (whose visible area starts at
+// off_x,off_y inside a possibly larger coded surface, e.g. 1920x1080 inside
+// 1920x1088) that fills a dest_w x dest_h output without distortion: the
+// centred crop with the output's aspect ratio (mpv's panscan=1.0).
+static inline OmVdRect om_vd_cover_crop(int off_x, int off_y, int video_w, int video_h,
+                                        int dest_w, int dest_h) {
+    OmVdRect r = { (double)off_x, (double)off_y, (double)video_w, (double)video_h };
+    if (video_w <= 0 || video_h <= 0 || dest_w <= 0 || dest_h <= 0) return r;
+    double va = (double)video_w / (double)video_h;
+    double da = (double)dest_w / (double)dest_h;
+    if (va > da) {
+        r.w = (double)video_h * da;
+        r.x = (double)off_x + ((double)video_w - r.w) / 2.0;
+    } else if (va < da) {
+        r.h = (double)video_w / da;
+        r.y = (double)off_y + ((double)video_h - r.h) / 2.0;
+    }
+    return r;
+}
+
+// A source rectangle in wl_fixed_t units (1/256 px) that never leaves the
+// buffer: wp_viewport.set_source raises out_of_buffer for a rectangle even
+// 1/256 px past its edge, so the origin is rounded down and the size is
+// clamped to what is left.
+static inline bool om_vd_rect_to_fixed(OmVdRect r, int buf_w, int buf_h, int32_t out[4]) {
+    if (buf_w <= 0 || buf_h <= 0) return false;
+    int64_t bw = (int64_t)buf_w * 256, bh = (int64_t)buf_h * 256;
+    int64_t x = (int64_t)floor(r.x * 256.0);
+    int64_t y = (int64_t)floor(r.y * 256.0);
+    int64_t w = (int64_t)floor(r.w * 256.0);
+    int64_t h = (int64_t)floor(r.h * 256.0);
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= bw || y >= bh) return false;
+    if (w > bw - x) w = bw - x;
+    if (h > bh - y) h = bh - y;
+    if (w < 256 || h < 256) return false;  // under a pixel: not a crop worth sending
+    if (x > INT32_MAX || y > INT32_MAX || w > INT32_MAX || h > INT32_MAX) return false;
+    out[0] = (int32_t)x;
+    out[1] = (int32_t)y;
+    out[2] = (int32_t)w;
+    out[3] = (int32_t)h;
+    return true;
+}
+
+// A rectangle in surface-local (logical) coordinates mapped to the buffer
+// pixels a viewport with source src and destination dest_w x dest_h samples,
+// for wl_surface.damage_buffer. Rounded outwards and clipped to src.
+static inline bool om_vd_map_damage(OmVdRect src, int dest_w, int dest_h, OmVdIRect in, OmVdIRect* out) {
+    if (dest_w <= 0 || dest_h <= 0 || in.w <= 0 || in.h <= 0 || src.w <= 0 || src.h <= 0) return false;
+    double sx = src.w / (double)dest_w, sy = src.h / (double)dest_h;
+    double x1 = src.x + (double)in.x * sx, y1 = src.y + (double)in.y * sy;
+    double x2 = src.x + (double)(in.x + in.w) * sx, y2 = src.y + (double)(in.y + in.h) * sy;
+    if (x1 < src.x) x1 = src.x;
+    if (y1 < src.y) y1 = src.y;
+    if (x2 > src.x + src.w) x2 = src.x + src.w;
+    if (y2 > src.y + src.h) y2 = src.y + src.h;
+    int ix1 = (int)floor(x1), iy1 = (int)floor(y1), ix2 = (int)ceil(x2), iy2 = (int)ceil(y2);
+    if (ix2 <= ix1 || iy2 <= iy1) return false;
+    *out = (OmVdIRect){ ix1, iy1, ix2 - ix1, iy2 - iy1 };
+    return true;
+}
+
+// Share of a w x h output the given (non-overlapping) visible rectangles cover.
+static inline double om_vd_visible_fraction(const OmVdIRect* rects, int count, int w, int h) {
+    if (w <= 0 || h <= 0) return 1.0;
+    double area = 0.0;
+    for (int i = 0; i < count; i++) {
+        int x1 = rects[i].x < 0 ? 0 : rects[i].x;
+        int y1 = rects[i].y < 0 ? 0 : rects[i].y;
+        int x2 = rects[i].x + rects[i].w > w ? w : rects[i].x + rects[i].w;
+        int y2 = rects[i].y + rects[i].h > h ? h : rects[i].y + rects[i].h;
+        if (x2 > x1 && y2 > y1) area += (double)(x2 - x1) * (double)(y2 - y1);
+    }
+    double f = area / ((double)w * (double)h);
+    return f > 1.0 ? 1.0 : f;
+}
+
+// ------------------------------------------------------------------ Presentation clock
+
+// Maps decoder timestamps to one monotonic presentation timeline across
+// packet-level loops: each pass through the file continues where the last
+// frame of the previous pass ended, so a seek back to 0 never freezes or
+// jumps the wall clock.
+typedef struct {
+    double offset;    // timeline position of this pass's first frame
+    double first;     // file timestamp of this pass's first frame
+    double last_end;  // timeline end of the latest frame (pts + duration)
+    bool have_first;
+    int passes;
+} OmVdLoopClock;
+
+static inline void om_vd_loop_init(OmVdLoopClock* c) {
+    memset(c, 0, sizeof(*c));
+}
+
+static inline double om_vd_loop_map(OmVdLoopClock* c, double pts, double dur) {
+    if (!c->have_first) {
+        c->first = pts;
+        c->have_first = true;
+    }
+    double p = c->offset + (pts - c->first);
+    if (p < c->offset) p = c->offset;  // a stray early timestamp never runs the clock backwards
+    if (dur <= 0.0 || !isfinite(dur)) dur = 0.0;
+    if (p + dur > c->last_end) c->last_end = p + dur;
+    return p;
+}
+
+// Called at the end of a pass, before seeking back to the start.
+static inline void om_vd_loop_wrap(OmVdLoopClock* c) {
+    c->offset = c->last_end;
+    c->have_first = false;
+    c->passes++;
+}
+
+// Integer frame divisor for an fps cap: 60 fps capped to 30 shows every 2nd
+// frame, 30 fps on the 20 fps battery cap every 2nd (15 even frames rather
+// than a juddering 3:2 pattern). 1 = every frame.
+static inline int om_vd_frame_divisor(double video_fps, int cap) {
+    if (cap <= 0 || video_fps <= 0.0 || !isfinite(video_fps)) return 1;
+    if (video_fps <= (double)cap + 0.5) return 1;
+    int k = (int)ceil(video_fps / (double)cap - 1e-6);
+    return k < 1 ? 1 : k;
+}
+
+// ------------------------------------------------------------------ H.264 decode pool
+
+// MaxDpbMbs of H.264 Table A-1 for a level_idc (9 = level 1b).
+static inline int om_vd_h264_max_dpb_mbs(int level_idc) {
+    switch (level_idc) {
+        case 9: case 10: return 396;
+        case 11: return 900;
+        case 12: case 13: case 20: return 2376;
+        case 21: return 4752;
+        case 22: case 30: return 8100;
+        case 31: return 18000;
+        case 32: return 20480;
+        case 40: case 41: return 32768;
+        case 42: return 34816;
+        case 50: return 110400;
+        case 51: case 52: return 184320;
+        case 60: case 61: case 62: return 696320;
+        default: return 0;
+    }
+}
+
+// Reference frames a conforming stream of that level and size can hold.
+static inline int om_vd_h264_dpb_frames(int level_idc, int w, int h) {
+    int max_mbs = om_vd_h264_max_dpb_mbs(level_idc);
+    if (max_mbs <= 0 || w <= 0 || h <= 0) return 0;
+    int mbs = ((w + 15) / 16) * ((h + 15) / 16);
+    int n = max_mbs / mbs;
+    if (n < 1) n = 1;
+    if (n > 16) n = 16;
+    return n;
+}
+
+// Right-sized VAAPI surface pool for H.264 up to 1080p at level <= 4.2: the
+// DPB, the surface being decoded, and `extra` for the frames the compositor
+// still shows. 0 = leave the library's default pool (17 + extra for H.264).
+static inline int om_vd_slim_pool_size(bool is_h264, int level_idc, int coded_w, int coded_h, int extra) {
+    if (!is_h264 || level_idc <= 0 || level_idc > 42) return 0;
+    if (coded_w <= 0 || coded_h <= 0 || coded_w > 1920 || coded_h > 1088) return 0;
+    int dpb = om_vd_h264_dpb_frames(level_idc, coded_w, coded_h);
+    if (dpb <= 0) return 0;
+    if (extra < 0) extra = 0;
+    return dpb + 1 + extra;
+}
+
+// ------------------------------------------------------------------ Decode pool by codec
+
+enum { OM_VD_CODEC_OTHER = 0, OM_VD_CODEC_H264 = 1, OM_VD_CODEC_HEVC = 2, OM_VD_CODEC_VP9 = 3 };
+
+// MaxDpbSize of HEVC A.4.2 for a general_level_idc (30 x the level) and a
+// picture of w x h luma samples.
+static inline int om_vd_hevc_dpb_frames(int level_idc, int w, int h) {
+    long max_luma_ps;
+    if (level_idc <= 0 || w <= 0 || h <= 0) return 0;
+    if (level_idc <= 30) max_luma_ps = 36864;
+    else if (level_idc <= 60) max_luma_ps = 122880;
+    else if (level_idc <= 63) max_luma_ps = 245760;
+    else if (level_idc <= 90) max_luma_ps = 552960;
+    else if (level_idc <= 93) max_luma_ps = 983040;
+    else if (level_idc <= 123) max_luma_ps = 2228224;
+    else if (level_idc <= 156) max_luma_ps = 8912896;
+    else max_luma_ps = 35651584;
+    long ps = (long)w * (long)h;
+    const int max_dpb_pic_buf = 6;
+    int n;
+    if (ps <= max_luma_ps >> 2) n = max_dpb_pic_buf * 4;
+    else if (ps <= max_luma_ps >> 1) n = max_dpb_pic_buf * 2;
+    else if (ps <= (3 * max_luma_ps) >> 2) n = (max_dpb_pic_buf * 4) / 3;
+    else n = max_dpb_pic_buf;
+    return n > 16 ? 16 : n;
+}
+
+// Right-sized VAAPI surface pool: the frames the stream can hold for
+// reference (`refs` when the decoder knows them, plus `reorder` frames
+// waiting for output; otherwise the level's DPB), the surface being
+// decoded, and `extra` for the frames the compositor or VideoProc still
+// reads. 0 = no better answer than the library's default pool.
+static inline int om_vd_pool_size(int codec, int level_idc, int refs, int reorder, int coded_w, int coded_h,
+                                  int extra) {
+    if (coded_w <= 0 || coded_h <= 0) return 0;
+    if (extra < 0) extra = 0;
+    if (reorder < 0) reorder = 0;
+    int dpb = 0;
+    switch (codec) {
+        case OM_VD_CODEC_H264: {
+            int level_dpb = om_vd_h264_dpb_frames(level_idc, coded_w, coded_h);
+            if (refs > 0) {
+                // No reorder depth in the SPS (no VUI bitstream restriction):
+                // one frame of margin for B-frames the decoder learns of late.
+                dpb = refs + (reorder > 0 ? reorder : 1);
+                if (level_dpb > 0 && dpb > level_dpb) dpb = level_dpb;
+            } else {
+                dpb = level_dpb;
+            }
+            break;
+        }
+        case OM_VD_CODEC_HEVC: {
+            int level_dpb = om_vd_hevc_dpb_frames(level_idc, coded_w, coded_h);
+            if (refs > 0) {
+                dpb = refs + reorder;
+                if (level_dpb > 0 && dpb > level_dpb) dpb = level_dpb;
+            } else {
+                dpb = level_dpb;
+            }
+            break;
+        }
+        case OM_VD_CODEC_VP9: dpb = 8; break;  // VP9 keeps eight reference slots
+        default: return 0;
+    }
+    if (dpb <= 0) return 0;
+    if (dpb > 16) dpb = 16;
+    return dpb + 1 + extra;
+}
+
+// ------------------------------------------------------------------ VAAPI driver choice
+
+// Intel Gen6/Gen7/Gen7.5 (Sandy Bridge, Ivy Bridge, Haswell, Bay Trail's
+// 0x0f.. aside) run on the legacy i965 VAAPI driver only: libva trying
+// iHD first loads iHD_drv_video.so and libstdc++ for nothing and keeps them
+// mapped. True for the PCI device IDs where i965 should be named up front.
+static inline bool om_vd_intel_prefers_i965(unsigned vendor, unsigned device) {
+    if (vendor != 0x8086) return false;
+    return (device >= 0x0100 && device <= 0x01ff) || (device >= 0x0400 && device <= 0x04ff) ||
+           (device >= 0x0a00 && device <= 0x0dff);
+}
+
+// A machine with this little memory plays with the smaller surface margin.
+static inline bool om_vd_low_ram(long mem_total_mib, long threshold_mib) {
+    return mem_total_mib > 0 && mem_total_mib <= threshold_mib;
+}
+
+// ------------------------------------------------------------------ wl_buffer cache
+
+// One wl_buffer per exported surface, created once and reused every time the
+// decoder hands that surface back. `frame` is the reference that keeps the
+// surface out of the decoder's pool while the compositor may still sample it.
+#define OM_VD_CACHE_MAX 64
+
+typedef struct {
+    uint32_t key;
+    void* buffer;
+    void* frame;
+    bool used;
+    bool busy;
+    double busy_since;
+} OmVdCacheEntry;
+
+typedef struct {
+    OmVdCacheEntry e[OM_VD_CACHE_MAX];
+    int count;
+} OmVdCache;
+
+static inline OmVdCacheEntry* om_vd_cache_find(OmVdCache* c, uint32_t key) {
+    for (int i = 0; i < c->count; i++) {
+        if (c->e[i].used && c->e[i].key == key) return &c->e[i];
+    }
+    return NULL;
+}
+
+static inline OmVdCacheEntry* om_vd_cache_find_buffer(OmVdCache* c, const void* buffer) {
+    if (!buffer) return NULL;
+    for (int i = 0; i < c->count; i++) {
+        if (c->e[i].used && c->e[i].buffer == buffer) return &c->e[i];
+    }
+    return NULL;
+}
+
+static inline OmVdCacheEntry* om_vd_cache_add(OmVdCache* c, uint32_t key, void* buffer) {
+    if (om_vd_cache_find(c, key)) return NULL;
+    for (int i = 0; i < c->count; i++) {
+        if (!c->e[i].used) {
+            c->e[i] = (OmVdCacheEntry){ .key = key, .buffer = buffer, .used = true };
+            return &c->e[i];
+        }
+    }
+    if (c->count >= OM_VD_CACHE_MAX) return NULL;
+    c->e[c->count] = (OmVdCacheEntry){ .key = key, .buffer = buffer, .used = true };
+    return &c->e[c->count++];
+}
+
+static inline int om_vd_cache_held(const OmVdCache* c) {
+    int n = 0;
+    for (int i = 0; i < c->count; i++) {
+        if (c->e[i].used && c->e[i].frame) n++;
+    }
+    return n;
+}
+
+// Entries the compositor has held past `timeout` seconds (an output that went
+// dark or unmapped and never released them), except the one still on screen.
+// Returns how many it found; each is passed to drop() to let its frame go.
+static inline int om_vd_cache_expire(OmVdCache* c, double now, double timeout, const void* keep_buffer,
+                                     void (*drop)(OmVdCacheEntry*, void*), void* ud) {
+    int n = 0;
+    for (int i = 0; i < c->count; i++) {
+        OmVdCacheEntry* e = &c->e[i];
+        if (!e->used || !e->busy || e->buffer == keep_buffer) continue;
+        if (now - e->busy_since < timeout) continue;
+        if (drop) drop(e, ud);
+        e->busy = false;
+        n++;
+    }
+    return n;
+}
+
+// ------------------------------------------------------------------ Path choice
+
+enum { OM_VD_REQ_AUTO = 0, OM_VD_REQ_NV12 = 1, OM_VD_REQ_VPP = 2 };
+enum { OM_VD_PATH_NONE = 0, OM_VD_PATH_NV12 = 1, OM_VD_PATH_VPP = 2 };
+
+static inline int om_vd_parse_backend(const char* s) {
+    if (!s || !*s || strcmp(s, "auto") == 0) return OM_VD_REQ_AUTO;
+    if (strcmp(s, "nv12") == 0 || strcmp(s, "vaapi-nv12") == 0) return OM_VD_REQ_NV12;
+    if (strcmp(s, "vpp") == 0 || strcmp(s, "vaapi-vpp") == 0) return OM_VD_REQ_VPP;
+    return -1;
+}
+
+// nv12_ext: the compositor plugin samples NV12 dmabufs on layer surfaces;
+// compositor_nv12: linux-dmabuf advertises NV12 at all; vpp_ok: the driver has
+// VideoProc and its BGRX surfaces export and import.
+static inline int om_vd_choose_path(int req, bool nv12_ext, bool compositor_nv12, bool vpp_ok) {
+    switch (req) {
+        case OM_VD_REQ_NV12: return compositor_nv12 ? OM_VD_PATH_NV12 : OM_VD_PATH_NONE;
+        case OM_VD_REQ_VPP: return vpp_ok ? OM_VD_PATH_VPP : OM_VD_PATH_NONE;
+        default:
+            if (nv12_ext && compositor_nv12) return OM_VD_PATH_NV12;
+            if (vpp_ok) return OM_VD_PATH_VPP;
+            return OM_VD_PATH_NONE;
+    }
+}
+
+static inline const char* om_vd_path_name(int path) {
+    return path == OM_VD_PATH_NV12 ? "vaapi-nv12" : path == OM_VD_PATH_VPP ? "vaapi-vpp" : "none";
+}
+
+// True when a `hyprctl ambient caps` reply carries key=1 (or "key":1 / true)
+// as a whole token: "nv12_ext=1 rects=1" or {"nv12_ext":1}.
+static inline bool om_vd_caps_flag(const char* reply, const char* key) {
+    if (!reply || !key || !*key) return false;
+    size_t kl = strlen(key);
+    for (const char* p = strstr(reply, key); p; p = strstr(p + 1, key)) {
+        bool start_ok = p == reply || !(p[-1] == '_' || (p[-1] >= 'a' && p[-1] <= 'z') ||
+                                        (p[-1] >= 'A' && p[-1] <= 'Z') || (p[-1] >= '0' && p[-1] <= '9'));
+        if (!start_ok) continue;
+        const char* q = p + kl;
+        if (*q == '"') q++;
+        while (*q == ' ') q++;
+        if (*q != '=' && *q != ':') continue;
+        q++;
+        while (*q == ' ') q++;
+        if (*q == '1' && !(q[1] >= '0' && q[1] <= '9')) return true;
+        if (strncmp(q, "true", 4) == 0 || strncmp(q, "yes", 3) == 0) return true;
+    }
+    return false;
+}
+
+#endif // OMARCHY_AMBIENT_VDIRECT_UTIL_H

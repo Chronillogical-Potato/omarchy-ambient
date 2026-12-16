@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+shopt -s extglob
 
 media=${1:-${OMARCHY_AMBIENT_CHOICE:-}}
 [[ -n $media ]] || { echo "video source requires a media file path" >&2; exit 1; }
@@ -24,7 +25,54 @@ find_video_bin() {
   return 1
 }
 
-bin=$(find_video_bin) || { echo "omarchy-ambient-video is not installed" >&2; exit 1; }
+# omarchy-ambient-vdirect, the zero-GL engine (VAAPI surfaces straight to the
+# compositor, no libmpv or EGL in the process). It execs omarchy-ambient-video
+# by itself before its first frame whenever it cannot play the file (sound,
+# a codec or driver without VAAPI, a compositor that imports neither path).
+# An explicit OMARCHY_AMBIENT_VIDEO_BIN pins that engine unless
+# OMARCHY_AMBIENT_VDIRECT_BIN is set too.
+find_vdirect_bin() {
+  if [[ -n ${OMARCHY_AMBIENT_VDIRECT_BIN+x} ]]; then
+    [[ -n $OMARCHY_AMBIENT_VDIRECT_BIN && -x $OMARCHY_AMBIENT_VDIRECT_BIN ]] && echo "$OMARCHY_AMBIENT_VDIRECT_BIN" && return 0
+    return 1
+  fi
+  [[ -z ${OMARCHY_AMBIENT_VIDEO_BIN:-} ]] || return 1
+  local c
+  for c in \
+    "$root/build/omarchy-ambient-vdirect" \
+    "$root/lib/omarchy-ambient/video/omarchy-ambient-vdirect" \
+    "$HOME/.local/lib/omarchy-ambient/video/omarchy-ambient-vdirect" \
+    /usr/lib/omarchy-ambient/video/omarchy-ambient-vdirect; do
+    [[ -x $c ]] && echo "$c" && return 0
+  done
+  return 1
+}
+
+# A binary missing a shared library dies in the loader, before its own
+# hand-over to omarchy-ambient-video could run.
+vdirect_loads() {
+  "$1" --help >/dev/null 2>&1
+}
+
+# OMARCHY_AMBIENT_VIDEO_BACKEND: auto (default) | vdirect | mpv
+backend=${OMARCHY_AMBIENT_VIDEO_BACKEND:-auto}
+mpv_bin=$(find_video_bin || true)
+direct_bin=
+if [[ $backend != mpv && ${OMARCHY_AMBIENT_PLACEMENT:-background} != screensaver ]]; then
+  direct_bin=$(find_vdirect_bin || true)
+  [[ -z $direct_bin ]] || vdirect_loads "$direct_bin" || direct_bin=
+fi
+[[ $backend != vdirect || -n $direct_bin ]] || echo "omarchy-ambient-vdirect is not installed; using omarchy-ambient-video" >&2
+
+if [[ -n $direct_bin ]]; then
+  bin=$direct_bin
+  [[ -z $mpv_bin ]] || export OMARCHY_AMBIENT_VDIRECT_FALLBACK=$mpv_bin
+elif [[ -n $mpv_bin ]]; then
+  bin=$mpv_bin
+else
+  echo "omarchy-ambient-video is not installed" >&2
+  exit 1
+fi
 
 args=(
   --namespace "${OMARCHY_AMBIENT_NAMESPACE:-omarchy-ambient-video}"
@@ -46,6 +94,10 @@ fi
 
 if [[ ${OMARCHY_AMBIENT_PLACEMENT:-background} == screensaver ]]; then
   args+=(--screensaver --mute)
+elif audio=${OMARCHY_AMBIENT_SETTING_AUDIO:-off} && [[ ${audio,,} != @(on|true|1) ]]; then
+  # A wallpaper is silent unless its source asks for sound (audio=on): a
+  # clip that carries an audio track still plays in vdirect, not libmpv.
+  args+=(--mute)
 fi
 
 if [[ -n ${OMARCHY_AMBIENT_SETTING_FPS:-} ]]; then

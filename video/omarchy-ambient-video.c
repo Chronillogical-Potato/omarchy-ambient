@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "drm_dpms.h"
+#include "source_res.h"
 #include "still_decode.h"
 #include "transcode.h"
 
@@ -11,6 +12,7 @@
 #include <epoxy/gl.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <libavutil/avstring.h>
 #include <mpv/client.h>
 #include <mpv/render.h>
 #include <mpv/render_gl.h>
@@ -98,8 +100,12 @@ typedef struct VideoOutput {
     bool configured;
     bool closed;
     int logical_w, logical_h;
-    int buf_w, buf_h;
+    int buf_w, buf_h;      // the swapchain: physical size, or less (source_res.h)
+    int phys_w, phys_h;    // the output's physical pixels
     uint32_t scale_120;
+    int applied_buffer_scale;
+    bool vp_dest_set;
+    int vp_dest_w, vp_dest_h;
 
     bool frame_pending;
     bool need_redraw;
@@ -175,6 +181,7 @@ typedef struct App {
     bool keep_open_eof;
     bool muted;
     bool allow_4k;
+    bool source_res;       // size swapchains to the video (OMARCHY_AMBIENT_SOURCE_RES=0: off)
     int fade_ms;
     int to_fade_ms;
     int user_fps;
@@ -210,14 +217,17 @@ typedef struct App {
     bool has_surfaceless;
     PFNEGLSWAPBUFFERSWITHDAMAGE_FN swap_damage_fn;
 
-    // Blit & Preview Mask shaders
+    // Blit & Preview Mask shaders, compiled the first time a still or the
+    // preview's mask is drawn: pure video playback never needs them.
     GLuint blit_prog;
+    bool blit_prog_failed;
     GLint blit_u_tex;
     GLint blit_u_alpha;
     GLint blit_u_uv_offset;
     GLint blit_u_uv_scale;
 
     GLuint mask_prog;
+    bool mask_prog_failed;
     GLint mask_u_viewport_px;
     GLint mask_u_skew_px;
     GLint mask_u_inset_px;
@@ -240,6 +250,10 @@ typedef struct App {
     int mpv_video_h;
     int mpv_edl_copies;
     double mpv_copy_length;
+    // The loop length of the media itself, measured by the startup probe so
+    // the file is not opened again just for it (GIFs play a transcoded MP4).
+    bool loop_len_probed;
+    double probed_loop_len;
     char mpv_hwdec_current[64];
     char mpv_error[256];
 
@@ -410,10 +424,63 @@ static bool is_static_image_demuxer(const char* fmt_name) {
     return false;
 }
 
-static bool probe_media_container(const char* path, int* out_w, int* out_h, bool* out_is_gif) {
+// How long one copy of a seamless EDL loop is: the media's duration, but only
+// for a silent video whose first frame is at 0 (anything else loops through
+// loop-file instead). 0.0 when it does not qualify. Reads up to 32 packets.
+static double edl_loop_length_from_ctx(AVFormatContext* fmt) {
+    int video_idx = -1;
+    bool has_audio = false;
+    double length = -1.0;
+
+    for (unsigned int i = 0; i < fmt->nb_streams; i++) {
+        AVStream* st = fmt->streams[i];
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            has_audio = true;
+        } else if (video_idx < 0 && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+                   !(st->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+            video_idx = (int)i;
+        }
+        if (st->duration != AV_NOPTS_VALUE && st->duration > 0) {
+            double d = (double)st->duration * av_q2d(st->time_base);
+            if (d > length) length = d;
+        }
+    }
+    if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
+        length = (double)fmt->duration / (double)AV_TIME_BASE;
+    }
+
+    int64_t first_pts = AV_NOPTS_VALUE;
+    AVPacket* pkt = has_audio ? NULL : av_packet_alloc();
+    for (int i = 0, seen = 0;
+         pkt && video_idx >= 0 && seen < 8 && i < 32 && av_read_frame(fmt, pkt) >= 0;
+         i++) {
+        if (pkt->stream_index == video_idx && pkt->pts != AV_NOPTS_VALUE) {
+            int64_t t = av_rescale_q(pkt->pts, fmt->streams[video_idx]->time_base, AV_TIME_BASE_Q);
+            if (first_pts == AV_NOPTS_VALUE || t < first_pts) first_pts = t;
+            seen++;
+        }
+        av_packet_unref(pkt);
+    }
+    if (pkt) av_packet_free(&pkt);
+
+    if (has_audio || first_pts == AV_NOPTS_VALUE ||
+        llabs(first_pts) > (AV_TIME_BASE / 1000) || length <= 0.0) {
+        return 0.0;
+    }
+    return length;
+}
+
+// The containers a seamless EDL loop is built for.
+static const char* const EDL_LOOP_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm";
+
+// out_loop_len (optional): the EDL loop length of the same file, measured in
+// the same open, so playback start does not open the file again for it.
+static bool probe_media_container(const char* path, int* out_w, int* out_h, bool* out_is_gif,
+                                  double* out_loop_len) {
     if (out_w) *out_w = 0;
     if (out_h) *out_h = 0;
     if (out_is_gif) *out_is_gif = false;
+    if (out_loop_len) *out_loop_len = 0.0;
 
     if (!path || !*path) return false;
     struct stat st;
@@ -496,6 +563,9 @@ static bool probe_media_container(const char* path, int* out_w, int* out_h, bool
 
     if (out_w) *out_w = par->width;
     if (out_h) *out_h = par->height;
+    if (out_loop_len && av_match_list(ifmt, EDL_LOOP_FORMATS, ',')) {
+        *out_loop_len = edl_loop_length_from_ctx(fmt);
+    }
     avformat_close_input(&fmt);
     return true;
 }
@@ -897,7 +967,7 @@ static void hypr_handle_event_line(App* app, const char* line) {
         for (VideoOutput* out = app->outputs; out; out = out->next) {
             out->last_dpms_check = 0.0;
             bool was_off = out->dpms_off;
-            out->dpms_off = om_drm_output_is_dpms_off(out->name);
+            out->dpms_off = om_drm_output_is_dpms_off_force(out->name);
             if (was_off && !out->dpms_off) {
                 if (out->full_init_frames < 4) out->full_init_frames = 4;
                 out->need_redraw = true;
@@ -1034,23 +1104,67 @@ static void output_attach_egl_if_ready(VideoOutput* out) {
     }
 }
 
+// The output's physical pixels: what a full-resolution buffer would be.
+static void output_physical_size(const VideoOutput* out, int* pw, int* ph) {
+    int w, h;
+    if (out->frac_scale && out->viewport && out->scale_120 > 0) {
+        w = (int)(((int64_t)out->logical_w * (int64_t)out->scale_120 + 60) / 120);
+        h = (int)(((int64_t)out->logical_h * (int64_t)out->scale_120 + 60) / 120);
+    } else {
+        int s = out->int_scale > 0 ? out->int_scale : 1;
+        w = out->logical_w * s;
+        h = out->logical_h * s;
+    }
+    *pw = w < 1 ? 1 : w;
+    *ph = h < 1 ? 1 : h;
+}
+
+// The swapchain size: the physical size, or the video's own (source_res.h)
+// while only video shows. A still (from/to fades, a held poster) is drawn at
+// full resolution, and so is the preview, whose mask needs every pixel.
+static void output_desired_buffer_size(const VideoOutput* out, int pw, int ph, int* bw, int* bh) {
+    const App* app = out->app;
+    *bw = pw;
+    *bh = ph;
+    if (!out->viewport || !app->source_res || app->is_preview || app->poster_only_mode ||
+        app->still_mode != STILL_MODE_NONE || app->active_still.tex) {
+        return;
+    }
+    om_source_res_buffer_size(pw, ph, app->mpv_video_w, app->mpv_video_h, bw, bh);
+}
+
 static void output_update_geometry(VideoOutput* out) {
     if (out->logical_w <= 0 || out->logical_h <= 0 || !out->surface) return;
 
-    int new_bw, new_bh;
-    if (out->frac_scale && out->viewport && out->scale_120 > 0) {
-        new_bw = (int)(((int64_t)out->logical_w * (int64_t)out->scale_120 + 60) / 120);
-        new_bh = (int)(((int64_t)out->logical_h * (int64_t)out->scale_120 + 60) / 120);
-        wp_viewport_set_destination(out->viewport, out->logical_w, out->logical_h);
-        wl_surface_set_buffer_scale(out->surface, 1);
+    int pw, ph;
+    output_physical_size(out, &pw, &ph);
+    out->phys_w = pw;
+    out->phys_h = ph;
+
+    // With a viewport the buffer is scaled to the logical size by the
+    // compositor, whatever its size: fractional scales and source-resolution
+    // swapchains alike. Without one, integer buffer scales only.
+    if (out->viewport) {
+        if (!out->vp_dest_set || out->vp_dest_w != out->logical_w || out->vp_dest_h != out->logical_h) {
+            wp_viewport_set_destination(out->viewport, out->logical_w, out->logical_h);
+            out->vp_dest_set = true;
+            out->vp_dest_w = out->logical_w;
+            out->vp_dest_h = out->logical_h;
+        }
+        if (out->applied_buffer_scale != 1) {
+            wl_surface_set_buffer_scale(out->surface, 1);
+            out->applied_buffer_scale = 1;
+        }
     } else {
         int s = out->int_scale > 0 ? out->int_scale : 1;
-        new_bw = out->logical_w * s;
-        new_bh = out->logical_h * s;
-        wl_surface_set_buffer_scale(out->surface, s);
+        if (out->applied_buffer_scale != s) {
+            wl_surface_set_buffer_scale(out->surface, s);
+            out->applied_buffer_scale = s;
+        }
     }
-    if (new_bw < 1) new_bw = 1;
-    if (new_bh < 1) new_bh = 1;
+
+    int new_bw, new_bh;
+    output_desired_buffer_size(out, pw, ph, &new_bw, &new_bh);
 
     if (new_bw != out->buf_w || new_bh != out->buf_h) {
         out->buf_w = new_bw;
@@ -1064,6 +1178,15 @@ static void output_update_geometry(VideoOutput* out) {
         out->need_redraw = true;
     }
     output_attach_egl_if_ready(out);
+}
+
+// Called before each frame: a swapchain follows the video's size and the
+// still modes without any Wayland request while nothing changes.
+static void output_refresh_buffer_policy(VideoOutput* out) {
+    if (!out->viewport || out->phys_w <= 0 || out->phys_h <= 0) return;
+    int bw, bh;
+    output_desired_buffer_size(out, out->phys_w, out->phys_h, &bw, &bh);
+    if (bw != out->buf_w || bh != out->buf_h) output_update_geometry(out);
 }
 
 static void frac_preferred_scale(void* data, struct wp_fractional_scale_v1* fs, uint32_t scale) {
@@ -1137,6 +1260,10 @@ static void output_create_layer_surface(App* app, VideoOutput* out) {
         if (out->frac_scale) {
             wp_fractional_scale_v1_add_listener(out->frac_scale, &frac_listener, out);
         }
+    }
+    // Also without fractional scaling: a source-resolution swapchain is
+    // scaled to the output by the viewport.
+    if (app->viewporter) {
         out->viewport = wp_viewporter_get_viewport(app->viewporter, out->surface);
     }
 
@@ -1257,7 +1384,7 @@ static void output_name_cb(void* data, struct wl_output* wlo, const char* name) 
     VideoOutput* out = (VideoOutput*)data;
     snprintf(out->name, sizeof(out->name), "%s", name ? name : "");
     out->last_dpms_check = 0.0;
-    out->dpms_off = om_drm_output_is_dpms_off(out->name);
+    out->dpms_off = om_drm_output_is_dpms_off_force(out->name);
 }
 
 static void output_desc_cb(void* data, struct wl_output* wlo, const char* desc) {
@@ -1411,11 +1538,15 @@ static const struct wl_registry_listener registry_listener = {
     .global_remove = registry_global_remove,
 };
 
+// The largest physical output: the size a still is decoded to and a snapshot
+// is taken at, whatever smaller swapchain a video plays in.
 static void outputs_max_buffer_size(const App* app, int* out_w, int* out_h) {
     int mw = 0, mh = 0;
     for (const VideoOutput* o = app->outputs; o; o = o->next) {
-        if (o->buf_w > mw) mw = o->buf_w;
-        if (o->buf_h > mh) mh = o->buf_h;
+        int w = o->phys_w > 0 ? o->phys_w : o->buf_w;
+        int h = o->phys_h > 0 ? o->phys_h : o->buf_h;
+        if (w > mw) mw = w;
+        if (h > mh) mh = h;
     }
     if (mw <= 0) mw = 1920;
     if (mh <= 0) mh = 1080;
@@ -1530,20 +1661,39 @@ static bool try_create_egl_context(App* app, bool gles) {
     if (!eglBindAPI(gles ? EGL_OPENGL_ES_API : EGL_OPENGL_API)) {
         return false;
     }
+    // A background covers its output: an opaque XRGB8888 surface spares the
+    // compositor blending it over what is beneath. Only the preview, with its
+    // slanted mask, needs alpha.
+    const EGLint want_alpha = app->is_preview ? 8 : 0;
     const EGLint cfg_attrs[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, gles ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_BIT,
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
         EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 8,
+        EGL_ALPHA_SIZE, want_alpha,
         EGL_DEPTH_SIZE, 0,
         EGL_STENCIL_SIZE, 0,
         EGL_NONE
     };
+    EGLConfig cfgs[64];
     EGLint ncfg = 0;
-    if (!eglChooseConfig(app->egl_dpy, cfg_attrs, &app->egl_cfg, 1, &ncfg) || ncfg < 1) {
+    if (!eglChooseConfig(app->egl_dpy, cfg_attrs, cfgs, 64, &ncfg) || ncfg < 1) {
         return false;
+    }
+    // EGL sorts deeper configs first and treats ALPHA_SIZE 0 as "at least 0":
+    // pick an exact 8-bit RGB one with (or without) alpha, else the first.
+    app->egl_cfg = cfgs[0];
+    for (EGLint i = 0; i < ncfg; i++) {
+        EGLint r = 0, g = 0, b = 0, a = 0;
+        eglGetConfigAttrib(app->egl_dpy, cfgs[i], EGL_RED_SIZE, &r);
+        eglGetConfigAttrib(app->egl_dpy, cfgs[i], EGL_GREEN_SIZE, &g);
+        eglGetConfigAttrib(app->egl_dpy, cfgs[i], EGL_BLUE_SIZE, &b);
+        eglGetConfigAttrib(app->egl_dpy, cfgs[i], EGL_ALPHA_SIZE, &a);
+        if (r == 8 && g == 8 && b == 8 && a == want_alpha) {
+            app->egl_cfg = cfgs[i];
+            break;
+        }
     }
 
     static const EGLint gl_vers[][2] = {
@@ -1588,6 +1738,20 @@ static bool egl_make_surfaceless_current(App* app) {
         }
     }
     return false;
+}
+
+// For GL work that targets an FBO, a texture or no framebuffer at all (mpv's
+// render-context update, texture uploads, snapshots): the context being
+// current is enough, with whichever of our surfaces is bound. Unbinding the
+// output's surface for it and binding it again to draw cost a driver flush
+// and two eglMakeCurrent calls every frame; with one output now none.
+// output_destroy() unbinds a surface before destroying it, so a bound
+// current_surf is always one of ours.
+static bool egl_ensure_current(App* app) {
+    if (app->egl_ctx != EGL_NO_CONTEXT && eglGetCurrentContext() == app->egl_ctx) {
+        return true;
+    }
+    return egl_make_surfaceless_current(app);
 }
 
 static bool egl_prepare_output(App* app, VideoOutput* out) {
@@ -1680,18 +1844,9 @@ static bool init_egl_and_shaders(App* app) {
         }
     }
 
-    app->blit_prog = link_quad_program(app->is_gles, BLIT_FS_BODY);
-    if (!app->blit_prog) return false;
-    app->blit_u_tex       = glGetUniformLocation(app->blit_prog, "u_tex");
-    app->blit_u_alpha     = glGetUniformLocation(app->blit_prog, "u_alpha");
-    app->blit_u_uv_offset = glGetUniformLocation(app->blit_prog, "u_uv_offset");
-    app->blit_u_uv_scale  = glGetUniformLocation(app->blit_prog, "u_uv_scale");
-
-    app->mask_prog = link_quad_program(app->is_gles, MASK_FS_BODY);
-    if (!app->mask_prog) return false;
-    app->mask_u_viewport_px = glGetUniformLocation(app->mask_prog, "u_viewport_px");
-    app->mask_u_skew_px     = glGetUniformLocation(app->mask_prog, "u_skew_px");
-    app->mask_u_inset_px    = glGetUniformLocation(app->mask_prog, "u_inset_px");
+    // The blit and preview-mask programs are compiled when first needed
+    // (ensure_blit_prog, ensure_mask_prog): plain video playback keeps the
+    // driver's shader compiler heap out of its memory.
 
     // Image row 0 is top row (v=0 -> y=+1)
     static const float quad_verts[] = {
@@ -1713,10 +1868,40 @@ static bool init_egl_and_shaders(App* app) {
     return true;
 }
 
+// Both need the context current.
+static bool ensure_blit_prog(App* app) {
+    if (app->blit_prog) return true;
+    if (app->blit_prog_failed) return false;
+    app->blit_prog = link_quad_program(app->is_gles, BLIT_FS_BODY);
+    if (!app->blit_prog) {
+        app->blit_prog_failed = true;
+        return false;
+    }
+    app->blit_u_tex       = glGetUniformLocation(app->blit_prog, "u_tex");
+    app->blit_u_alpha     = glGetUniformLocation(app->blit_prog, "u_alpha");
+    app->blit_u_uv_offset = glGetUniformLocation(app->blit_prog, "u_uv_offset");
+    app->blit_u_uv_scale  = glGetUniformLocation(app->blit_prog, "u_uv_scale");
+    return true;
+}
+
+static bool ensure_mask_prog(App* app) {
+    if (app->mask_prog) return true;
+    if (app->mask_prog_failed) return false;
+    app->mask_prog = link_quad_program(app->is_gles, MASK_FS_BODY);
+    if (!app->mask_prog) {
+        app->mask_prog_failed = true;
+        return false;
+    }
+    app->mask_u_viewport_px = glGetUniformLocation(app->mask_prog, "u_viewport_px");
+    app->mask_u_skew_px     = glGetUniformLocation(app->mask_prog, "u_skew_px");
+    app->mask_u_inset_px    = glGetUniformLocation(app->mask_prog, "u_inset_px");
+    return true;
+}
+
 static void gpu_still_free(App* app, GpuStill* gs) {
     if (!gs) return;
     if (gs->tex) {
-        if (egl_make_surfaceless_current(app)) {
+        if (egl_ensure_current(app)) {
             glDeleteTextures(1, &gs->tex);
         }
     }
@@ -1725,7 +1910,9 @@ static void gpu_still_free(App* app, GpuStill* gs) {
 
 static bool gpu_still_upload(App* app, OmStillImage* img, GpuStill* out_gs) {
     if (!app || !img || !img->rgba || img->width <= 0 || img->height <= 0 || !out_gs) return false;
-    if (!egl_make_surfaceless_current(app)) return false;
+    if (!egl_ensure_current(app)) return false;
+    // Compiled here, between frames, rather than in the middle of one.
+    if (!ensure_blit_prog(app)) return false;
 
     om_still_premultiply_rgba(img);
 
@@ -1769,6 +1956,7 @@ static bool gpu_still_upload(App* app, OmStillImage* img, GpuStill* out_gs) {
 static void draw_still_quad(App* app, const GpuStill* gs, int dst_w, int dst_h,
                             float alpha, bool blend_over_existing) {
     if (!gs || !gs->tex || dst_w <= 0 || dst_h <= 0 || alpha <= 0.0f) return;
+    if (!ensure_blit_prog(app)) return;
 
     float scale_u = 1.0f, scale_v = 1.0f;
     if (gs->w > 0 && gs->h > 0) {
@@ -1819,7 +2007,8 @@ static void draw_still_quad(App* app, const GpuStill* gs, int dst_w, int dst_h,
 }
 
 static void draw_preview_clip_mask(App* app, const VideoOutput* out, bool dst_is_opaque) {
-    if (!app->is_preview || !app->mask_prog || out->buf_w <= 0 || out->buf_h <= 0) return;
+    if (!app->is_preview || out->buf_w <= 0 || out->buf_h <= 0) return;
+    if (!ensure_mask_prog(app)) return;
 
     float scale_f = out->logical_w > 0 ? (float)out->buf_w / (float)out->logical_w : 1.0f;
     glDisable(GL_SCISSOR_TEST);
@@ -1970,6 +2159,9 @@ static void async_still_reap_if_done(App* app) {
     close(job->done_fd[1]);
     om_still_image_free(&job->img);
     free(job);
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
 }
 
 // ------------------------------------------------------------------ libmpv Setup & Seamless EDL
@@ -2071,54 +2263,15 @@ static void mpv_apply_extra_env_options(mpv_handle* h) {
 static double probe_edl_loop_length(const char* path) {
     AVFormatContext* fmt = NULL;
     AVDictionary* opts = NULL;
-    av_dict_set(&opts, "format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm", 0);
+    av_dict_set(&opts, "format_whitelist", EDL_LOOP_FORMATS, 0);
     av_dict_set(&opts, "protocol_whitelist", "file", 0);
     if (avformat_open_input(&fmt, path, NULL, &opts) < 0) {
         av_dict_free(&opts);
         return 0.0;
     }
     av_dict_free(&opts);
-
-    int video_idx = -1;
-    bool has_audio = false;
-    double length = -1.0;
-
-    for (unsigned int i = 0; i < fmt->nb_streams; i++) {
-        AVStream* st = fmt->streams[i];
-        if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-            has_audio = true;
-        } else if (video_idx < 0 && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
-                   !(st->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
-            video_idx = (int)i;
-        }
-        if (st->duration != AV_NOPTS_VALUE && st->duration > 0) {
-            double d = (double)st->duration * av_q2d(st->time_base);
-            if (d > length) length = d;
-        }
-    }
-    if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
-        length = (double)fmt->duration / (double)AV_TIME_BASE;
-    }
-
-    int64_t first_pts = AV_NOPTS_VALUE;
-    AVPacket* pkt = has_audio ? NULL : av_packet_alloc();
-    for (int i = 0, seen = 0;
-         pkt && video_idx >= 0 && seen < 8 && i < 32 && av_read_frame(fmt, pkt) >= 0;
-         i++) {
-        if (pkt->stream_index == video_idx && pkt->pts != AV_NOPTS_VALUE) {
-            int64_t t = av_rescale_q(pkt->pts, fmt->streams[video_idx]->time_base, AV_TIME_BASE_Q);
-            if (first_pts == AV_NOPTS_VALUE || t < first_pts) first_pts = t;
-            seen++;
-        }
-        av_packet_unref(pkt);
-    }
-    if (pkt) av_packet_free(&pkt);
+    double length = edl_loop_length_from_ctx(fmt);
     avformat_close_input(&fmt);
-
-    if (has_audio || first_pts == AV_NOPTS_VALUE ||
-        llabs(first_pts) > (AV_TIME_BASE / 1000) || length <= 0.0) {
-        return 0.0;
-    }
     return length;
 }
 
@@ -2208,14 +2361,10 @@ static bool init_mpv_engine(App* app) {
     mpv_set_opt(app->mpv, "keep-open", "yes");
     mpv_set_opt(app->mpv, "video-sync", "audio");
 
-    // Low-RAM (<= 2560 MiB MemTotal) vs standard demuxer & hwdec frame budget
-    if (app->low_ram) {
-        mpv_set_opt(app->mpv, "demuxer-max-bytes", "8MiB");
-        mpv_set_opt(app->mpv, "hwdec-extra-frames", "1");
-    } else {
-        mpv_set_opt(app->mpv, "demuxer-max-bytes", "32MiB");
-        mpv_set_opt(app->mpv, "hwdec-extra-frames", "3");
-    }
+    // Low-RAM (<= 2560 MiB MemTotal) vs standard hwdec frame budget. A local
+    // file needs little demuxer cache: 8 MiB holds over a second of 4K.
+    mpv_set_opt(app->mpv, "demuxer-max-bytes", "8MiB");
+    mpv_set_opt(app->mpv, "hwdec-extra-frames", app->low_ram ? "1" : "2");
     mpv_set_opt(app->mpv, "demuxer-max-back-bytes", "0");
     mpv_set_opt(app->mpv, "demuxer-readahead-secs", "1");
 
@@ -2269,7 +2418,8 @@ static bool init_mpv_engine(App* app) {
     int copies = 1;
     double copy_len = 0.0;
     if (!app->once) {
-        copy_len = probe_edl_loop_length(app->play_media_path);
+        copy_len = app->loop_len_probed ? app->probed_loop_len
+                                        : probe_edl_loop_length(app->play_media_path);
         if (copy_len > 0.0) {
             edl = build_loop_edl(app->play_media_path, &copies);
         }
@@ -2401,7 +2551,7 @@ static bool mpv_drain_events_and_updates(App* app) {
     }
 
     if (!app->mpv_gl) return false;
-    if (!egl_make_surfaceless_current(app)) return false;
+    if (!egl_ensure_current(app)) return false;
 
     uint64_t flags = mpv_render_context_update(app->mpv_gl);
     bool new_frame = (flags & MPV_RENDER_UPDATE_FRAME) != 0;
@@ -2603,7 +2753,8 @@ static void render_pending_outputs(App* app, double now) {
             continue;
         }
 
-        // Pre-swap uncached DRM DPMS check so Mesa never blocks on a blanked connector
+        // Pre-swap DRM DPMS check so Mesa never blocks on a blanked connector
+        // (cached sysfs fds, re-read at most every 500 ms: drm_dpms.h)
         bool was_dpms_off = out->dpms_off;
         out->dpms_off = om_drm_output_is_dpms_off(out->name);
         out->last_dpms_check = now;
@@ -2616,6 +2767,7 @@ static void render_pending_outputs(App* app, double now) {
             continue;
         }
 
+        output_refresh_buffer_policy(out);
         if (!egl_prepare_output(app, out)) {
             continue;
         }
@@ -2633,7 +2785,8 @@ static void render_pending_outputs(App* app, double now) {
             is_opaque = false;
         }
 
-        // Re-check DRM DPMS right before swap in case connector blanked during GL render
+        // Re-check DRM DPMS right before swap in case connector blanked during
+        // GL render (free within the 500 ms the cached answer holds)
         if (om_drm_output_is_dpms_off(out->name)) {
             out->dpms_off = true;
             app_sync_pause_policy(app);
@@ -2740,7 +2893,7 @@ static bool save_live_snapshot_ppm(App* app, const char* out_path) {
         if (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)) return false;
     }
 
-    if (!egl_make_surfaceless_current(app)) return false;
+    if (!egl_ensure_current(app)) return false;
 
     int w = 0, h = 0;
     outputs_max_buffer_size(app, &w, &h);
@@ -3022,7 +3175,7 @@ static void ipc_handle_line(App* app, int client_idx, const char* line) {
         app_request_all_redraw(app);
         ipc_send_client_line(c, "{\"ok\":true,\"status\":\"ok\",\"paused\":false}");
     } else if (strcmp(cmd, "status") == 0) {
-        int cfg_outs = 0, vis_outs = 0, mw = 0, mh = 0;
+        int cfg_outs = 0, vis_outs = 0, mw = 0, mh = 0, pw = 0, ph = 0;
         uint64_t swaps = 0;
         for (const VideoOutput* out = app->outputs; out; out = out->next) {
             swaps += out->swap_count;
@@ -3031,6 +3184,8 @@ static void ipc_handle_line(App* app, int client_idx, const char* line) {
             if (!output_is_hidden_for_decode(app, out)) vis_outs++;
             if (out->buf_w > mw) mw = out->buf_w;
             if (out->buf_h > mh) mh = out->buf_h;
+            if (out->phys_w > pw) pw = out->phys_w;
+            if (out->phys_h > ph) ph = out->phys_h;
         }
         char esc_media[PATH_MAX * 2];
         char esc_hwdec[128];
@@ -3047,6 +3202,7 @@ static void ipc_handle_line(App* app, int client_idx, const char* line) {
                  "\"paused\":%s,\"user_paused\":%s,\"occlusion_paused\":%s,\"still_paused\":%s,"
                  "\"poster_only\":%s,\"eof\":%s,\"hwdec\":\"%s\",\"low_ram\":%s,"
                  "\"outputs\":%d,\"visible_outputs\":%d,\"max_width\":%d,\"max_height\":%d,"
+                 "\"phys_width\":%d,\"phys_height\":%d,"
                  "\"video_width\":%d,\"video_height\":%d,\"time_pos\":%.3f,\"swaps\":%" PRIu64 "}",
                  esc_media,
                  ready ? "true" : "false",
@@ -3058,7 +3214,7 @@ static void ipc_handle_line(App* app, int client_idx, const char* line) {
                  app->mpv_eof ? "true" : "false",
                  esc_hwdec,
                  app->low_ram ? "true" : "false",
-                 cfg_outs, vis_outs, mw, mh,
+                 cfg_outs, vis_outs, mw, mh, pw, ph,
                  app->mpv_video_w, app->mpv_video_h,
                  mpv_current_time_pos(app),
                  swaps);
@@ -3267,6 +3423,7 @@ int main(int argc, char** argv) {
     app.fade_ms = 300;
     app.to_fade_ms = 750;
     app.low_ram = om_sys_is_low_ram();
+    app.source_res = strcmp(env_or("OMARCHY_AMBIENT_SOURCE_RES", "1"), "0") != 0;
 
     // Environment defaults
     snprintf(app.target_output_name, sizeof(app.target_output_name), "%s",
@@ -3398,7 +3555,7 @@ int main(int argc, char** argv) {
 
     // Headless CLI modes (zero Wayland/EGL dependency)
     if (mode_check) {
-        return probe_media_container(app.input_arg, NULL, NULL, NULL) ? 0 : 1;
+        return probe_media_container(app.input_arg, NULL, NULL, NULL, NULL) ? 0 : 1;
     }
     if (mode_prepare_gif) {
         char out_mp4[PATH_MAX];
@@ -3431,10 +3588,12 @@ int main(int argc, char** argv) {
         return copy_file_atomic(cached_png, direct_poster_out) ? 0 : 1;
     }
 
-    // Validate & probe media container
+    // Validate & probe media container (and measure its EDL loop in the same open)
     int media_w = 0, media_h = 0;
     bool media_is_gif = false;
-    if (!probe_media_container(app.input_arg, &media_w, &media_h, &media_is_gif)) {
+    double media_loop_len = 0.0;
+    if (!probe_media_container(app.input_arg, &media_w, &media_h, &media_is_gif,
+                               app.once ? NULL : &media_loop_len)) {
         fprintf(stderr, "omarchy-ambient-video: invalid or unsupported video/GIF: %s\n", app.input_arg);
         return 1;
     }
@@ -3448,6 +3607,8 @@ int main(int argc, char** argv) {
         }
     } else {
         snprintf(app.play_media_path, sizeof(app.play_media_path), "%s", app.orig_media_path);
+        app.loop_len_probed = !app.once;
+        app.probed_loop_len = media_loop_len;
     }
 
     // 4K low-MemAvailable (< 400 MiB) guard -> clean fallback to cached poster
@@ -3570,6 +3731,10 @@ int main(int argc, char** argv) {
                 app.fade_started = false;
             }
             om_still_image_free(&from_img);
+#ifdef __GLIBC__
+            // The decoded RGBA lives on in the texture: hand its pages back.
+            malloc_trim(0);
+#endif
         } else {
             fprintf(stderr, "omarchy-ambient-video: warning: could not decode --from-still %s\n",
                     app.from_still_path);
@@ -3587,6 +3752,9 @@ int main(int argc, char** argv) {
             goto shutdown;
         }
         om_still_image_free(&pimg);
+#ifdef __GLIBC__
+        malloc_trim(0);
+#endif
     } else {
         if (!init_mpv_engine(&app)) {
             exit_code = 1;
@@ -3648,7 +3816,7 @@ int main(int argc, char** argv) {
         for (VideoOutput* out = app.outputs; out; out = out->next) {
             if (out->dpms_off && (now - out->last_dpms_check) >= 0.5) {
                 out->last_dpms_check = now;
-                if (!om_drm_output_is_dpms_off(out->name)) {
+                if (!om_drm_output_is_dpms_off_force(out->name)) {
                     out->dpms_off = false;
                     if (out->full_init_frames < 4) out->full_init_frames = 4;
                     out->need_redraw = true;

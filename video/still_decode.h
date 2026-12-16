@@ -110,9 +110,18 @@ static inline bool om_still_rgba_is_opaque(const uint8_t* rgba, int w, int h) {
     return true;
 }
 
+// Worker threads of the still decoder and its scaler. A process that decodes
+// a still only around a crossfade (omarchy-ambient-vdirect) defines it to 1
+// before including this header: no thread pool, and no glibc malloc arenas
+// left behind by threads that ran once.
+#ifndef OM_STILL_MAX_THREADS
+#define OM_STILL_MAX_THREADS 4
+#endif
+
 static inline int om_still_worker_threads(void) {
+    if (OM_STILL_MAX_THREADS <= 1) return 1;
     long cores = sysconf(_SC_NPROCESSORS_ONLN);
-    if (cores > 4) return 4;
+    if (cores > OM_STILL_MAX_THREADS) return OM_STILL_MAX_THREADS;
     if (cores < 1) return 1;
     return (int)cores;
 }
