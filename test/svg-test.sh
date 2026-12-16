@@ -664,6 +664,92 @@ int main(int argc, char** argv) {
               (float)lake_opaque_from + drift_rows + 2.0f < sky_bottom * (float)kh.canvas_h - 4.0f);
     }
 
+    // 7. Round 6: EGL_EXT_buffer_age 4-buffer AGX swapchain guard, XRGB8888 selection, and still crossfade decode
+    check("has_egl_ext matches exact extension tokens without substring false positives",
+          has_egl_ext("EGL_KHR_image EGL_EXT_buffer_age EGL_KHR_swap_buffers_with_damage", "EGL_EXT_buffer_age") &&
+          has_egl_ext("EGL_KHR_partial_update", "EGL_KHR_partial_update") &&
+          !has_egl_ext("EGL_EXT_buffer_age_fake", "EGL_EXT_buffer_age") &&
+          !has_egl_ext("MY_EGL_EXT_buffer_age", "EGL_EXT_buffer_age"));
+
+    check("4-buffer AGX swapchain (age=4) forces full redraw until all 4 buffers saw latest rects",
+          !should_scissor_for_buffer_age(true, true, 0, 10, 0) &&
+          !should_scissor_for_buffer_age(true, false, 1, 10, 0) &&
+          !should_scissor_for_buffer_age(true, true, 4, 0, 0) &&
+          !should_scissor_for_buffer_age(true, true, 4, 1, 0) &&
+          !should_scissor_for_buffer_age(true, true, 4, 2, 0) &&
+          !should_scissor_for_buffer_age(true, true, 4, 3, 0) &&
+          should_scissor_for_buffer_age(true, true, 4, 4, 0) &&
+          should_scissor_for_buffer_age(true, true, 1, 1, 0) &&
+          !should_scissor_for_buffer_age(false, false, 0, 10, 1) &&
+          should_scissor_for_buffer_age(false, false, 0, 0, 0));
+
+    const EGLint mixed_alphas[3] = { 8, 0, 8 };
+    const EGLint only_rgba[2] = { 8, 8 };
+    const EGLint only_xrgb[1] = { 0 };
+    check("non-preview picks XRGB8888 (alpha=0) first and falls back to alpha=8; preview requires alpha>=8",
+          preferred_egl_alpha_size(false) == 0 &&
+          preferred_egl_alpha_size(true) == 8 &&
+          select_egl_config_index(mixed_alphas, 3, false) == 1 &&
+          select_egl_config_index(only_rgba, 2, false) == 0 &&
+          select_egl_config_index(mixed_alphas, 3, true) == 0 &&
+          select_egl_config_index(only_xrgb, 1, true) == -1);
+
+    check("OMARCHY_AMBIENT_FROM_STILL defaults fade_in_ms to 300 ms and honors explicit overrides",
+          resolve_initial_fade_ms(NULL, NULL) == 0 &&
+          resolve_initial_fade_ms(NULL, "/tmp/prev.ppm") == 300 &&
+          resolve_initial_fade_ms("", "/tmp/prev.jpg") == 300 &&
+          resolve_initial_fade_ms("450", "/tmp/prev.jpg") == 450 &&
+          resolve_initial_fade_ms("0", "/tmp/prev.jpg") == 0 &&
+          still_crossfade_smoothstep(0.0, 300) == 0.0f &&
+          fabsf(still_crossfade_smoothstep(150.0, 300) - 0.5f) < 1e-6f &&
+          still_crossfade_smoothstep(300.0, 300) == 1.0f);
+
+    // Cover-crop decode of a wide 40x10 P6 PPM (left=red, center=green, right=blue) into 10x10 still_memfd
+    char ppm_path[] = "/tmp/om-svg-still-XXXXXX";
+    int pfd = mkstemp(ppm_path);
+    bool still_crop_ok = false;
+    if (pfd >= 0) {
+        const char* phdr = "P6\n40 10\n255\n";
+        bool pw = om_write_all(pfd, phdr, strlen(phdr));
+        uint8_t row[40 * 3];
+        for (int x = 0; x < 40; x++) {
+            row[x * 3 + 0] = (x < 10) ? 255 : 0;
+            row[x * 3 + 1] = (x >= 10 && x < 30) ? 255 : 0;
+            row[x * 3 + 2] = (x >= 30) ? 255 : 0;
+        }
+        for (int y = 0; y < 10 && pw; y++) pw = om_write_all(pfd, row, sizeof(row));
+        close(pfd);
+
+        int sfd = memfd_create("svg-still-unit", MFD_CLOEXEC);
+        if (pw && sfd >= 0 && om_decode_still_to_memfd(sfd, ppm_path, 10, 10)) {
+            struct stat sst;
+            if (fstat(sfd, &sst) == 0 && (size_t)sst.st_size == sizeof(OmStillMemfdHeader) + 400u) {
+                const uint8_t* sm = (const uint8_t*)mmap(NULL, (size_t)sst.st_size, PROT_READ, MAP_PRIVATE, sfd, 0);
+                if (sm != MAP_FAILED) {
+                    OmStillMemfdHeader sh;
+                    memcpy(&sh, sm, sizeof(sh));
+                    const uint8_t* spx = sm + sizeof(sh);
+                    // Center pixel (5, 5) must come from green center band with opaque alpha=255
+                    const uint8_t* mid = spx + (5 * 10 + 5) * 4;
+                    // Left edge pixel (0, 5) of 10x10 crop maps to x=15 in 40x10 (still inside green center, red cropped out!)
+                    const uint8_t* left_cropped = spx + (5 * 10 + 0) * 4;
+                    still_crop_ok = (sh.magic == OM_SVG_STILL_MAGIC && sh.width == 10 && sh.height == 10 &&
+                                     sh.data_bytes == 400u &&
+                                     mid[0] == 0 && mid[1] == 255 && mid[2] == 0 && mid[3] == 255 &&
+                                     left_cropped[0] == 0 && left_cropped[1] == 255 && left_cropped[2] == 0 && left_cropped[3] == 255);
+                    munmap((void*)sm, (size_t)sst.st_size);
+                }
+            }
+        }
+        if (sfd >= 0) close(sfd);
+        unlink(ppm_path);
+    }
+    int bad_sfd = memfd_create("svg-still-bad", MFD_CLOEXEC);
+    bool bad_rejected = !om_decode_still_to_memfd(bad_sfd, "/nonexistent/still.ppm", 10, 10);
+    if (bad_sfd >= 0) close(bad_sfd);
+    check("om_decode_still_to_memfd cover-crops still image to opaque RGBA8888 and rejects missing files",
+          still_crop_ok && bad_rejected);
+
     return g_fail ? 1 : 0;
 }
 EOF

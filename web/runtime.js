@@ -326,10 +326,18 @@
   }
 
   // A background is not a page to use: nothing to select, scroll or follow.
-  addEventListener('DOMContentLoaded', () => {
+  let readySent = false
+  const notifyReady = () => {
+    if (readySent) return
+    readySent = true
     if (config.counter) overlay.show(true)
     post({ ready: true })
-  })
+  }
+  if (document.readyState === 'interactive' || document.readyState === 'complete') {
+    notifyReady()
+  } else {
+    addEventListener('DOMContentLoaded', notifyReady, { once: true })
+  }
   addEventListener('error', event => post({ error: String(event.message || event.error) }))
   addEventListener('unhandledrejection', event => post({ error: String(event.reason) }))
 })()

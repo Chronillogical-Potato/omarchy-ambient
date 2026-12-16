@@ -268,11 +268,13 @@ class MockView:
     def set_background_color(self, rgba): self.bg = rgba.color
     def connect(self, *_): pass
     def load_uri(self, *_): pass
+    def evaluate_javascript(self, *_): pass
 
 class MockWindow:
     def __init__(self, **_):
         self.app_paintable = False
         self.visual = None
+        self.shown = 0
     def set_decorated(self, *_): pass
     def set_app_paintable(self, v): self.app_paintable = v
     def get_screen(self): return SimpleNamespace(get_rgba_visual=lambda: 'RGBA_VISUAL')
@@ -280,7 +282,19 @@ class MockWindow:
     def set_default_size(self, *_): pass
     def add(self, *_): pass
     def connect(self, *_): pass
-    def show_all(self): pass
+    def show_all(self): self.shown += 1
+
+show_timers = {}
+next_show_tid = 0
+def mock_timeout_add(ms, cb):
+    global next_show_tid
+    next_show_tid += 1
+    show_timers[next_show_tid] = (ms, cb)
+    return next_show_tid
+
+def mock_source_remove(tid):
+    show_timers.pop(tid, None)
+    return True
 
 repo.GLib.Error = Exception
 repo.GLib.PRIORITY_DEFAULT = 0
@@ -288,6 +302,8 @@ repo.GLib.IOCondition = SimpleNamespace(IN=1, HUP=2, ERR=4)
 repo.GLib.IOChannel = SimpleNamespace(unix_new=lambda fd: fd)
 repo.GLib.io_add_watch = lambda *_: 1
 repo.GLib.timeout_add_seconds = lambda *_: 1
+repo.GLib.timeout_add = mock_timeout_add
+repo.GLib.source_remove = mock_source_remove
 repo.Gio.FileMonitorFlags = SimpleNamespace(NONE=0)
 repo.Gio.File = SimpleNamespace(new_for_path=lambda _: SimpleNamespace(
     monitor_file=lambda *_: SimpleNamespace(connect=lambda *_: None)))
@@ -318,6 +334,7 @@ def load_host(mem_mb=None, extra_env=None):
     for k, v in (extra_env or {}).items():
         os.environ[k] = v
     recorded.clear()
+    show_timers.clear()
     spec = importlib.util.spec_from_file_location('host_under_test', host_path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -355,28 +372,53 @@ say('remote URL scene skips MALLOC_TRIM_THRESHOLD_ when Malloc=1 path does not a
 
 h_8g = load_host(8192)
 s_8g = h_8g.Scene(None)
-say('> 4096 MiB keeps JSC=64MB, no MALLOC_TRIM_THRESHOLD_, AUTO_AC_FPS=60, PIXEL_BUDGET_HIGH (1440p)',
+say('<= 8192 MiB (mid_ram) caps pixel budget to 1080p and WebProcess memory limit to 128MB',
+    h_8g.MID_RAM is True and h_8g.LOW_RAM is False
+    and h_8g.AUTO_AC_FPS == 60 and s_8g.effective_fps() == 60 and s_8g.pixel_budget() == 1920 * 1080
+    and recorded['web_pressure'].limit == 128 and recorded['net_pressure'].limit == 32)
+
+h_16g = load_host(16384)
+s_16g = h_16g.Scene(None)
+say('> 8192 MiB keeps JSC=64MB, no MALLOC_TRIM_THRESHOLD_, AUTO_AC_FPS=60, PIXEL_BUDGET_HIGH (1440p)',
     os.environ.get('JSC_forceRAMSize') == '67108864' and 'MALLOC_TRIM_THRESHOLD_' not in os.environ
-    and h_8g.AUTO_AC_FPS == 60 and s_8g.effective_fps() == 60 and s_8g.pixel_budget() == 2560 * 1440)
-say('> 4096 MiB keeps WebProcess=192MB, NetworkProcess=48MB, conservative=0.5, strict=0.75, poll=15s',
+    and h_16g.AUTO_AC_FPS == 60 and s_16g.effective_fps() == 60 and s_16g.pixel_budget() == 2560 * 1440)
+say('> 8192 MiB keeps WebProcess=192MB, NetworkProcess=48MB, conservative=0.5, strict=0.75, poll=15s',
     recorded['web_pressure'].limit == 192 and recorded['net_pressure'].limit == 48
     and recorded['web_pressure'].conservative == 0.5 and recorded['web_pressure'].strict == 0.75
     and recorded['web_pressure'].poll == 15.0)
 say('normal background sets app_paintable(True) with opaque visual and theme background',
-    s_8g.window.app_paintable is True and s_8g.window.visual is None and s_8g.view.bg == '#000000')
+    s_16g.window.app_paintable is True and s_16g.window.visual is None and s_16g.view.bg == '#000000')
 
-s_preview = h_8g.Scene(28)
+# Deferred window.show_all() until {ready: true} with 1500 ms safety fallback timer
+h_show = load_host(16384)
+s_ready = h_show.Scene(None)
+hidden_before_ready = (s_ready.window.shown == 0 and s_ready._show_timer in show_timers
+                       and show_timers[s_ready._show_timer][0] == 1500)
+s_ready.message(None, SimpleNamespace(get_js_value=lambda: SimpleNamespace(to_string=lambda: '{"ready":true}')))
+shown_on_ready = (s_ready.window.shown == 1 and s_ready._show_timer == 0 and len(show_timers) == 0)
+s_ready.message(None, SimpleNamespace(get_js_value=lambda: SimpleNamespace(to_string=lambda: '{"ready":true}')))
+no_double_show = (s_ready.window.shown == 1)
+
+s_fallback = h_show.Scene(None)
+fb_tid = s_fallback._show_timer
+fb_ms, fb_cb = show_timers[fb_tid]
+fb_ret = fb_cb()
+shown_on_fallback = (fb_ms == 1500 and fb_ret is False and s_fallback.window.shown == 1 and s_fallback._show_timer == 0)
+say('window.show_all() defers until {ready:true} and falls back cleanly at 1500 ms',
+    hidden_before_ready and shown_on_ready and no_double_show and shown_on_fallback)
+
+s_preview = h_16g.Scene(28)
 say('preview mode sets app_paintable(True) with RGBA visual and transparent background',
     s_preview.window.app_paintable is True and s_preview.window.visual == 'RGBA_VISUAL' and s_preview.view.bg == 'rgba(0,0,0,0)')
 
-h_norest = load_host(8192, {'OMARCHY_AMBIENT_SETTING_REST_FPS': '0'})
+h_norest = load_host(16384, {'OMARCHY_AMBIENT_SETTING_REST_FPS': '0'})
 s_norest = h_norest.Scene(None)
 say('rest_fps=0 disables idle rest cleanly in config', s_norest.config()['restFps'] == 0)
 
 sys.exit(1 if failures else 0)
 EOF
 cat "$scratch/host-ram.out"
-[[ $(grep -c '^ok' "$scratch/host-ram.out") == 12 ]] || failures=$((failures + 1))
+[[ $(grep -c '^ok' "$scratch/host-ram.out") == 14 ]] || failures=$((failures + 1))
 
 # ------------------------------------------------------------ adaptive CPU/GPU governor & bmalloc pressure
 PYTHONPATH=$scratch/gi OMARCHY_AMBIENT_SOURCE=governor-test OMARCHY_AMBIENT_SOURCE_DIR=$scratch/scene XDG_CACHE_HOME=$scratch/cache \
@@ -485,10 +527,10 @@ def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(str(text))
 
-def load_gov_host(mem_mb=8192, extra_env=None):
+def load_gov_host(mem_mb=16384, extra_env=None):
     for key in ('Malloc', 'JSC_forceRAMSize', 'MALLOC_TRIM_THRESHOLD_', 'OMARCHY_AMBIENT_TEST_MEM_MB',
                 'OMARCHY_AMBIENT_SETTING_FPS', 'OMARCHY_AMBIENT_REFRESH', 'OMARCHY_AMBIENT_DRM_SYSFS',
-                'OMARCHY_AMBIENT_PROC_FS'):
+                'OMARCHY_AMBIENT_PROC_FS', 'OMARCHY_AMBIENT_OUTPUT'):
         os.environ.pop(key, None)
     os.environ['OMARCHY_AMBIENT_TEST_MEM_MB'] = str(mem_mb)
     for k, v in (extra_env or {}).items():
@@ -596,18 +638,18 @@ my_pid = os.getpid()
 make_stat_gov(my_pid, 'python3', 1, 10, 0)
 make_stat_gov(my_pid + 100000, 'WebKitWebProces', my_pid, 20, 0)
 
-h_fixed = load_gov_host(8192, {'OMARCHY_AMBIENT_SETTING_FPS': '45', 'OMARCHY_AMBIENT_DRM_SYSFS': drm_gov, 'OMARCHY_AMBIENT_PROC_FS': proc_gov})
+h_fixed = load_gov_host(16384, {'OMARCHY_AMBIENT_SETTING_FPS': '45', 'OMARCHY_AMBIENT_DRM_SYSFS': drm_gov, 'OMARCHY_AMBIENT_PROC_FS': proc_gov})
 s_fixed = h_fixed.Scene(None)
 s_prev = h_fixed.Scene(28)
 say('governor stays disarmed when explicit fps= is set or in preview mode',
     s_fixed._governor_timer == 0 and s_prev._governor_timer == 0)
 
-h_48hz = load_gov_host(8192, {'OMARCHY_AMBIENT_REFRESH': '48', 'OMARCHY_AMBIENT_DRM_SYSFS': drm_gov, 'OMARCHY_AMBIENT_PROC_FS': proc_gov})
+h_48hz = load_gov_host(16384, {'OMARCHY_AMBIENT_REFRESH': '48', 'OMARCHY_AMBIENT_DRM_SYSFS': drm_gov, 'OMARCHY_AMBIENT_PROC_FS': proc_gov})
 s_48hz = h_48hz.Scene(None)
 say('governor caps initial auto level by display refresh rate (48 Hz -> 40 fps)',
     s_48hz.effective_fps() == 40)
 
-h_auto = load_gov_host(8192, {'OMARCHY_AMBIENT_REFRESH': '60', 'OMARCHY_AMBIENT_DRM_SYSFS': drm_gov, 'OMARCHY_AMBIENT_PROC_FS': proc_gov})
+h_auto = load_gov_host(16384, {'OMARCHY_AMBIENT_REFRESH': '60', 'OMARCHY_AMBIENT_DRM_SYSFS': drm_gov, 'OMARCHY_AMBIENT_PROC_FS': proc_gov})
 if h_auto.LEARNED.exists():
     h_auto.LEARNED.unlink()
 s_auto = h_auto.Scene(None)
@@ -681,10 +723,45 @@ say('battery leaves AC ceiling intact and 3 clean ticks step governor back up (2
     and fps_after_step_up == 30 and persisted_after_step_up == 30,
     f'batt={ac_preserved_on_battery}, before3={fps_before_3rd_clean}, up={fps_after_step_up}, persisted={persisted_after_step_up}')
 
+# 9. Socket2 ambient>>{output},covered|locked|off|visible instant occlusion & state JSON lock preservation
+h_occ = load_gov_host(16384, {'OMARCHY_AMBIENT_OUTPUT': 'eDP-1', 'OMARCHY_AMBIENT_DRM_SYSFS': drm_gov, 'OMARCHY_AMBIENT_PROC_FS': proc_gov})
+s_occ = h_occ.Scene(None)
+told.clear()
+r_fd, w_fd = os.pipe()
+os.set_blocking(r_fd, False)
+chan = SimpleNamespace(unix_get_fd=lambda: r_fd)
+
+os.write(w_fd, b'ambient>>DP-2,covered\n')
+s_occ._on_hypr_event(chan, repo.GLib.IOCondition.IN)
+ignored_other_out = (s_occ.occluded is False and len(told) == 0)
+
+os.write(w_fd, b'ambient>>eDP-1,covered\n')
+s_occ._on_hypr_event(chan, repo.GLib.IOCondition.IN)
+paused_on_covered = (s_occ.occluded is True and any('"paused": true' in m for m in told))
+
+told.clear()
+os.write(w_fd, b'ambient>>eDP-1,visible\n')
+s_occ._on_hypr_event(chan, repo.GLib.IOCondition.IN)
+resumed_on_visible = (s_occ.occluded is False and any('"paused": false' in m for m in told))
+
+told.clear()
+os.write(w_fd, b'ambient>>eDP-1,locked\r\n')
+s_occ._on_hypr_event(chan, repo.GLib.IOCondition.IN)
+paused_on_locked = (s_occ.occluded is True and any('"paused": true' in m for m in told))
+
+# Even if opaque_visible_rects is non-empty while locked/off, _parse_ambient_state keeps occluded=True
+locked_json = s_occ._parse_ambient_state('[{"name":"eDP-1","state":"locked","visible":100.0,"opaque_visible_rects":[[0,0,1920,1080]]}]')
+off_json = s_occ._parse_ambient_state('[{"name":"eDP-1","state":"off","visible":100.0,"opaque_visible_rects":[[0,0,1920,1080]]}]')
+os.close(r_fd)
+os.close(w_fd)
+say('ambient>> socket2 covered/locked/off/visible pauses and resumes instantaneously',
+    ignored_other_out and paused_on_covered and resumed_on_visible and paused_on_locked
+    and locked_json['occluded'] is True and off_json['occluded'] is True)
+
 sys.exit(1 if failures else 0)
 EOF
 cat "$scratch/host-gov.out"
-[[ $(grep -c '^ok' "$scratch/host-gov.out") == 12 ]] || failures=$((failures + 1))
+[[ $(grep -c '^ok' "$scratch/host-gov.out") == 13 ]] || failures=$((failures + 1))
 
 # ------------------------------------------------------------ the runtime & crystal-drift
 if command -v node >/dev/null; then

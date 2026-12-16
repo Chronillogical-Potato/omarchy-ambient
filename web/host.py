@@ -70,30 +70,47 @@ def _total_ram_mb(meminfo='/proc/meminfo'):
 def _ram_profile(ram_mb):
     low_ram = 0 < ram_mb <= 4096
     very_low_ram = 0 < ram_mb <= 2560
-    if not low_ram:
+    mid_ram = 4096 < ram_mb <= 8192
+    if low_ram:
+        return {
+            'low_ram': True,
+            'mid_ram': False,
+            'jsc_ram_size': '33554432',
+            'malloc_trim_threshold': '65536',
+            'auto_ac_fps': 20 if very_low_ram else 24,
+            'pixel_budget_ac': PIXEL_BUDGET_LOW,
+            'web_limit_mb': 96 if very_low_ram else 112,
+            'network_limit_mb': 24,
+            'conservative_threshold': 0.35,
+            'strict_threshold': 0.60,
+            'poll_interval': 5.0,
+        }
+    if mid_ram:
         return {
             'low_ram': False,
+            'mid_ram': True,
             'jsc_ram_size': '67108864',
             'malloc_trim_threshold': None,
             'auto_ac_fps': 60,
-            'pixel_budget_ac': PIXEL_BUDGET_HIGH,
-            'web_limit_mb': 192,
-            'network_limit_mb': 48,
-            'conservative_threshold': 0.5,
-            'strict_threshold': 0.75,
-            'poll_interval': 15.0,
+            'pixel_budget_ac': PIXEL_BUDGET_MID,
+            'web_limit_mb': 128,
+            'network_limit_mb': 32,
+            'conservative_threshold': 0.45,
+            'strict_threshold': 0.70,
+            'poll_interval': 10.0,
         }
     return {
-        'low_ram': True,
-        'jsc_ram_size': '33554432',
-        'malloc_trim_threshold': '65536',
-        'auto_ac_fps': 20 if very_low_ram else 24,
-        'pixel_budget_ac': PIXEL_BUDGET_LOW,
-        'web_limit_mb': 96 if very_low_ram else 112,
-        'network_limit_mb': 24,
-        'conservative_threshold': 0.35,
-        'strict_threshold': 0.60,
-        'poll_interval': 5.0,
+        'low_ram': False,
+        'mid_ram': False,
+        'jsc_ram_size': '67108864',
+        'malloc_trim_threshold': None,
+        'auto_ac_fps': 60,
+        'pixel_budget_ac': PIXEL_BUDGET_HIGH,
+        'web_limit_mb': 192,
+        'network_limit_mb': 48,
+        'conservative_threshold': 0.5,
+        'strict_threshold': 0.75,
+        'poll_interval': 15.0,
     }
 
 
@@ -110,6 +127,7 @@ def _has_wasm(root):
 TOTAL_RAM_MB = _total_ram_mb()
 RAM_PROFILE = _ram_profile(TOTAL_RAM_MB)
 LOW_RAM = RAM_PROFILE['low_ram']
+MID_RAM = RAM_PROFILE['mid_ram']
 
 # GTK 3 paints the window with GL every frame: mixing GL frames with its
 # shared-memory ones makes Mesa's explicit sync a protocol error on the layer.
@@ -199,6 +217,7 @@ except (AttributeError, ValueError, OSError):
 # Posters the previews leave, for the scenes that bring none.
 POSTERS = CACHE / 'omarchy-ambient' / 'web' / 'posters'
 POSTER_AFTER = 3
+WINDOW_SHOW_FALLBACK_MS = 1500
 MAX_ERRORS = 20
 
 for kind, extensions in {'text/javascript': ('.js', '.mjs'), 'application/wasm': ('.wasm',),
@@ -656,6 +675,8 @@ class Scene:
         self._governor_clean_ticks = 0
         self._governor_gpu_over_ticks = 0
         self._rest_since = None
+        self._window_shown = False
+        self._show_timer = 0
         self._gpu_meter = GpuMeter() if not self.fps and not self.preview else None
         self._cpu_meter = ProcCpuMeter() if not self.fps and not self.preview else None
         self._auto_fps = self._initial_auto_fps()
@@ -769,9 +790,23 @@ class Scene:
         self.window.connect('destroy', lambda *_: self.quit(0))
 
         self.watch()
-        self.window.show_all()
         self.start_uri = self.page_uri()
+        self._show_timer = GLib.timeout_add(WINDOW_SHOW_FALLBACK_MS, self._on_show_timeout)
         self.view.load_uri(self.start_uri)
+
+    def _reveal_window(self):
+        if getattr(self, '_show_timer', 0):
+            GLib.source_remove(self._show_timer)
+            self._show_timer = 0
+        if not getattr(self, '_window_shown', False):
+            self._window_shown = True
+            if getattr(self, 'window', None) is not None:
+                self.window.show_all()
+
+    def _on_show_timeout(self):
+        self._show_timer = 0
+        self._reveal_window()
+        return False
 
     def config(self):
         rest_fps = getattr(self, 'rest_fps', REST_AC_FPS)
@@ -1060,6 +1095,7 @@ class Scene:
         except (ValueError, GLib.Error):
             return
         if message.get('ready'):
+            self._reveal_window()
             if self._governor_timer:
                 now = time.monotonic()
                 if self._gpu_meter is not None:
@@ -1217,6 +1253,33 @@ class Scene:
             GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
             self._on_hypr_event)
 
+    def _handle_hypr_line(self, raw_line):
+        if not self.output:
+            return False
+        line = raw_line.rstrip(b'\r')
+        rects_prefix = f'ambient_rects>>{self.output}'.encode()
+        if line == rects_prefix or line.startswith(rects_prefix + b','):
+            return True
+        amb_prefix = f'ambient>>{self.output}'.encode()
+        if line == amb_prefix:
+            return True
+        if line.startswith(amb_prefix + b','):
+            state = line[len(amb_prefix) + 1:].split(b',', 1)[0].strip()
+            if state in (b'covered', b'locked', b'off'):
+                self._apply_ambient_state({
+                    'cursor_over_window': self.cursor_over_window,
+                    'occluded': True,
+                    'visible': 0.0,
+                })
+            elif state == b'visible':
+                self._apply_ambient_state({
+                    'cursor_over_window': self.cursor_over_window,
+                    'occluded': False,
+                    'visible': self.visible_pct if self.visible_pct > 0.0 else 100.0,
+                })
+            return True
+        return False
+
     def _on_hypr_event(self, channel, condition):
         if condition & GLib.IOCondition.IN:
             try:
@@ -1227,11 +1290,10 @@ class Scene:
                 data = b''
             if data:
                 self._hypr_buf += data
-                prefix = f'ambient_rects>>{self.output}'.encode()
                 matched = False
                 while b'\n' in self._hypr_buf:
                     line, self._hypr_buf = self._hypr_buf.split(b'\n', 1)
-                    if line == prefix or line.startswith(prefix + b','):
+                    if self._handle_hypr_line(line):
                         matched = True
                 if len(self._hypr_buf) > 65536:
                     self._hypr_buf = self._hypr_buf[-4096:]
@@ -1322,11 +1384,16 @@ class Scene:
         entries = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
         for entry in entries:
             if isinstance(entry, dict) and entry.get('name') == self.output:
-                if not any(k in entry for k in ('cursor_over_window', 'opaque_visible_rects', 'visible')):
+                if not any(k in entry for k in ('cursor_over_window', 'opaque_visible_rects', 'visible', 'state')):
                     continue
                 over = bool(entry['cursor_over_window']) if 'cursor_over_window' in entry else self.cursor_over_window
-                if 'opaque_visible_rects' in entry and isinstance(entry['opaque_visible_rects'], list):
+                st = entry.get('state')
+                if st in ('covered', 'locked', 'off', 'hidden'):
+                    occluded = True
+                elif 'opaque_visible_rects' in entry and isinstance(entry['opaque_visible_rects'], list):
                     occluded = len(entry['opaque_visible_rects']) == 0
+                elif st == 'visible':
+                    occluded = False
                 else:
                     occluded = self.occluded
                 visible = float(entry['visible']) if isinstance(entry.get('visible'), (int, float)) else self.visible_pct
@@ -1408,6 +1475,9 @@ class Scene:
 
     def quit(self, status):
         self.flush_learned()
+        if getattr(self, '_show_timer', 0):
+            GLib.source_remove(self._show_timer)
+            self._show_timer = 0
         if self._budget_down_timer:
             GLib.source_remove(self._budget_down_timer)
             self._budget_down_timer = 0

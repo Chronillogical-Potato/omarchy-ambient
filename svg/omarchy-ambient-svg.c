@@ -11,6 +11,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -48,8 +49,21 @@
 #define GRID_VERTS ((GRID_N + 1) * (GRID_N + 1))
 #define GRID_INDICES (GRID_N * GRID_N * 6)
 #define TWO_PI 6.28318530717958647692f
+#define OM_SVG_STILL_MAGIC 0x4F4D5354u // "OMST"
+#define OM_SVG_STILL_MAX_PIXELS (64LL * 1024LL * 1024LL)
+
+#ifndef EGL_BUFFER_AGE_EXT
+#define EGL_BUFFER_AGE_EXT 0x313D
+#endif
 
 typedef EGLBoolean (*PFNEGLSWAPBUFFERSWITHDAMAGE_FN)(EGLDisplay, EGLSurface, const EGLint*, EGLint);
+
+typedef struct {
+    uint32_t magic;
+    uint32_t width;
+    uint32_t height;
+    uint32_t data_bytes;
+} OmStillMemfdHeader;
 
 enum {
     BAT_MODE_20FPS = 0,
@@ -99,6 +113,7 @@ typedef struct {
     int battery_mode;
     char power_supplies_path[512];
     char auto_poster_path[PATH_MAX];
+    char from_still_path[PATH_MAX];
 
     // Battery
     bool has_charger;
@@ -138,6 +153,9 @@ typedef struct {
     EGLContext egl_ctx;
     EGLSurface egl_surf;
     PFNEGLSWAPBUFFERSWITHDAMAGE_FN swap_damage_fn;
+    bool has_buffer_age;
+    bool egl_has_alpha;
+    GLuint still_tex;
 
     GLuint prog;
     GLuint vao, vbo, ebo;
@@ -194,6 +212,7 @@ typedef struct {
     bool need_redraw;
     bool need_full_redraw;
     int full_init_frames;
+    int frames_since_rect_change;
     int fade_in_ms;
     bool fading_in;
     double fade_start_time;
@@ -251,6 +270,70 @@ static int parse_rest_fps_str(const char* s, int fallback, bool* out_custom) {
         return (int)v;
     }
     return fallback;
+}
+
+static int resolve_initial_fade_ms(const char* env_fade, const char* env_still) {
+    if (env_fade && *env_fade) {
+        while (isspace((unsigned char)*env_fade)) env_fade++;
+        if (*env_fade) {
+            char* endp = NULL;
+            long fm = strtol(env_fade, &endp, 10);
+            if (endp && endp != env_fade) {
+                while (isspace((unsigned char)*endp)) endp++;
+                if (*endp == '\0') {
+                    if (fm <= 0) return 0;
+                    if (fm > 3000) return 3000;
+                    return (int)fm;
+                }
+            }
+        }
+    }
+    if (env_still && *env_still) return 300;
+    return 0;
+}
+
+static float still_crossfade_smoothstep(double elapsed_ms, int fade_ms) {
+    if (fade_ms <= 0) return 1.0f;
+    double u = elapsed_ms / (double)fade_ms;
+    if (u <= 0.0) return 0.0f;
+    if (u >= 1.0) return 1.0f;
+    return (float)(u * u * (3.0 - 2.0 * u));
+}
+
+static bool has_egl_ext(const char* exts, const char* ext) {
+    if (!exts || !ext || !*ext) return false;
+    size_t len = strlen(ext);
+    const char* p = exts;
+    while ((p = strstr(p, ext)) != NULL) {
+        bool start_ok = (p == exts || p[-1] == ' ');
+        bool end_ok = (p[len] == '\0' || p[len] == ' ');
+        if (start_ok && end_ok) return true;
+        p += len;
+    }
+    return false;
+}
+
+static int preferred_egl_alpha_size(bool is_preview) {
+    return is_preview ? 8 : 0;
+}
+
+static int select_egl_config_index(const EGLint* alpha_sizes, int count, bool is_preview) {
+    if (!alpha_sizes || count <= 0) return -1;
+    EGLint wanted = is_preview ? 8 : 0;
+    for (int i = 0; i < count; i++) {
+        if (is_preview ? (alpha_sizes[i] >= wanted) : (alpha_sizes[i] == 0)) {
+            return i;
+        }
+    }
+    return is_preview ? -1 : 0;
+}
+
+static bool should_scissor_for_buffer_age(bool has_buffer_age, bool query_ok, EGLint age,
+                                          int frames_since_rect_change, int full_init_frames) {
+    if (has_buffer_age) {
+        return query_ok && age > 0 && age <= frames_since_rect_change;
+    }
+    return full_init_frames <= 0;
 }
 
 // ------------------------------------------------------------------ Power
@@ -545,7 +628,8 @@ static bool hypr_refresh_ambient(App* app) {
                 app->opaque_rect_count = new_count;
             }
             app->need_full_redraw = true;
-            if (app->full_init_frames < 3) app->full_init_frames = 3;
+            app->frames_since_rect_change = 0;
+            if (app->full_init_frames < 4) app->full_init_frames = 4;
             app->need_redraw = true;
         }
         app->occluded = (!overflow && new_count == 0);
@@ -986,12 +1070,13 @@ static void update_surface_geometry(App* app) {
             wl_egl_window_resize(app->egl_win, app->buf_w, app->buf_h, 0, 0);
         }
         app->need_full_redraw = true;
+        app->frames_since_rect_change = 0;
         app->full_init_frames = 4;
         app->need_redraw = true;
     }
 
-    // Set opaque region in background/screensaver mode (empty during fade-in or --preview)
-    update_opaque_region(app, !app->is_preview && !app->fading_in);
+    // Set opaque region in background/screensaver mode (empty only during translucent compositor fade-in or --preview)
+    update_opaque_region(app, !app->is_preview && (!app->fading_in || app->still_tex != 0 || !app->egl_has_alpha));
 }
 
 static void frac_preferred_scale(void* data, struct wp_fractional_scale_v1* fs, uint32_t scale) {
@@ -1186,22 +1271,46 @@ static bool init_egl_and_gl(App* app) {
         return false;
     }
 
-    const EGLint cfg_attrs[] = {
+    EGLint alpha_req = preferred_egl_alpha_size(app->is_preview);
+    EGLint cfg_attrs[] = {
         EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
         EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 8,
+        EGL_ALPHA_SIZE, alpha_req,
         EGL_DEPTH_SIZE, 0,
         EGL_STENCIL_SIZE, 0,
         EGL_NONE
     };
+    EGLConfig cfgs[64];
     EGLint num_cfg = 0;
-    if (!eglChooseConfig(app->egl_dpy, cfg_attrs, &app->egl_cfg, 1, &num_cfg) || num_cfg < 1) {
+    if (!eglChooseConfig(app->egl_dpy, cfg_attrs, cfgs, 64, &num_cfg) || num_cfg < 1) {
+        if (!app->is_preview) {
+            cfg_attrs[11] = 8;
+            if (!eglChooseConfig(app->egl_dpy, cfg_attrs, cfgs, 64, &num_cfg) || num_cfg < 1) {
+                fprintf(stderr, "omarchy-ambient-svg: no matching EGL ES3 config\n");
+                return false;
+            }
+        } else {
+            fprintf(stderr, "omarchy-ambient-svg: no matching EGL ES3 config\n");
+            return false;
+        }
+    }
+    if (num_cfg > 64) num_cfg = 64;
+    EGLint alpha_sizes[64];
+    for (EGLint i = 0; i < num_cfg; i++) {
+        EGLint a = 8;
+        eglGetConfigAttrib(app->egl_dpy, cfgs[i], EGL_ALPHA_SIZE, &a);
+        alpha_sizes[i] = a;
+    }
+    int chosen_cfg = select_egl_config_index(alpha_sizes, (int)num_cfg, app->is_preview);
+    if (chosen_cfg < 0) {
         fprintf(stderr, "omarchy-ambient-svg: no matching EGL ES3 config\n");
         return false;
     }
+    app->egl_cfg = cfgs[chosen_cfg];
+    app->egl_has_alpha = (alpha_sizes[chosen_cfg] > 0);
 
     const EGLint ctx_attrs[] = {
         EGL_CONTEXT_MAJOR_VERSION, 3,
@@ -1233,11 +1342,13 @@ static bool init_egl_and_gl(App* app) {
 
     const char* exts = eglQueryString(app->egl_dpy, EGL_EXTENSIONS);
     if (exts) {
-        if (strstr(exts, "EGL_KHR_swap_buffers_with_damage")) {
+        if (has_egl_ext(exts, "EGL_KHR_swap_buffers_with_damage")) {
             app->swap_damage_fn = (PFNEGLSWAPBUFFERSWITHDAMAGE_FN)eglGetProcAddress("eglSwapBuffersWithDamageKHR");
-        } else if (strstr(exts, "EGL_EXT_swap_buffers_with_damage")) {
+        } else if (has_egl_ext(exts, "EGL_EXT_swap_buffers_with_damage")) {
             app->swap_damage_fn = (PFNEGLSWAPBUFFERSWITHDAMAGE_FN)eglGetProcAddress("eglSwapBuffersWithDamageEXT");
         }
+        app->has_buffer_age = has_egl_ext(exts, "EGL_EXT_buffer_age") ||
+                              has_egl_ext(exts, "EGL_KHR_partial_update");
     }
 
     GLuint vs = compile_shader(GL_VERTEX_SHADER, VERT_SRC);
@@ -1431,6 +1542,127 @@ static bool upload_layers_from_memfd(App* app, int memfd) {
         }
     }
     return true;
+}
+
+static bool om_decode_still_to_memfd(int fd, const char* path, int dst_w, int dst_h) {
+    if (fd < 0 || !path || !*path || dst_w <= 0 || dst_h <= 0) return false;
+    if ((int64_t)dst_w * (int64_t)dst_h > OM_SVG_STILL_MAX_PIXELS) return false;
+
+    gint info_w = 0, info_h = 0;
+    if (gdk_pixbuf_get_file_info(path, &info_w, &info_h) != NULL) {
+        if (info_w > 0 && info_h > 0 &&
+            (int64_t)info_w * (int64_t)info_h > OM_SVG_STILL_MAX_PIXELS) {
+            return false;
+        }
+    }
+
+    GdkPixbuf* raw = gdk_pixbuf_new_from_file(path, NULL);
+    if (!raw) return false;
+
+    GdkPixbuf* src = gdk_pixbuf_apply_embedded_orientation(raw);
+    if (src) {
+        g_object_unref(raw);
+    } else {
+        src = raw;
+    }
+
+    int src_w = gdk_pixbuf_get_width(src);
+    int src_h = gdk_pixbuf_get_height(src);
+    if (src_w <= 0 || src_h <= 0 ||
+        (int64_t)src_w * (int64_t)src_h > OM_SVG_STILL_MAX_PIXELS) {
+        g_object_unref(src);
+        return false;
+    }
+
+    GdkPixbuf* dst = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, dst_w, dst_h);
+    if (!dst) {
+        g_object_unref(src);
+        return false;
+    }
+    gdk_pixbuf_fill(dst, 0x000000ffu);
+
+    double sx = (double)dst_w / (double)src_w;
+    double sy = (double)dst_h / (double)src_h;
+    double s = sx > sy ? sx : sy;
+    double ox = ((double)dst_w - (double)src_w * s) * 0.5;
+    double oy = ((double)dst_h - (double)src_h * s) * 0.5;
+    gdk_pixbuf_composite(src, dst, 0, 0, dst_w, dst_h, ox, oy, s, s, GDK_INTERP_BILINEAR, 255);
+    g_object_unref(src);
+
+    size_t row_bytes = (size_t)dst_w * 4u;
+    size_t total_bytes = row_bytes * (size_t)dst_h;
+    if (total_bytes > UINT32_MAX) {
+        g_object_unref(dst);
+        return false;
+    }
+
+    OmStillMemfdHeader hdr = {
+        .magic = OM_SVG_STILL_MAGIC,
+        .width = (uint32_t)dst_w,
+        .height = (uint32_t)dst_h,
+        .data_bytes = (uint32_t)total_bytes,
+    };
+    bool ok = om_write_all(fd, &hdr, sizeof(hdr));
+    const guchar* pixels = gdk_pixbuf_get_pixels(dst);
+    int stride = gdk_pixbuf_get_rowstride(dst);
+    if (ok) {
+        if (stride == (int)row_bytes) {
+            ok = om_write_all(fd, pixels, total_bytes);
+        } else {
+            for (int y = 0; y < dst_h && ok; y++) {
+                ok = om_write_all(fd, pixels + (size_t)y * (size_t)stride, row_bytes);
+            }
+        }
+    }
+    g_object_unref(dst);
+    return ok;
+}
+
+static bool upload_still_from_memfd(App* app, int still_fd) {
+    if (still_fd < 0) return false;
+    struct stat st;
+    if (fstat(still_fd, &st) != 0 || (size_t)st.st_size < sizeof(OmStillMemfdHeader)) {
+        return false;
+    }
+    size_t total = (size_t)st.st_size;
+    const uint8_t* map = (const uint8_t*)mmap(NULL, total, PROT_READ, MAP_PRIVATE, still_fd, 0);
+    if (map == MAP_FAILED) return false;
+
+    OmStillMemfdHeader hdr;
+    memcpy(&hdr, map, sizeof(hdr));
+    uint64_t expected = (uint64_t)hdr.width * (uint64_t)hdr.height * 4ULL;
+    if (hdr.magic != OM_SVG_STILL_MAGIC || hdr.width == 0 || hdr.height == 0 ||
+        hdr.data_bytes != expected || sizeof(hdr) + (size_t)hdr.data_bytes > total) {
+        munmap((void*)map, total);
+        return false;
+    }
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glGenTextures(1, &app->still_tex);
+    glBindTexture(GL_TEXTURE_2D, app->still_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)hdr.width, (GLsizei)hdr.height,
+                 0, GL_RGBA, GL_UNSIGNED_BYTE, map + sizeof(hdr));
+    glBindTexture(GL_TEXTURE_2D, 0);
+    munmap((void*)map, total);
+
+    long pg_sys = sysconf(_SC_PAGESIZE);
+    size_t page_size = (pg_sys > 0) ? (size_t)pg_sys : 4096u;
+    size_t tail_end = ((total + page_size - 1u) / page_size) * page_size;
+    if (fallocate(still_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, (off_t)tail_end) != 0) {}
+    return app->still_tex != 0;
+}
+
+static void release_still_texture(App* app) {
+    if (!app->still_tex) return;
+    glDeleteTextures(1, &app->still_tex);
+    app->still_tex = 0;
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
 }
 
 // ------------------------------------------------------------------ Physics & Cadence
@@ -1764,30 +1996,40 @@ static void draw_scene_pass(App* app) {
         glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
     }
 
-    // Smooth premultiplied fade-in over whatever background/video sits underneath:
-    // dst_out = 0 * src + fade * dst_in = (R*fade, G*fade, B*fade, 1*fade).
+    // Smooth crossfade from OMARCHY_AMBIENT_FROM_STILL (`mix(still, scene, smoothstep)`),
+    // or premultiplied fade-in when no outgoing still texture was supplied.
     if (app->fading_in && app->fade_in_ms > 0) {
         double now = now_monotonic();
         if (app->fade_start_time <= 0.0) app->fade_start_time = now;
-        double u = (now - app->fade_start_time) * 1000.0 / (double)app->fade_in_ms;
-        if (u >= 1.0) {
+        double elapsed_ms = (now - app->fade_start_time) * 1000.0;
+        if (elapsed_ms >= (double)app->fade_in_ms) {
             app->fading_in = false;
+            release_still_texture(app);
             update_opaque_region(app, !app->is_preview);
         } else {
-            if (u < 0.0) u = 0.0;
-            float fade = (float)(u * u * (3.0 - 2.0 * u)); // smoothstep
+            float fade = still_crossfade_smoothstep(elapsed_ms, app->fade_in_ms);
             glUniform4f(app->u_rect, 0.0f, 0.0f, 1.0f, 1.0f);
             glUniform2f(app->u_parallax, 0.0f, 0.0f);
             glUniform1f(app->u_overscan, 1.0f);
             glUniform2f(app->u_sway, 0.0f, 0.0f);
             glUniform1f(app->u_spin_angle, 0.0f);
-            glUniform1i(app->u_solid_mode, 1);
-            glUniform3f(app->u_solid_color, 0.0f, 0.0f, 0.0f);
-            glBlendColor(0.0f, 0.0f, 0.0f, fade);
-            glBlendFunc(GL_ZERO, GL_CONSTANT_ALPHA);
-            glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
-            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            glUniform1i(app->u_solid_mode, 0);
+            if (app->still_tex != 0) {
+                glBindTexture(GL_TEXTURE_2D, app->still_tex);
+                glUniform2f(app->u_scroll, 0.0f, 0.0f);
+                glUniform1i(app->u_shader, 0);
+                glUniform1f(app->u_additive, 0.0f);
+                glUniform1i(app->u_solid_mode, 0);
+                glUniform1f(app->u_alpha, 1.0f - fade);
+                glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
+            } else {
+                glUniform1i(app->u_solid_mode, 1);
+                glUniform3f(app->u_solid_color, 0.0f, 0.0f, 0.0f);
+                glBlendColor(0.0f, 0.0f, 0.0f, fade);
+                glBlendFunc(GL_ZERO, GL_CONSTANT_ALPHA);
+                glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
+                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                glUniform1i(app->u_solid_mode, 0);
+            }
             app->need_redraw = true;
         }
     }
@@ -1840,12 +2082,21 @@ static void render_frame(App* app) {
 
     glViewport(0, 0, app->buf_w, app->buf_h);
 
-    bool force_full = app->need_full_redraw || app->full_init_frames > 0 || app->fading_in;
+    bool force_full = app->need_full_redraw || app->fading_in;
     bool use_scissor = (!app->is_preview && !app->is_screensaver &&
                         app->hypr_plugin_active && !force_full &&
                         !app->opaque_rects_overflow &&
                         app->opaque_rect_count > 0 && app->opaque_rect_count <= MAX_DAMAGE_RECTS &&
                         app->logical_w > 0 && app->logical_h > 0);
+    if (use_scissor) {
+        EGLint age = 0;
+        bool query_ok = app->has_buffer_age &&
+                        (eglQuerySurface(app->egl_dpy, app->egl_surf, EGL_BUFFER_AGE_EXT, &age) == EGL_TRUE);
+        if (!should_scissor_for_buffer_age(app->has_buffer_age, query_ok, age,
+                                           app->frames_since_rect_change, app->full_init_frames)) {
+            use_scissor = false;
+        }
+    }
     if (app->full_init_frames > 0) {
         app->full_init_frames--;
     }
@@ -1910,6 +2161,13 @@ static void render_frame(App* app) {
         eglSwapBuffers(app->egl_dpy, app->egl_surf);
     }
 
+    if (app->fading_in) {
+        // Intermediate fade frames must not satisfy post-fade back-buffer age checks.
+        app->frames_since_rect_change = 0;
+        if (app->full_init_frames < 4) app->full_init_frames = 4;
+    } else if (app->frames_since_rect_change < 1000000) {
+        app->frames_since_rect_change++;
+    }
     app->need_redraw = app->fading_in;
     app->need_full_redraw = false;
 }
@@ -2018,14 +2276,9 @@ int main(int argc, char** argv) {
     app.user_fps = parse_fps_str(env_fps);
     app.rest_fps = parse_rest_fps_str(getenv("OMARCHY_AMBIENT_SETTING_REST_FPS"), 10, &app.has_custom_rest_fps);
 
-    const char* env_fade = getenv("OMARCHY_AMBIENT_FADE_MS");
-    if (env_fade && *env_fade) {
-        int fm = (int)strtol(env_fade, NULL, 10);
-        if (fm > 0) {
-            if (fm > 3000) fm = 3000;
-            app.fade_in_ms = fm;
-        }
-    }
+    snprintf(app.from_still_path, sizeof(app.from_still_path), "%s",
+             env_or("OMARCHY_AMBIENT_FROM_STILL", ""));
+    app.fade_in_ms = resolve_initial_fade_ms(getenv("OMARCHY_AMBIENT_FADE_MS"), app.from_still_path);
 
     const char* bat_mode = env_or("OMARCHY_AMBIENT_ON_BATTERY", "20fps");
     if (strcmp(bat_mode, "full") == 0) app.battery_mode = BAT_MODE_FULL;
@@ -2204,6 +2457,10 @@ int main(int argc, char** argv) {
         fprintf(stderr, "omarchy-ambient-svg: memfd_create failed: %s\n", strerror(errno));
         return 1;
     }
+    int still_memfd = -1;
+    if (!app.is_preview && app.fade_in_ms > 0 && app.from_still_path[0]) {
+        still_memfd = memfd_create("omarchy-svg-still", MFD_CLOEXEC);
+    }
 
     // OMARCHY_AMBIENT_SVG_TIMING=1 says where the start went, once the first
     // frame is out. The child ends in its own time, so it leaves the moment
@@ -2221,6 +2478,7 @@ int main(int argc, char** argv) {
     pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "omarchy-ambient-svg: fork failed: %s\n", strerror(errno));
+        if (still_memfd >= 0) close(still_memfd);
         close(memfd);
         return 1;
     }
@@ -2228,6 +2486,9 @@ int main(int argc, char** argv) {
         int rc = om_rasterize_to_memfd_child(
             memfd, app.scene_path, app.buf_w, app.buf_h,
             app.on_battery, app.is_preview, app.auto_poster_path);
+        if (rc == 0 && still_memfd >= 0) {
+            om_decode_still_to_memfd(still_memfd, app.from_still_path, app.buf_w, app.buf_h);
+        }
         if (raster_done) *raster_done = now_monotonic();
         _exit(rc);
     }
@@ -2244,11 +2505,13 @@ int main(int argc, char** argv) {
         if (errno != EINTR) break;
     }
     if (!egl_ok) {
+        if (still_memfd >= 0) close(still_memfd);
         close(memfd);
         return 1;
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fprintf(stderr, "omarchy-ambient-svg: rasterizer child failed\n");
+        if (still_memfd >= 0) close(still_memfd);
         close(memfd);
         return 1;
     }
@@ -2258,10 +2521,19 @@ int main(int argc, char** argv) {
     // 4. Upload textures from memfd
     double t_upload = now_monotonic();
     if (!upload_layers_from_memfd(&app, memfd)) {
+        if (still_memfd >= 0) close(still_memfd);
         close(memfd);
         return 1;
     }
     close(memfd);
+    if (still_memfd >= 0) {
+        upload_still_from_memfd(&app, still_memfd);
+        close(still_memfd);
+    }
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
+    update_opaque_region(&app, !app.is_preview && (!app.fading_in || app.still_tex != 0 || !app.egl_has_alpha));
     double t_uploaded = now_monotonic();
 
     // 5. Hyprland IPC & timerfd
@@ -2408,6 +2680,7 @@ int main(int argc, char** argv) {
     if (app.frame_cb) wl_callback_destroy(app.frame_cb);
 
     if (app.egl_dpy != EGL_NO_DISPLAY) {
+        release_still_texture(&app);
         for (int i = 0; i < app.layer_count; i++) {
             if (app.layers[i].tex) glDeleteTextures(1, &app.layers[i].tex);
         }
