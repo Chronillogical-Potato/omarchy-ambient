@@ -667,7 +667,7 @@ int main(int argc, char** argv) {
     return g_fail ? 1 : 0;
 }
 EOF
-  cc -O2 -std=gnu11 -Wall -Wextra -I"$ROOT/svg" -I"$ROOT/build" -I"$ROOT/vendor/gtk4-layer-shell/src" \
+  cc -O2 -std=gnu11 -Wall -Wextra -I"$ROOT/svg" -I"$ROOT/video" -I"$ROOT/build" -I"$ROOT/vendor/gtk4-layer-shell/src" \
     $(pkg-config --cflags "${svg_deps[@]}") \
     -o "$scratch/svg-cycle3-unit" "$scratch/svg-cycle3-unit.c" \
     "$ROOT/build/wlr-layer-shell-unstable-v1.c" "$ROOT/build/xdg-shell.c" \

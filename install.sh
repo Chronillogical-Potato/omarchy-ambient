@@ -349,6 +349,13 @@ if [[ -f $svg_renderer ]]; then
   [[ -z $absent ]] ||
     say "The native SVG renderer lacks libraries here (${absent% }): SVG scenes are drawn by WebKitGTK until they are installed."
 fi
+video_renderer=$HOME/.local/lib/omarchy-ambient/video/omarchy-ambient-video
+[[ ! -x /usr/bin/omarchy-ambient ]] || video_renderer=/usr/lib/omarchy-ambient/video/omarchy-ambient-video
+if [[ -f $video_renderer ]]; then
+  absent=$({ ldd "$video_renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
+  [[ -z $absent ]] ||
+    say "The native video renderer lacks libraries here (${absent% }): video wallpapers need mpv, ffmpeg and libepoxy."
+fi
 
 # Unlink first: a running scene keeps its old copy, and Linux refuses to overwrite it.
 for file in "$b"/selector/*; do

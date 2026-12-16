@@ -25,6 +25,11 @@ SOURCES := layer/omarchy-ambient-layer.c $(wildcard $(VENDOR)/src/*.c) $(call pr
 DISMISS_SOURCES := dismiss/omarchy-ambient-dismiss.c $(call protocol_glue,$(DISMISS_XML))
 SVG_SOURCES := svg/omarchy-ambient-svg.c $(call protocol_glue,$(SVG_XML))
 SVG_DEPS := librsvg-2.0 cairo libxml-2.0 egl glesv2 wayland-client wayland-egl
+VIDEO_XML := $(SVG_XML)
+VIDEO_SOURCES := video/omarchy-ambient-video.c $(call protocol_glue,$(VIDEO_XML))
+VIDEO_HEADERS := video/drm_dpms.h video/still_decode.h video/transcode.h
+VIDEO_DEPS := mpv libavformat libavcodec libswscale libavutil epoxy egl wayland-client wayland-egl
+HAVE_VIDEO := $(shell pkg-config --exists $(VIDEO_DEPS) 2>/dev/null && echo yes)
 
 CFLAGS ?= -O2
 CFLAGS += -std=gnu11 -fPIC -Wall -I$(BUILD) -I$(VENDOR)/src $(shell pkg-config --cflags wayland-client)
@@ -33,6 +38,7 @@ LDLIBS := $(shell pkg-config --libs wayland-client)
 LAYER := $(BUILD)/omarchy-ambient-layer.so
 DISMISS := $(BUILD)/omarchy-ambient-dismiss
 SVG := $(BUILD)/omarchy-ambient-svg
+VIDEO := $(BUILD)/omarchy-ambient-video
 
 SELECTOR := contrib/background-selector
 NATIVE_SRC := $(SELECTOR)/live-preview/native/AmbientCells
@@ -42,7 +48,7 @@ QT_LIBEXEC ?= /usr/lib/qt6
 HAVE_QT := $(shell pkg-config --exists $(QT_MODULES) 2>/dev/null && [ -x $(QT_LIBEXEC)/moc ] && [ -x $(QT_LIBEXEC)/rcc ] && [ -x $(QT_LIBEXEC)/bin/qsb ] && echo yes)
 PLUGIN_DIR = $(DESTDIR)$(PREFIX)/share/omarchy-ambient/plugin
 
-all: $(LAYER) $(DISMISS) $(SVG) native
+all: $(LAYER) $(DISMISS) $(SVG) video native
 
 $(BUILD):
 	mkdir -p $@
@@ -59,8 +65,18 @@ $(LAYER): $(SOURCES) $(call protocol_headers,$(LAYER_XML))
 $(DISMISS): $(DISMISS_SOURCES) $(call protocol_headers,$(DISMISS_XML))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(DISMISS_SOURCES) $(LDLIBS)
 
-$(SVG): $(SVG_SOURCES) svg/theme.h svg/layers.h $(call protocol_headers,$(SVG_XML))
-	$(CC) $(CFLAGS) -Wextra $(shell pkg-config --cflags $(SVG_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(SVG_SOURCES) $(shell pkg-config --libs $(SVG_DEPS)) -lm
+$(SVG): $(SVG_SOURCES) svg/theme.h svg/layers.h video/drm_dpms.h $(call protocol_headers,$(SVG_XML))
+	$(CC) $(CFLAGS) -Wextra -Ivideo $(shell pkg-config --cflags $(SVG_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(SVG_SOURCES) $(shell pkg-config --libs $(SVG_DEPS)) -lm
+
+ifeq ($(HAVE_VIDEO),yes)
+video: $(VIDEO)
+else
+video:
+	@echo "No libmpv/libav/epoxy development files: native video wallpapers unavailable" >&2
+endif
+
+$(VIDEO): $(VIDEO_SOURCES) $(VIDEO_HEADERS) $(call protocol_headers,$(VIDEO_XML))
+	$(CC) $(CFLAGS) -Wextra -Ivideo $(shell pkg-config --cflags $(VIDEO_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(VIDEO_SOURCES) $(shell pkg-config --libs $(VIDEO_DEPS)) -lpthread -lm
 
 # The GPU painter for the carousel previews. Without Qt's development files
 # and shader tools the carousel draws them with Canvas instead.
@@ -81,11 +97,14 @@ $(NATIVE): $(NATIVE_SRC)/cellpreview.cpp $(NATIVE_SRC)/cells.vert $(NATIVE_SRC)/
 
 install: install-core install-selector
 
-install-core: $(LAYER) $(DISMISS) $(SVG)
+install-core: $(LAYER) $(DISMISS) $(SVG) video
 	install -Dm755 bin/omarchy-ambient $(DESTDIR)$(PREFIX)/bin/omarchy-ambient
 	install -Dm755 $(LAYER) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-layer.so
 	install -Dm755 $(DISMISS) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-dismiss
 	install -Dm755 $(SVG) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/svg/omarchy-ambient-svg
+	if [ -x $(VIDEO) ]; then \
+		install -Dm755 $(VIDEO) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/video/omarchy-ambient-video; \
+	fi
 	mkdir -p $(DESTDIR)$(PREFIX)/share/omarchy-ambient
 	cp -r sources $(DESTDIR)$(PREFIX)/share/omarchy-ambient/
 	# The host of HTML scenes, the runtime it puts in front of them, and the
@@ -140,4 +159,4 @@ test:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all native install install-core install-selector uninstall test clean
+.PHONY: all video native install install-core install-selector uninstall test clean

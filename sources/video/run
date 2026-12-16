@@ -1,0 +1,55 @@
+#!/bin/bash
+set -euo pipefail
+
+media=${1:-${OMARCHY_AMBIENT_CHOICE:-}}
+[[ -n $media ]] || { echo "video source requires a media file path" >&2; exit 1; }
+
+self_dir=$(cd "$(dirname "$0")" && pwd)
+root=${self_dir%/sources/video}
+root=${root%/share/omarchy-ambient}
+
+find_video_bin() {
+  if [[ -n ${OMARCHY_AMBIENT_VIDEO_BIN:-} && -x $OMARCHY_AMBIENT_VIDEO_BIN ]]; then
+    echo "$OMARCHY_AMBIENT_VIDEO_BIN"
+    return 0
+  fi
+  local c
+  for c in \
+    "$root/build/omarchy-ambient-video" \
+    "$root/lib/omarchy-ambient/video/omarchy-ambient-video" \
+    "$HOME/.local/lib/omarchy-ambient/video/omarchy-ambient-video" \
+    /usr/lib/omarchy-ambient/video/omarchy-ambient-video; do
+    [[ -x $c ]] && echo "$c" && return 0
+  done
+  return 1
+}
+
+bin=$(find_video_bin) || { echo "omarchy-ambient-video is not installed" >&2; exit 1; }
+
+args=(
+  --namespace "${OMARCHY_AMBIENT_NAMESPACE:-omarchy-ambient-video}"
+  --layer "${OMARCHY_AMBIENT_LAYER:-bottom}"
+  --on-battery "${OMARCHY_AMBIENT_ON_BATTERY:-20fps}"
+)
+
+if [[ -n ${OMARCHY_AMBIENT_OUTPUT:-} && $OMARCHY_AMBIENT_OUTPUT != '*' ]]; then
+  args+=(--output "$OMARCHY_AMBIENT_OUTPUT")
+fi
+
+if [[ -n ${OMARCHY_AMBIENT_VIDEO_SOCK:-} ]]; then
+  args+=(--socket "$OMARCHY_AMBIENT_VIDEO_SOCK")
+fi
+
+if [[ -n ${OMARCHY_AMBIENT_FROM_STILL:-} && -r $OMARCHY_AMBIENT_FROM_STILL ]]; then
+  args+=(--from-still "$OMARCHY_AMBIENT_FROM_STILL" --fade-ms "${OMARCHY_AMBIENT_FADE_MS:-300}")
+fi
+
+if [[ ${OMARCHY_AMBIENT_PLACEMENT:-background} == screensaver ]]; then
+  args+=(--screensaver --mute)
+fi
+
+if [[ -n ${OMARCHY_AMBIENT_SETTING_FPS:-} ]]; then
+  args+=(--fps "$OMARCHY_AMBIENT_SETTING_FPS")
+fi
+
+exec "$bin" "${args[@]}" "$media"

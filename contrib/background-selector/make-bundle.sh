@@ -19,16 +19,20 @@ b=$work/bundle
 mkdir -p "$b/selector" "$b/sources" "$out"
 make -s -C "$root" all
 make -s -C "$root" install-core DESTDIR="$b/ambient" PREFIX=
-# Ensure the native SVG renderer binary is present and validate any bundled scene.svg files.
+# Ensure the native SVG and video renderer binaries are present.
 if [[ -x $root/build/omarchy-ambient-svg ]]; then
   install -Dm755 "$root/build/omarchy-ambient-svg" "$b/ambient/lib/omarchy-ambient/svg/omarchy-ambient-svg"
   strip "$b/ambient/lib/omarchy-ambient/svg/omarchy-ambient-svg" 2>/dev/null || true
+fi
+if [[ -x $root/build/omarchy-ambient-video ]]; then
+  install -Dm755 "$root/build/omarchy-ambient-video" "$b/ambient/lib/omarchy-ambient/video/omarchy-ambient-video"
+  strip "$b/ambient/lib/omarchy-ambient/video/omarchy-ambient-video" 2>/dev/null || true
 fi
 cp "$renderer" "$b/selector/omarchy-ttfx-layer"
 cp "$here/background_selector.py" "$here/catalog.json" "$here/run-preview.py" "$b/selector/"
 # The scenes the carousel offers; install.sh copies them beside the user's sources.
 for dir in "$root"/sources/*/; do
-  case $(basename "$dir") in amiga | screensaver | ttfx) continue ;; esac
+  case $(basename "$dir") in amiga | screensaver | ttfx | video) continue ;; esac
   if [[ -f $dir/scene.svg && -x $root/build/omarchy-ambient-svg ]]; then
     "$root/build/omarchy-ambient-svg" --check "$dir/scene.svg"
   fi

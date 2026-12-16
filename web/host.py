@@ -122,6 +122,8 @@ os.environ.setdefault('WEBKIT_SKIA_CPU_PAINTING_THREADS', '1')
 # little, and waking every core for each collection costs more than it saves.
 # Halves the web process's CPU time on a 24-thread machine.
 os.environ.setdefault('JSC_numberOfGCMarkers', '1')
+# Keep NVIDIA GPUs out of P2 performance state under GL/WebKit contexts.
+os.environ.setdefault('CUDA_DISABLE_PERF_BOOST', '1')
 # Ambient scenes run small loops: disabling upper JIT tiers and capping JSC RAM
 # trims JIT memory and startup CPU with negligible frame cost.
 os.environ.setdefault('JSC_useFTLJIT', '0')

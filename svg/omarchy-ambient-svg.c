@@ -2,6 +2,7 @@
 
 #include "layers.h"
 #include "theme.h"
+#include "drm_dpms.h"
 
 #include "fractional-scale-v1-client.h"
 #include "viewporter-client.h"
@@ -16,6 +17,9 @@
 #include <fcntl.h>
 #include <linux/falloc.h>
 #include <linux/input-event-codes.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -190,6 +194,9 @@ typedef struct {
     bool need_redraw;
     bool need_full_redraw;
     int full_init_frames;
+    int fade_in_ms;
+    bool fading_in;
+    double fade_start_time;
     double start_time;
     double last_frame_time;
     double anim_time;
@@ -945,6 +952,16 @@ static const struct wl_registry_listener registry_listener = {
     .global_remove = registry_global_remove,
 };
 
+static void update_opaque_region(App* app, bool opaque) {
+    if (!app->compositor || !app->surface || app->logical_w <= 0 || app->logical_h <= 0) return;
+    struct wl_region* reg = wl_compositor_create_region(app->compositor);
+    if (opaque && !app->is_preview) {
+        wl_region_add(reg, 0, 0, app->logical_w, app->logical_h);
+    }
+    wl_surface_set_opaque_region(app->surface, reg);
+    wl_region_destroy(reg);
+}
+
 static void update_surface_geometry(App* app) {
     if (app->logical_w <= 0 || app->logical_h <= 0) return;
     int new_bw, new_bh;
@@ -973,13 +990,8 @@ static void update_surface_geometry(App* app) {
         app->need_redraw = true;
     }
 
-    // Set opaque region in background/screensaver mode; transparent in --preview mode
-    struct wl_region* reg = wl_compositor_create_region(app->compositor);
-    if (!app->is_preview) {
-        wl_region_add(reg, 0, 0, app->logical_w, app->logical_h);
-    }
-    wl_surface_set_opaque_region(app->surface, reg);
-    wl_region_destroy(reg);
+    // Set opaque region in background/screensaver mode (empty during fade-in or --preview)
+    update_opaque_region(app, !app->is_preview && !app->fading_in);
 }
 
 static void frac_preferred_scale(void* data, struct wp_fractional_scale_v1* fs, uint32_t scale) {
@@ -1527,6 +1539,10 @@ static int compute_target_fps(App* app, double now, bool physics_active) {
 
     int cap = app->user_fps; // 0 = auto
 
+    if (app->fading_in) {
+        return cap; // 0 => full refresh rate during crossfade
+    }
+
     if (app->is_preview) {
         int pv = (app->on_battery && app->battery_mode == BAT_MODE_20FPS) ? 20 : 30;
         return (cap > 0 && cap < pv) ? cap : pv;
@@ -1748,6 +1764,34 @@ static void draw_scene_pass(App* app) {
         glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
     }
 
+    // Smooth premultiplied fade-in over whatever background/video sits underneath:
+    // dst_out = 0 * src + fade * dst_in = (R*fade, G*fade, B*fade, 1*fade).
+    if (app->fading_in && app->fade_in_ms > 0) {
+        double now = now_monotonic();
+        if (app->fade_start_time <= 0.0) app->fade_start_time = now;
+        double u = (now - app->fade_start_time) * 1000.0 / (double)app->fade_in_ms;
+        if (u >= 1.0) {
+            app->fading_in = false;
+            update_opaque_region(app, !app->is_preview);
+        } else {
+            if (u < 0.0) u = 0.0;
+            float fade = (float)(u * u * (3.0 - 2.0 * u)); // smoothstep
+            glUniform4f(app->u_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+            glUniform2f(app->u_parallax, 0.0f, 0.0f);
+            glUniform1f(app->u_overscan, 1.0f);
+            glUniform2f(app->u_sway, 0.0f, 0.0f);
+            glUniform1f(app->u_spin_angle, 0.0f);
+            glUniform1i(app->u_solid_mode, 1);
+            glUniform3f(app->u_solid_color, 0.0f, 0.0f, 0.0f);
+            glBlendColor(0.0f, 0.0f, 0.0f, fade);
+            glBlendFunc(GL_ZERO, GL_CONSTANT_ALPHA);
+            glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glUniform1i(app->u_solid_mode, 0);
+            app->need_redraw = true;
+        }
+    }
+
     glBindVertexArray(0);
 }
 
@@ -1786,9 +1830,17 @@ static void draw_scene_scissored(App* app, const RectI* rects, int n) {
 static void render_frame(App* app) {
     if (app->buf_w <= 0 || app->buf_h <= 0) return;
 
+    const char* active_out = app->output_name[0]
+        ? app->output_name
+        : (app->chosen_output_idx >= 0 ? app->outputs[app->chosen_output_idx].name : "");
+    if (!app->is_preview && om_drm_output_is_dpms_off(active_out)) {
+        app->need_redraw = false;
+        return;
+    }
+
     glViewport(0, 0, app->buf_w, app->buf_h);
 
-    bool force_full = app->need_full_redraw || app->full_init_frames > 0;
+    bool force_full = app->need_full_redraw || app->full_init_frames > 0 || app->fading_in;
     bool use_scissor = (!app->is_preview && !app->is_screensaver &&
                         app->hypr_plugin_active && !force_full &&
                         !app->opaque_rects_overflow &&
@@ -1858,7 +1910,7 @@ static void render_frame(App* app) {
         eglSwapBuffers(app->egl_dpy, app->egl_surf);
     }
 
-    app->need_redraw = false;
+    app->need_redraw = app->fading_in;
     app->need_full_redraw = false;
 }
 
@@ -1915,6 +1967,7 @@ static void print_usage(FILE* out) {
         "  --output <name>         Target Wayland output name\n"
         "  --layer <layer>         bottom | overlay | background | top\n"
         "  --fps <N|auto>          Frame rate cap (1..240 or auto)\n"
+        "  --fade-in <ms>          Smooth premultiplied fade-in over outgoing background\n"
         "  --namespace <ns>        Layer surface namespace\n");
 }
 
@@ -1934,6 +1987,13 @@ static enum zwlr_layer_shell_v1_layer resolve_layer_enum(const App* app) {
 #endif
 
 int main(int argc, char** argv) {
+    // Keep NVIDIA out of P2 performance state and return freed heap promptly
+    setenv("CUDA_DISABLE_PERF_BOOST", "1", 0);
+#ifdef __GLIBC__
+    mallopt(M_TRIM_THRESHOLD, 0);
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
+
     App app;
     memset(&app, 0, sizeof(app));
     app.hypr_fd = -1;
@@ -1957,6 +2017,15 @@ int main(int argc, char** argv) {
     const char* env_fps = env_or("OMARCHY_AMBIENT_FPS", env_or("OMARCHY_AMBIENT_SETTING_FPS", "auto"));
     app.user_fps = parse_fps_str(env_fps);
     app.rest_fps = parse_rest_fps_str(getenv("OMARCHY_AMBIENT_SETTING_REST_FPS"), 10, &app.has_custom_rest_fps);
+
+    const char* env_fade = getenv("OMARCHY_AMBIENT_FADE_MS");
+    if (env_fade && *env_fade) {
+        int fm = (int)strtol(env_fade, NULL, 10);
+        if (fm > 0) {
+            if (fm > 3000) fm = 3000;
+            app.fade_in_ms = fm;
+        }
+    }
 
     const char* bat_mode = env_or("OMARCHY_AMBIENT_ON_BATTERY", "20fps");
     if (strcmp(bat_mode, "full") == 0) app.battery_mode = BAT_MODE_FULL;
@@ -2004,6 +2073,11 @@ int main(int argc, char** argv) {
             }
         } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
             app.user_fps = parse_fps_str(argv[++i]);
+        } else if (strcmp(argv[i], "--fade-in") == 0 && i + 1 < argc) {
+            int fm = (int)strtol(argv[++i], NULL, 10);
+            if (fm < 0) fm = 0;
+            if (fm > 3000) fm = 3000;
+            app.fade_in_ms = fm;
         } else if (strcmp(argv[i], "--namespace") == 0 && i + 1 < argc) {
             snprintf(app.ns_str, sizeof(app.ns_str), "%s", argv[++i]);
         } else if (argv[i][0] == '-') {
@@ -2042,6 +2116,10 @@ int main(int argc, char** argv) {
     probe_power_supplies(app.power_supplies_path, &app.has_charger, &app.on_battery);
     app.last_battery_check = now_monotonic();
     resolve_auto_poster_path(&app);
+
+    if (app.fade_in_ms > 0 && !app.is_preview) {
+        app.fading_in = true;
+    }
 
     // 1. Connect to Wayland and create layer surface BEFORE fork/EGL so we know exact output size
     app.display = wl_display_connect(NULL);
@@ -2228,7 +2306,8 @@ int main(int argc, char** argv) {
             app.last_battery_check = now;
         }
 
-        bool physics_active = app.has_anim ||
+        bool physics_active = app.fading_in ||
+                              app.has_anim ||
                               (app.ws_x != app.ws_target || app.ws_v != 0.0f) ||
                               pointer_input_active(&app, now) ||
                               (app.gaze_x != 0.0f || app.gaze_y != 0.0f) ||

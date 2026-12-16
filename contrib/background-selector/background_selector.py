@@ -152,6 +152,9 @@ def web_scenes(catalog):
                     'poster':str(poster_of(source)),'media':str(media),'order':order})
     return sorted(out,key=lambda i:(i['order'],i['label']))
 
+VIDEO_EXTS=('.mp4','.m4v','.mov','.webm','.mkv','.avi','.mpeg','.mpg','.ts','.m2ts','.mts','.wmv','.asf','.flv','.f4v','.ogv','.3gp','.3g2','.apng','.gif')
+THEME_EXTS=('.png','.jpg','.jpeg','.webp','.avif','.bmp')+VIDEO_EXTS
+
 def choices(category):
     if category=='screensaver':
         catalog=json.loads(CATALOG.read_text())
@@ -166,12 +169,12 @@ def choices(category):
     if category=='theme':
         theme_file=H/'.local/state/omarchy/current/theme.name'
         theme=theme_file.read_text().strip() if theme_file.exists() else ''
-        roots=[H/'.local/state/omarchy/current/theme/backgrounds',H/'.config/omarchy/backgrounds'/theme]
+        roots=[H/'.local/state/omarchy/current/theme/backgrounds',H/'.config/omarchy/backgrounds'/theme,H/'Wallpapers/Videos']
         out=[];seen=set()
         for root in roots:
             if not root.is_dir():continue
             for p in sorted(root.iterdir()):
-                if p.is_file() and p.suffix.lower() in ('.png','.jpg','.jpeg','.webp','.avif','.gif','.bmp','.mp4','.webm'):
+                if p.is_file() and p.suffix.lower() in THEME_EXTS:
                     key=str(p.resolve())
                     if key not in seen:out.append({'id':key,'label':p.stem,'path':key});seen.add(key)
         return out
@@ -181,7 +184,7 @@ def apply(category,item):
     if category=='theme':
         path=Path(item['path'])
         if not path.is_file():raise ValueError('background no longer available')
-        run(AMBIENT,'stop');run('omarchy-theme-bg-set',path)
+        run(AMBIENT,'set-background',path)
     else:run(AMBIENT,'start',item['source'],item.get('choice',''))
 
 def resolution_conf(source):
