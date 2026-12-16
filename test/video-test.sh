@@ -983,6 +983,22 @@ int main(int argc, char** argv) {
     hypr_sync_yuv(app);
     assert(mh.yuv_cmds == 10);
 
+    // HDR detection on Hyprland j/monitors JSON disables Path A NV12 external
+    // textures (Hyprland 0.57 skips SH_FEAT_CM on SH_FRAG_EXT, washing out SDR
+    // video on HDR screens), while SDR monitors keep NV12 active.
+    assert(om_vd_monitors_json_has_hdr(
+        "[{\"name\":\"eDP-1\",\"colorManagementPreset\":\"hdr\"}]", ""));
+    assert(om_vd_monitors_json_has_hdr(
+        "[{\"name\":\"eDP-1\",\"colorManagementPreset\":\"hdredid\"}]", "eDP-1"));
+    assert(!om_vd_monitors_json_has_hdr(
+        "[{\"name\":\"eDP-1\",\"colorManagementPreset\":\"srgb\"},{\"name\":\"DP-1\",\"colorManagementPreset\":\"hdr\"}]",
+        "eDP-1"));
+    assert(om_vd_monitors_json_has_hdr(
+        "[{\"name\":\"eDP-1\",\"colorManagementPreset\":\"srgb\"},{\"name\":\"DP-1\",\"colorManagementPreset\":\"hdr\"}]",
+        "DP-1"));
+    assert(!om_vd_monitors_json_has_hdr(
+        "[{\"name\":\"HDMI-A-3\",\"colorManagementPreset\":\"srgb\"}]", ""));
+
     // Clean exit -> resets remaining outputs to auto auto once.
     app_cleanup(app);
     assert(mh.yuv_cmds == 12);

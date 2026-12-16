@@ -2389,6 +2389,9 @@ static bool init_mpv_engine(App* app) {
     mpv_set_opt(app->mpv, "panscan", "1.0");
     mpv_set_opt(app->mpv, "keep-open", "yes");
     mpv_set_opt(app->mpv, "video-sync", "audio");
+    // Render SDR cleanly into our 8-bit XRGB8888 surface so Hyprland's
+    // color-management shader handles SDR->HDR mapping on HDR displays.
+    mpv_set_opt(app->mpv, "target-colorspace-hint", "no");
 
     // Low-RAM (<= 2560 MiB MemTotal) vs standard hwdec frame budget. A local
     // file needs little demuxer cache: 8 MiB holds over a second of 4K.

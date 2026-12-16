@@ -637,6 +637,18 @@ assert "owe render-status via shim returns idle JSON" \
 assert "owe warm & intro-prepare succeed cleanly" bash -c "'$shim' warm && '$shim' intro-prepare /nonexistent"
 assert "owe --version reports omarchy-ambient 1:1 compat" bash -c "'$shim' --version | grep -q 'owe-compat 1:1'"
 assert "owe current prints current background basename" bash -c "[[ \$('$shim' current) == *.png || \$('$shim' current) == *.mp4 || \$('$shim' current) == none ]]"
+assert "owe refresh invokes on_background_change cleanly" bash -c "'$shim' refresh"
+# Switching to a plain still while an Ambient unit is active must stop Ambient
+# so a theme switch to a still always replaces the background.
+printf 'source=video\nchoice=%s\n' "$theme/clip.mp4" >"$XDG_CONFIG_HOME/omarchy/ambient/background.conf"
+stub systemctl 'printf "%s\n" "$*" >>"$HOME/systemctl.calls"; [[ $* == *"is-active omarchy-ambient"* ]] && exit 0; exit 0'
+: >"$HOME/systemctl.calls"
+ln -sfn "$theme/plain.png" "$link"
+touch "$link"
+"$AMBIENT" _on-bg-change
+assert "plain still stops active Ambient unit on theme switch" grep -q -- '--user stop omarchy-ambient' "$HOME/systemctl.calls"
+assert "plain still clears saved live background" test ! -e "$XDG_CONFIG_HOME/omarchy/ambient/background.conf"
+owed_systemd both
 assert "preview video exits 3 on <=2.5 GiB RAM (mini low-RAM gate)" \
   bash -c "OMARCHY_AMBIENT_TEST_MEM_TOTAL_KB=1887436 '$AMBIENT' preview video eDP-1 0,0,768,475 28 '$theme/clip.mp4' >/dev/null 2>&1; [[ \$? -eq 3 ]]"
 "$AMBIENT" owe-takeover off

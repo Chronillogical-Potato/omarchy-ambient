@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 typedef struct {
     double x, y, w, h;
@@ -906,6 +907,84 @@ static inline void om_vd_dmabuf_dims(int coded_w, int coded_h, OmVdRect visible,
     }
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
+}
+
+// Parse a Hyprland `j/monitors` JSON reply and return true if any targeted
+// monitor (all monitors when `output_filter` is empty/"all"/"*") runs in an
+// HDR color-management preset (`"hdr"` or `"hdredid"`). Hyprland 0.57 draws
+// `GL_TEXTURE_EXTERNAL_OES` via `SH_FRAG_EXT` without `SH_FEAT_CM` (sRGB->HDR
+// EOTF), which washes out SDR video on HDR displays; callers must avoid Path A
+// NV12 (`TEXTURE_EXTERNAL`) and use `GL_TEXTURE_2D` RGBX (Path B VPP or
+// omarchy-ambient-video) so Hyprland applies color management cleanly.
+static inline bool om_vd_monitors_json_has_hdr(const char* json, const char* output_filter) {
+    if (!json || !*json) return false;
+    bool filter_all = !output_filter || !*output_filter ||
+                      strcmp(output_filter, "all") == 0 || strcmp(output_filter, "*") == 0;
+    const char* p = json;
+    while (*p) {
+        if (*p != '{') { p++; continue; }
+        int depth = 0;
+        bool in_str = false;
+        const char* obj_start = p;
+        const char* obj_end = NULL;
+        for (const char* q = p; *q; q++) {
+            if (in_str) {
+                if (*q == '\\' && q[1]) { q++; continue; }
+                if (*q == '"') in_str = false;
+                continue;
+            }
+            if (*q == '"') { in_str = true; continue; }
+            if (*q == '{') depth++;
+            else if (*q == '}') {
+                depth--;
+                if (depth == 0) { obj_end = q + 1; break; }
+            }
+        }
+        if (!obj_end) break;
+        bool matched = filter_all;
+        if (!matched) {
+            const char* np = obj_start;
+            while (np < obj_end) {
+                np = strstr(np, "\"name\"");
+                if (!np || np >= obj_end) break;
+                np += 6;
+                while (np < obj_end && (*np == ' ' || *np == '\t' || *np == ':' || *np == '\n' || *np == '\r')) np++;
+                if (np < obj_end && *np == '"') {
+                    np++;
+                    const char* ne = np;
+                    while (ne < obj_end && *ne != '"') ne++;
+                    size_t fl = strlen(output_filter);
+                    if ((size_t)(ne - np) == fl && strncmp(np, output_filter, fl) == 0) {
+                        matched = true;
+                        break;
+                    }
+                    np = ne;
+                }
+            }
+        }
+        if (matched) {
+            const char* cp = obj_start;
+            while (cp < obj_end) {
+                cp = strstr(cp, "\"colorManagementPreset\"");
+                if (!cp || cp >= obj_end) break;
+                cp += 23;
+                while (cp < obj_end && (*cp == ' ' || *cp == '\t' || *cp == ':' || *cp == '\n' || *cp == '\r')) cp++;
+                if (cp < obj_end && *cp == '"') {
+                    cp++;
+                    const char* ce = cp;
+                    while (ce < obj_end && *ce != '"') ce++;
+                    size_t cl = (size_t)(ce - cp);
+                    if ((cl == 3 && strncasecmp(cp, "hdr", 3) == 0) ||
+                        (cl == 7 && strncasecmp(cp, "hdredid", 7) == 0)) {
+                        return true;
+                    }
+                    cp = ce;
+                }
+            }
+        }
+        p = obj_end;
+    }
+    return false;
 }
 
 #endif // OMARCHY_AMBIENT_VDIRECT_UTIL_H

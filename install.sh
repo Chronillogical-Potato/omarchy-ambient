@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install omarchy-ambient and its ASCII scenes for the current user. No sudo.
+# Install omarchy-ambient, its unified background & theme selector, and scenes for the current user. No sudo.
 #
 #   curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-ambient/main/install.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-ambient/main/install.sh | bash -s -- --uninstall
@@ -174,9 +174,11 @@ bind_shortcut() {
   chmod 644 "$temp"
   mv -fT "$temp" "$shortcut"
   fingerprint "$shortcut" >"$selector/shortcut-sum"
-  grep -qF "$shortcut_require" "$hyprland_lua" && return 0
-  [[ -z $(tail -c1 "$hyprland_lua") ]] || printf '\n' >>"$hyprland_lua"
-  printf '%s\n%s\n%s\n' "$require_begin" "$shortcut_require" "$require_end" >>"$hyprland_lua"
+  grep -qF "$shortcut_require" "$hyprland_lua" || {
+    [[ -z $(tail -c1 "$hyprland_lua") ]] || printf '\n' >>"$hyprland_lua"
+    printf '%s\n%s\n%s\n' "$require_begin" "$shortcut_require" "$require_end" >>"$hyprland_lua"
+  }
+  hyprctl reload >/dev/null 2>&1 || true
 }
 
 unbind_shortcut() {
@@ -197,6 +199,7 @@ unbind_shortcut() {
       save "$shortcut" "$(basename "$shortcut")"
     fi
   fi
+  hyprctl reload >/dev/null 2>&1 || true
 }
 
 # omarchy-ambient replaces OWE while it is installed (owe_takeover). Its own
@@ -336,9 +339,6 @@ case $(uname -m) in
   *) die "$(uname -m) is not supported" ;;
 esac
 command -v hyprctl >/dev/null || die "this needs Omarchy on Hyprland"
-# Omarchy can ship omarchy-ambient with its selector; then there is nothing to add.
-[[ ! -x /usr/bin/omarchy-ambient-select ]] ||
-  die "this system already ships omarchy-ambient and its selector: open it with omarchy-ambient-select"
 # The selector is an Omarchy plugin, and plugins arrived in Omarchy 4.0.
 plugins || die "this needs Omarchy 4.0 or newer"
 
@@ -396,30 +396,26 @@ fi
 mkdir -p "$bindir" "$selector" "$config/omarchy/ambient/sources" "$config/omarchy/plugins" \
   "$cache/omarchy/ambient-selector"
 
-# Omarchy's own package wins over the copy in the bundle.
-if [[ -x /usr/bin/omarchy-ambient ]]; then
-  ln -sfn /usr/bin/omarchy-ambient "$bindir/omarchy-ambient"
-else
-  rm -f "$bindir/omarchy-ambient"
-  install -Dm755 "$b/ambient/bin/omarchy-ambient" "$bindir/omarchy-ambient"
-  mkdir -p "$HOME/.local/lib" "$HOME/.local/share/omarchy-ambient"
-  rm -rf "$HOME/.local/lib/omarchy-ambient" "$HOME/.local/share/omarchy-ambient/sources"
-  cp -r "$b/ambient/lib/omarchy-ambient" "$HOME/.local/lib/"
-  cp -r "$b/ambient/share/omarchy-ambient/sources" "$HOME/.local/share/omarchy-ambient/"
-  : >"$selector/copied-ambient"
-fi
+# Always install this release's omarchy-ambient under ~/.local so the bundle's
+# engines (vdirect, gl, svg, 1:1 owe CLI) work even over an older /usr package;
+# --uninstall removes ~/.local and restores whatever was here before.
+rm -f "$bindir/omarchy-ambient"
+install -Dm755 "$b/ambient/bin/omarchy-ambient" "$bindir/omarchy-ambient"
+mkdir -p "$HOME/.local/lib" "$HOME/.local/share/omarchy-ambient"
+rm -rf "$HOME/.local/lib/omarchy-ambient" "$HOME/.local/share/omarchy-ambient/sources"
+cp -r "$b/ambient/lib/omarchy-ambient" "$HOME/.local/lib/"
+cp -r "$b/ambient/share/omarchy-ambient/sources" "$HOME/.local/share/omarchy-ambient/"
+: >"$selector/copied-ambient"
 
 # The native SVG renderer is optional: where its libraries are missing, SVG
 # scenes are drawn by WebKitGTK instead, so that earns a line and no more.
 svg_renderer=$HOME/.local/lib/omarchy-ambient/svg/omarchy-ambient-svg
-[[ ! -x /usr/bin/omarchy-ambient ]] || svg_renderer=/usr/lib/omarchy-ambient/svg/omarchy-ambient-svg
 if [[ -f $svg_renderer ]]; then
   absent=$({ ldd "$svg_renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
   [[ -z $absent ]] ||
     say "The native SVG renderer lacks libraries here (${absent% }): SVG scenes are drawn by WebKitGTK until they are installed."
 fi
 video_renderer=$HOME/.local/lib/omarchy-ambient/video/omarchy-ambient-video
-[[ ! -x /usr/bin/omarchy-ambient ]] || video_renderer=/usr/lib/omarchy-ambient/video/omarchy-ambient-video
 if [[ -f $video_renderer ]]; then
   absent=$({ ldd "$video_renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
   [[ -z $absent ]] ||
@@ -432,7 +428,6 @@ if [[ -f $vdirect_renderer ]]; then
     say "The zero-GL video engine lacks libraries here (${absent% }): videos play in omarchy-ambient-video until libva and ffmpeg are installed."
 fi
 gl_renderer=$HOME/.local/lib/omarchy-ambient/gl/omarchy-ambient-gl
-[[ ! -x /usr/bin/omarchy-ambient ]] || gl_renderer=/usr/lib/omarchy-ambient/gl/omarchy-ambient-gl
 if [[ -f $gl_renderer ]]; then
   absent=$({ ldd "$gl_renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
   [[ -z $absent ]] ||
@@ -549,8 +544,10 @@ fi
 say ""
 say "Installed $(<"$b/VERSION")."
 say ""
-say "Try one:     omarchy-ambient start sand-clock-galaxy"
-say "Background:  omarchy-ambient-select background"
+say "Backgrounds: Super+Ctrl+Space / Super+Ctrl+W  (omarchy-ambient-select backgrounds)"
+say "Themes:      Super+Shift+Ctrl+Space / Super+Ctrl+T  (omarchy-ambient-select themes)"
+say "View mode:   Tab or G inside the selector to morph Carousel <-> Tiles"
 say "Screensaver: omarchy-ambient-select screensaver"
+say "Try one:     omarchy-ambient start sand-clock-galaxy"
 say "Back:        omarchy-ambient stop"
 [[ :$PATH: == *:"$bindir":* ]] || say "Add $bindir to your PATH."

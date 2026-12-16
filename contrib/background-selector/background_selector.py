@@ -1399,6 +1399,13 @@ def apply_theme(name):
         hit = next((t for t in themes if t['label'].lower() == lowered), None)
     if hit is None:
         raise ValueError(f'unknown theme: {name}')
+    # A theme switch must always apply the new theme's background: stop any
+    # live Ambient scene/video before omarchy-theme-set swaps the theme.
+    if (_state_dir() / 'ambient').exists():
+        try:
+            _mod('subprocess').run([AMBIENT, 'stop'], stdout=_mod('subprocess').DEVNULL, stderr=_mod('subprocess').DEVNULL, check=False)
+        except OSError:
+            pass
     run('omarchy-theme-set', hit['id'])
 
 

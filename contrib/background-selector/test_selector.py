@@ -591,6 +591,15 @@ class ThemeIndexerAndLifecycle(unittest.TestCase):
    m.main(['--apply-theme','Tokyo Night'])
    run.assert_called_once_with('omarchy-theme-set','tokyo-night')
    run.reset_mock()
+   # When a live Ambient scene/video is active, --apply-theme stops it first.
+   amb_state=m._state_dir()/'ambient';amb_state.parent.mkdir(parents=True,exist_ok=True);amb_state.write_text('video\n')
+   with patch.object(m._mod('subprocess'),'run') as sp_run:
+    m.main(['--apply-theme','Tokyo Night'])
+    sp_run.assert_called_once()
+    self.assertEqual(sp_run.call_args.args[0],[m.AMBIENT,'stop'])
+   amb_state.unlink()
+   run.assert_called_once_with('omarchy-theme-set','tokyo-night')
+   run.reset_mock()
    for protected in ('tokyo-night','catppuccin','dev-linked','../escape'):
     with self.assertRaises(ValueError):m.main(['--delete-theme',protected])
    run.assert_not_called()

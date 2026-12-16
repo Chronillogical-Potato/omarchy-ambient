@@ -73,10 +73,15 @@ curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-ambient/main/ins
 ```
 
 It needs Omarchy 4.0 or newer, on x86_64 or ARM64.
-It installs for your user under `~/.local`, without sudo, and verifies the download.
-Remove it with the same command, ending in `| bash -s -- --uninstall`.
-After the install, Super+Ctrl+Space opens the selector in place of Omarchy's
-background menu, and the uninstall gives the shortcut back.
+It installs for your user under `~/.local`, without sudo, verifies the download,
+replaces OWE reversibly (with 1:1 `owe` CLI compatibility), and warms the
+selector caches. Remove it with the same command, ending in
+`| bash -s -- --uninstall` (which hands OWE and your shortcuts right back).
+After the install:
+- `Super+Ctrl+Space` or `Super+Ctrl+W` opens the unified **Backgrounds** selector (5 categories: **Images**, **Parallax**, **Videos**, **Animated**, **Web**)
+- `Super+Shift+Ctrl+Space` or `Super+Ctrl+T` opens the unified **Themes** selector (with live `colors.toml` palette swatches)
+- `Tab` or `G` smoothly morphs between **Carousel** and **Tiles Grid**
+
 Updates and the uninstall only replace or remove files that are still as the
 installer left them: a scene or shortcut you edit afterwards stays where it is,
 and anything it cannot check is moved to `~/.local/share/omarchy-ambient-saved`
@@ -84,7 +89,8 @@ instead of deleted. A file you keep as a symlink is never written through.
 
 ```sh
 omarchy-ambient start sand-clock-galaxy            # try one
-omarchy-ambient-select background                  # pick the background, with live previews
+omarchy-ambient-select backgrounds                 # 5-category background selector (Carousel <-> Tiles)
+omarchy-ambient-select themes                      # theme selector with colors.toml swatches
 omarchy-ambient-select screensaver                 # pick the screensaver, the same way
 omarchy-ambient stop                               # back to your wallpaper
 ```

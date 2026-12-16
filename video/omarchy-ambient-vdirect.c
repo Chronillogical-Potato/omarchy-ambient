@@ -317,6 +317,7 @@ struct App {
     char hypr_buf[4096];
     size_t hypr_len;
     bool nv12_ext;
+    bool hdr_output;
     bool yuv_create_immed;
     bool p010_ext;       // the plugin samples P010 as well
     bool yuv_overrides;  // the plugin accepts `ambient yuv <OUTPUT> <matrix> <range>`
@@ -682,6 +683,21 @@ static void hypr_query_caps(App* app) {
         app->hypr_yuv_dirty = app->yuv_overrides && !strstr(buf, "yuv_overrides=none") &&
                               !strstr(buf, "\"yuv_overrides\":\"none\"");
         if (!strstr(buf, "unknown request")) app->hypr_plugin = true;
+    }
+    // Hyprland 0.57 renders GL_TEXTURE_EXTERNAL_OES via SH_FRAG_EXT without
+    // SH_FEAT_CM (sRGB->HDR EOTF), washing out SDR video on HDR monitors.
+    // Disable Path A NV12/P010 external-texture import on HDR outputs so
+    // vdirect uses GL_TEXTURE_2D RGBX (Path B VPP) or hands over to
+    // omarchy-ambient-video, both of which go through Hyprland CM in SDR.
+    if (app->nv12_ext && app->hypr_sock[0]) {
+        char mon_buf[16384];
+        if (hypr_query(app->hypr_sock, "j/monitors", mon_buf, sizeof(mon_buf)) &&
+            om_vd_monitors_json_has_hdr(mon_buf, app->output_filter)) {
+            app->hdr_output = true;
+            app->nv12_ext = false;
+            app->p010_ext = false;
+            app->yuv_overrides = false;
+        }
     }
 }
 

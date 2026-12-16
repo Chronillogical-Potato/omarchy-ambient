@@ -2181,6 +2181,14 @@ handle_background_link() {
     if [[ -n $loop ]]; then
       playing "$loop" && return 0
     elif [[ -z $(find_theme_intro "$target") ]]; then
+      # A plain still belongs to the shell: end any live Ambient scene/video or
+      # in-flight intro so a theme switch to a still always replaces the background.
+      stop_active_intro
+      if systemctl --user -q is-active "$UNIT" 2>/dev/null; then
+        clear_background
+        systemctl --user stop "$UNIT" >/dev/null 2>&1 || true
+        omarchy-shell -q background setSuspended false >/dev/null 2>&1 || true
+      fi
       return 0  # a plain still
     fi
   fi
@@ -2776,6 +2784,10 @@ owe_intro_cmd() {
   target=$(readlink -f "$STATE_DIR/current/background" 2>/dev/null || true)
   load_hyprland_plugin >/dev/null 2>&1 || true
   stop_active_intro
+  if systemctl --user -q is-active "$UNIT" 2>/dev/null; then
+    clear_background
+    systemctl --user stop "$UNIT" >/dev/null 2>&1 || true
+  fi
   mkdir -p "$RUN_DIR"
   if $hold; then
     printf '%s\n' "$video" >"$RUN_DIR/intro-hold"
@@ -2795,7 +2807,7 @@ owe_intro_cmd() {
   else
     "$vbin" "${args[@]}" "$video" </dev/null >/dev/null 2>&1
   fi
-  $refresh && on_bg_change >/dev/null 2>&1 || true
+  $refresh && on_background_change >/dev/null 2>&1 || true
   return 0
 }
 
@@ -2826,7 +2838,7 @@ owe_compat_dispatch() {
       fi
       ;;
     current) owe_current_name ;;
-    refresh) on_bg_change ;;
+    refresh) on_background_change ;;
     pause)
       if [[ -S $VIDEO_SOCK ]]; then
         video_ipc '{"cmd":"pause"}' >/dev/null 2>&1 || fail "could not pause video background"
