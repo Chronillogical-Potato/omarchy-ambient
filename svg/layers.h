@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -26,7 +27,17 @@
 #define OM_MAX_LAYERS 32
 #define OM_MAX_SVG_BYTES (32u * 1024u * 1024u)
 #define OM_MEMFD_MAGIC 0x4F4D5356u // "OMSV"
-#define OM_MEMFD_VERSION 1u
+#define OM_MEMFD_VERSION 2u
+
+// OmMemfdLayer.flags
+#define OM_LAYER_FLAG_OPAQUE 1u // every texel of the layer has alpha 255
+// OmMemfdLayer.occ_mask: one bit per cell of the OM_OCC_GRID x OM_OCC_GRID
+// grid the renderer draws a layer with, bit (row * OM_OCC_GRID + column), row
+// 0 at the top. A clear bit is a cell no texel of the layer can show in.
+// OmMemfdLayer.opq_mask: the same grid, a set bit for a cell every texel of
+// which is opaque. Such a cell is drawn without blending.
+#define OM_OCC_GRID 8
+#define OM_OCC_FULL UINT64_MAX
 
 enum {
     OM_ANCHOR_BOTTOM = 0,
@@ -101,7 +112,20 @@ typedef struct {
     int32_t shader;
     int32_t blend;
     uint32_t data_bytes;
+    uint32_t flags;
+    uint64_t occ_mask;
+    uint64_t opq_mask;
 } OmMemfdLayer;
+
+// What --check says of a rasterized layer.
+typedef struct {
+    char id[128];
+    uint32_t tex_w, tex_h;
+    float rect_x, rect_y, rect_w, rect_h;
+    uint32_t flags;
+    uint64_t occ_mask;
+    uint64_t opq_mask;
+} OmLayerStat;
 
 static inline bool om_write_all(int fd, const void* buf, size_t len) {
     const uint8_t* p = (const uint8_t*)buf;
@@ -115,6 +139,151 @@ static inline bool om_write_all(int fd, const void* buf, size_t len) {
         len -= (size_t)n;
     }
     return true;
+}
+
+// ------------------------------------------------------------------ Layer coverage
+
+static inline int om_popcount64(uint64_t v) {
+    int n = 0;
+    while (v) {
+        v &= v - 1;
+        n++;
+    }
+    return n;
+}
+
+// The texels a grid cell can sample along one axis of `extent` texels: its
+// own, and one more on each side, which GL_LINEAR blends in at the cell's
+// edges.
+static inline void om_occ_span(uint32_t cell, uint32_t extent, uint32_t* lo, uint32_t* hi) {
+    uint64_t a = (uint64_t)cell * extent / OM_OCC_GRID;
+    uint64_t b = ((uint64_t)(cell + 1) * extent + (OM_OCC_GRID - 1)) / OM_OCC_GRID;
+    *lo = a > 0 ? (uint32_t)a - 1 : 0;
+    *hi = b + 1 < extent ? (uint32_t)b + 1 : extent;
+}
+
+// Is every texel of a tex_w x tex_h block of premultiplied ARGB32 opaque?
+static inline bool om_pixels_opaque(const uint8_t* pixels, size_t stride, uint32_t tex_w, uint32_t tex_h) {
+    if (tex_w == 0 || tex_h == 0) return false;
+    for (uint32_t y = 0; y < tex_h; y++) {
+        const uint32_t* row = (const uint32_t*)(pixels + (size_t)y * stride);
+        uint32_t all = 0xff000000u;
+        for (uint32_t x = 0; x < tex_w; x++) all &= row[x];
+        if (all != 0xff000000u) return false;
+    }
+    return true;
+}
+
+// Which cells of the grid hold a texel that shows (alpha above zero), and
+// which hold opaque texels only, from the same block. A cell is read with
+// the texel around it that GL_LINEAR reaches.
+static inline void om_pixels_cells(const uint8_t* pixels, size_t stride, uint32_t tex_w, uint32_t tex_h,
+                                   uint64_t* out_occ, uint64_t* out_opq) {
+    uint64_t occ = 0, opq = 0;
+    for (uint32_t cy = 0; cy < OM_OCC_GRID && tex_w > 0 && tex_h > 0; cy++) {
+        uint32_t y0, y1;
+        om_occ_span(cy, tex_h, &y0, &y1);
+        for (uint32_t cx = 0; cx < OM_OCC_GRID; cx++) {
+            uint32_t x0, x1;
+            om_occ_span(cx, tex_w, &x0, &x1);
+            uint32_t any = 0, all = 0xff000000u;
+            for (uint32_t y = y0; y < y1; y++) {
+                const uint32_t* row = (const uint32_t*)(pixels + (size_t)y * stride);
+                for (uint32_t x = x0; x < x1; x++) {
+                    any |= row[x];
+                    all &= row[x];
+                }
+                // Something shows and something is not opaque: both are known.
+                if ((any & 0xff000000u) && all != 0xff000000u) break;
+            }
+            uint64_t bit = 1ull << (cy * OM_OCC_GRID + cx);
+            if (any & 0xff000000u) occ |= bit;
+            if (all == 0xff000000u) opq |= bit;
+        }
+    }
+    *out_occ = occ;
+    *out_opq = opq;
+}
+
+static inline uint64_t om_pixels_occupancy(const uint8_t* pixels, size_t stride, uint32_t tex_w, uint32_t tex_h) {
+    uint64_t occ, opq;
+    om_pixels_cells(pixels, stride, tex_w, tex_h, &occ, &opq);
+    return occ;
+}
+
+// The cells a layer can show in once it moves its texels about: the ripple
+// shader reads up to a cell sideways, and a scrolling layer wraps along its
+// axis, so every cell of a row (or column) shows what any of them holds.
+static inline uint64_t om_occ_finalize(uint64_t mask, float scroll_x, float scroll_y, int shader) {
+    if (shader == OM_SHADER_WATER_RIPPLE) {
+        const uint64_t not_left = 0xfefefefefefefefeull, not_right = 0x7f7f7f7f7f7f7f7full;
+        uint64_t wide = mask | ((mask << 1) & not_left) | ((mask >> 1) & not_right);
+        mask = wide | (wide << OM_OCC_GRID) | (wide >> OM_OCC_GRID);
+    }
+    if (scroll_x != 0.0f) {
+        for (int cy = 0; cy < OM_OCC_GRID; cy++) {
+            uint64_t row = 0xffull << (cy * OM_OCC_GRID);
+            if (mask & row) mask |= row;
+        }
+    }
+    if (scroll_y != 0.0f) {
+        uint64_t cols = 0;
+        for (int cy = 0; cy < OM_OCC_GRID; cy++) cols |= (mask >> (cy * OM_OCC_GRID)) & 0xffull;
+        mask = cols * 0x0101010101010101ull;
+    }
+    return mask;
+}
+
+// The cells that stay opaque through the same: one the ripple may read a
+// neighbour of needs its neighbours opaque too (the texture's own edge
+// repeats its last texel), and a scrolling layer its whole row or column.
+static inline uint64_t om_opq_finalize(uint64_t mask, float scroll_x, float scroll_y, int shader) {
+    if (shader == OM_SHADER_WATER_RIPPLE) {
+        const uint64_t left_col = 0x0101010101010101ull, right_col = 0x8080808080808080ull;
+        const uint64_t top_row = 0xffull, bottom_row = 0xffull << 56;
+        uint64_t narrow = mask & ((mask << 1) | left_col) & ((mask >> 1) | right_col);
+        mask = narrow & ((narrow << OM_OCC_GRID) | top_row) & ((narrow >> OM_OCC_GRID) | bottom_row);
+    }
+    if (scroll_x != 0.0f) {
+        for (int cy = 0; cy < OM_OCC_GRID; cy++) {
+            uint64_t row = 0xffull << (cy * OM_OCC_GRID);
+            if ((mask & row) != row) mask &= ~row;
+        }
+    }
+    if (scroll_y != 0.0f) {
+        uint64_t cols = 0xffull;
+        for (int cy = 0; cy < OM_OCC_GRID; cy++) cols &= (mask >> (cy * OM_OCC_GRID)) & 0xffull;
+        mask = cols * 0x0101010101010101ull;
+    }
+    return mask;
+}
+
+// The opaque cells worth a draw of their own: a quarter of what the layer
+// shows at least. Fewer would cost more in draw calls and blend switches
+// than they save in blending.
+static inline uint64_t om_opq_drawn(uint64_t occ, uint64_t opq) {
+    opq &= occ;
+    return om_popcount64(opq) * 4 >= om_popcount64(occ) ? opq : 0;
+}
+
+// Runs of neighbouring set bits, in bit order: what the renderer draws with
+// one call each. Returns how many it wrote (32 at most: 64 cells, every other
+// one set).
+static inline int om_occ_runs(uint64_t mask, uint8_t* starts, uint8_t* lengths) {
+    int n = 0;
+    int i = 0;
+    while (i < 64) {
+        if (!((mask >> i) & 1ull)) {
+            i++;
+            continue;
+        }
+        int start = i;
+        while (i < 64 && ((mask >> i) & 1ull)) i++;
+        starts[n] = (uint8_t)start;
+        lengths[n] = (uint8_t)(i - start);
+        n++;
+    }
+    return n;
 }
 
 static inline char* om_read_file_all(const char* path, size_t* out_len) {
@@ -912,10 +1081,13 @@ static inline int om_svg_render_poster(const char* scene_path, const char* out_p
 }
 
 // Executed inside the short-lived pre-EGL forked child; writes all layers to memfd and _exit()s.
-static inline int om_rasterize_to_memfd_child(int memfd, const char* scene_path,
+// `stats`, when given, gets one entry per layer written (max_stats at most).
+static inline int om_rasterize_to_memfd_stats(int memfd, const char* scene_path,
                                               int phys_w, int phys_h,
                                               bool on_battery, bool is_preview,
-                                              const char* auto_poster_path) {
+                                              const char* auto_poster_path,
+                                              OmLayerStat* stats, int max_stats, int* out_stats) {
+    if (out_stats) *out_stats = 0;
     xmlInitParser();
     size_t raw_len = 0;
     char* raw = om_read_file_all(scene_path, &raw_len);
@@ -1078,25 +1250,41 @@ static inline int om_rasterize_to_memfd_child(int memfd, const char* scene_path,
         // Skip completely empty / transparent layers (including .only-light/.only-dark)
         if (max_x < min_x || max_y < min_y) continue;
 
-        // Pad by 2 px for clean GL_LINEAR filtering
-        min_x = min_x > 2 ? min_x - 2 : 0;
-        min_y = min_y > 2 ? min_y - 2 : 0;
-        max_x = max_x + 2 < canvas_w ? max_x + 2 : canvas_w - 1;
-        max_y = max_y + 2 < canvas_h ? max_y + 2 : canvas_h - 1;
+        // A layer whose every texel is opaque can be drawn without blending.
+        bool opaque = om_pixels_opaque(pixels + (size_t)min_y * (size_t)stride + (size_t)min_x * 4u,
+                                       (size_t)stride, (uint32_t)(max_x - min_x + 1), (uint32_t)(max_y - min_y + 1));
+
+        // Pad by 2 px for clean GL_LINEAR filtering. Only the bottom layer
+        // gives the padding up for being opaque: nothing shows under its edge.
+        if (!(opaque && written_layers == 0)) {
+            int tight_w = max_x - min_x, tight_h = max_y - min_y;
+            min_x = min_x > 2 ? min_x - 2 : 0;
+            min_y = min_y > 2 ? min_y - 2 : 0;
+            max_x = max_x + 2 < canvas_w ? max_x + 2 : canvas_w - 1;
+            max_y = max_y + 2 < canvas_h ? max_y + 2 : canvas_h - 1;
+            if (max_x - min_x != tight_w || max_y - min_y != tight_h) opaque = false;
+        }
 
         // Preserve full span along scrolling axes so GL_REPEAT wraps seamlessly
-        if (specs[i].scroll_x != 0.0f) {
+        if (specs[i].scroll_x != 0.0f && (min_x != 0 || max_x != canvas_w - 1)) {
             min_x = 0;
             max_x = canvas_w - 1;
+            opaque = false;
         }
-        if (specs[i].scroll_y != 0.0f) {
+        if (specs[i].scroll_y != 0.0f && (min_y != 0 || max_y != canvas_h - 1)) {
             min_y = 0;
             max_y = canvas_h - 1;
+            opaque = false;
         }
 
         uint32_t tw = (uint32_t)(max_x - min_x + 1);
         uint32_t th = (uint32_t)(max_y - min_y + 1);
         size_t row_bytes = (size_t)tw * 4u;
+        const uint8_t* tex_px = pixels + (size_t)min_y * (size_t)stride + (size_t)min_x * 4u;
+        uint64_t occ = OM_OCC_FULL, opq = OM_OCC_FULL;
+        if (!opaque) om_pixels_cells(tex_px, (size_t)stride, tw, th, &occ, &opq);
+        occ = om_occ_finalize(occ, specs[i].scroll_x, specs[i].scroll_y, specs[i].shader);
+        opq = om_opq_finalize(opq, specs[i].scroll_x, specs[i].scroll_y, specs[i].shader) & occ;
 
         OmMemfdLayer lh;
         memset(&lh, 0, sizeof(lh));
@@ -1119,6 +1307,24 @@ static inline int om_rasterize_to_memfd_child(int memfd, const char* scene_path,
         lh.shader = specs[i].shader;
         lh.blend = specs[i].blend;
         lh.data_bytes = (uint32_t)(row_bytes * (size_t)th);
+        lh.flags = opaque ? OM_LAYER_FLAG_OPAQUE : 0u;
+        lh.occ_mask = occ;
+        lh.opq_mask = opq;
+        if (stats && (int)written_layers < max_stats) {
+            OmLayerStat* st = &stats[written_layers];
+            memset(st, 0, sizeof(*st));
+            memcpy(st->id, specs[i].id, sizeof(st->id));
+            st->id[sizeof(st->id) - 1] = '\0';
+            st->tex_w = tw;
+            st->tex_h = th;
+            st->rect_x = lh.rect_x;
+            st->rect_y = lh.rect_y;
+            st->rect_w = lh.rect_w;
+            st->rect_h = lh.rect_h;
+            st->flags = lh.flags;
+            st->occ_mask = occ;
+            st->opq_mask = opq;
+        }
 
         if (!om_write_all(memfd, &lh, sizeof(lh))) {
             cairo_destroy(cr);
@@ -1162,6 +1368,22 @@ static inline int om_rasterize_to_memfd_child(int memfd, const char* scene_path,
             lh.tex_w = (uint32_t)canvas_w;
             lh.tex_h = (uint32_t)canvas_h;
             lh.data_bytes = (uint32_t)((size_t)canvas_w * (size_t)canvas_h * 4u);
+            lh.flags = om_pixels_opaque(pixels, (size_t)stride, lh.tex_w, lh.tex_h) ? OM_LAYER_FLAG_OPAQUE : 0u;
+            lh.occ_mask = lh.opq_mask = OM_OCC_FULL;
+            if (!(lh.flags & OM_LAYER_FLAG_OPAQUE)) {
+                om_pixels_cells(pixels, (size_t)stride, lh.tex_w, lh.tex_h, &lh.occ_mask, &lh.opq_mask);
+            }
+            if (stats && max_stats > 0) {
+                memset(&stats[0], 0, sizeof(stats[0]));
+                snprintf(stats[0].id, sizeof(stats[0].id), "(document)");
+                stats[0].tex_w = lh.tex_w;
+                stats[0].tex_h = lh.tex_h;
+                stats[0].rect_w = 1.0f;
+                stats[0].rect_h = 1.0f;
+                stats[0].flags = lh.flags;
+                stats[0].occ_mask = lh.occ_mask;
+                stats[0].opq_mask = lh.opq_mask;
+            }
             if (om_write_all(memfd, &lh, sizeof(lh))) {
                 for (int y = 0; y < canvas_h; y++) {
                     if (!om_write_all(memfd, pixels + (size_t)y * (size_t)stride, (size_t)canvas_w * 4u)) {
@@ -1181,9 +1403,71 @@ static inline int om_rasterize_to_memfd_child(int memfd, const char* scene_path,
         return 1;
     }
 
+    if (out_stats) *out_stats = (int)written_layers < max_stats ? (int)written_layers : max_stats;
+
     cairo_destroy(cr);
     cairo_surface_destroy(surface);
     g_object_unref(handle);
+    return 0;
+}
+
+static inline int om_rasterize_to_memfd_child(int memfd, const char* scene_path,
+                                              int phys_w, int phys_h,
+                                              bool on_battery, bool is_preview,
+                                              const char* auto_poster_path) {
+    return om_rasterize_to_memfd_stats(memfd, scene_path, phys_w, phys_h, on_battery, is_preview,
+                                       auto_poster_path, NULL, 0, NULL);
+}
+
+// --check: what the renderer will draw of each layer, from a rasterization at
+// 1280x720 thrown away right after. One line a layer and a total, on `out`.
+static inline int om_svg_print_coverage(const char* scene_path, FILE* out) {
+    int fd = memfd_create("omarchy-svg-check", MFD_CLOEXEC);
+    if (fd < 0) return 1;
+
+    OmLayerStat stats[OM_MAX_LAYERS];
+    int n = 0;
+    int rc = om_rasterize_to_memfd_stats(fd, scene_path, 1280, 720, false, false, "", stats, OM_MAX_LAYERS, &n);
+    close(fd);
+    if (rc != 0) return rc;
+
+    const int total_cells = OM_OCC_GRID * OM_OCC_GRID;
+    double drawn_area = 0.0, full_area = 0.0, unblended_area = 0.0;
+    int drawn_cells = 0, opaque_cells = 0;
+    for (int i = 0; i < n; i++) {
+        const OmLayerStat* st = &stats[i];
+        int cells = om_popcount64(st->occ_mask);
+        uint64_t unblended = om_opq_drawn(st->occ_mask, st->opq_mask);
+        int solid = om_popcount64(unblended);
+        uint8_t starts[32], lengths[32];
+        int runs = om_occ_runs(unblended, starts, lengths) +
+                   om_occ_runs(st->occ_mask & ~unblended, starts, lengths);
+        double area = (double)st->rect_w * (double)st->rect_h;
+        full_area += area;
+        drawn_area += area * (double)cells / (double)total_cells;
+        unblended_area += area * (double)solid / (double)total_cells;
+        drawn_cells += cells;
+        opaque_cells += solid;
+        fprintf(out, "layer %d %s: rect %.3f,%.3f %.3fx%.3f tex %ux%u %s cells %d/%d (%.1f%% culled) unblended %d/%d draws %d occ 0x%016llx opq 0x%016llx\n",
+                i, st->id, st->rect_x, st->rect_y, st->rect_w, st->rect_h, st->tex_w, st->tex_h,
+                (st->flags & OM_LAYER_FLAG_OPAQUE) ? "opaque" : "blended",
+                cells, total_cells, 100.0 * (double)(total_cells - cells) / (double)total_cells,
+                solid, cells, runs,
+                (unsigned long long)st->occ_mask, (unsigned long long)st->opq_mask);
+    }
+    bool l0_opaque = n > 0 && (stats[0].flags & OM_LAYER_FLAG_OPAQUE);
+    bool l0_full = n > 0 && stats[0].rect_x <= 0.0f && stats[0].rect_y <= 0.0f &&
+                   stats[0].rect_x + stats[0].rect_w >= 1.0f && stats[0].rect_y + stats[0].rect_h >= 1.0f;
+    fprintf(out, "coverage: %d layers, cells %d/%d drawn (%.1f%% culled), fill %.2fx -> %.2fx of the screen (%.1f%% less), "
+                 "unblended %.2fx (%.1f%% of what is drawn), layer0 %s%s unblended cells %d/%d\n",
+            n, drawn_cells, n * total_cells,
+            n > 0 ? 100.0 * (double)(n * total_cells - drawn_cells) / (double)(n * total_cells) : 0.0,
+            full_area, drawn_area, full_area > 0.0 ? 100.0 * (1.0 - drawn_area / full_area) : 0.0,
+            unblended_area, drawn_area > 0.0 ? 100.0 * unblended_area / drawn_area : 0.0,
+            l0_opaque ? "opaque" : "blended", l0_full ? " full-rect" : " partial-rect",
+            n > 0 ? om_popcount64(om_opq_drawn(stats[0].occ_mask, stats[0].opq_mask)) : 0,
+            n > 0 ? om_popcount64(stats[0].occ_mask) : 0);
+    (void)opaque_cells;
     return 0;
 }
 

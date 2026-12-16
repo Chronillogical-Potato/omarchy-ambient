@@ -324,11 +324,27 @@ assert "svg-stage.html injects --om- theme CSS variables" grep -q -- '--om-' "$s
 # ------------------------------------------------------------ Real omarchy-ambient-svg binary & Cycle 3 C unit tests
 real_svg_bin=$ROOT/build/omarchy-ambient-svg
 if [[ -x $real_svg_bin ]]; then
-  assert "real omarchy-ambient-svg --check validates kyoto-nocturne" "$real_svg_bin" --check "$kyoto/scene.svg"
+  assert "real omarchy-ambient-svg --check validates kyoto-nocturne" \
+    env OMARCHY_AMBIENT_SVG_CHECK_COVERAGE=0 "$real_svg_bin" --check "$kyoto/scene.svg"
+  # Tanda 13: --check says what the renderer draws of each layer.
+  coverage=$("$real_svg_bin" --check "$kyoto/scene.svg" 2>&1)
+  printf '%s\n' "$coverage"
+  assert "--check reports one coverage line a layer and a total" \
+    test "$(grep -c '^layer ' <<<"$coverage")" -eq 7 -a "$(grep -c '^coverage: 7 layers' <<<"$coverage")" -eq 1
+  assert "--check: Kyoto's sky is drawn without blending in 56 of its 64 cells" \
+    grep -q '^layer 0 L1-sky-celestial: .* cells 64/64 .* unblended 56/64 draws 2 ' <<<"$coverage"
+  assert "--check: Kyoto's torii skips its empty cells" \
+    grep -q '^layer 3 L4-torii-observatory-ridge: .* cells 35/64 (45.3% culled)' <<<"$coverage"
+  assert "--check: and so do its foreground pines" \
+    grep -q '^layer 6 L7-foreground-pines: .* cells 35/64 (45.3% culled)' <<<"$coverage"
+  assert "--check: the scrolling mist keeps every cell of the rows it shows in" \
+    grep -q '^layer 2 L3-wrapping-mist: .* cells 64/64 ' <<<"$coverage"
+  assert "--check prints no coverage with OMARCHY_AMBIENT_SVG_CHECK_COVERAGE=0" \
+    test -z "$(OMARCHY_AMBIENT_SVG_CHECK_COVERAGE=0 "$real_svg_bin" --check "$kyoto/scene.svg" 2>&1)"
   assert "real omarchy-ambient-svg --check succeeds with OMARCHY_AMBIENT_SETTING_REST_FPS=0" \
-    env OMARCHY_AMBIENT_SETTING_REST_FPS=0 "$real_svg_bin" --check "$kyoto/scene.svg"
+    env OMARCHY_AMBIENT_SVG_CHECK_COVERAGE=0 OMARCHY_AMBIENT_SETTING_REST_FPS=0 "$real_svg_bin" --check "$kyoto/scene.svg"
   assert "real omarchy-ambient-svg --check succeeds with OMARCHY_AMBIENT_SETTING_REST_FPS=15" \
-    env OMARCHY_AMBIENT_SETTING_REST_FPS=15 "$real_svg_bin" --check "$kyoto/scene.svg"
+    env OMARCHY_AMBIENT_SVG_CHECK_COVERAGE=0 OMARCHY_AMBIENT_SETTING_REST_FPS=15 "$real_svg_bin" --check "$kyoto/scene.svg"
 fi
 
 if command -v cc >/dev/null && [[ -f $ROOT/build/wlr-layer-shell-unstable-v1-client.h ]]; then
@@ -750,6 +766,521 @@ int main(int argc, char** argv) {
     check("om_decode_still_to_memfd cover-crops still image to opaque RGBA8888 and rejects missing files",
           still_crop_ok && bad_rejected);
 
+    // 8. Tanda 13: the active-FPS governor. Levels are divisors of the panel's rate.
+    int dv[GOV_MAX_LEVELS];
+    int n60 = gov_build_levels(60.0, dv);
+    bool lv60 = n60 == 3 && dv[0] == 1 && dv[1] == 2 && dv[2] == 3;
+    int n5995 = gov_build_levels(59.95, dv);
+    bool lv5995 = n5995 == 3 && dv[0] == 1 && dv[2] == 3;
+    int n75 = gov_build_levels(75.0, dv);
+    bool lv75 = n75 == 3 && dv[0] == 1 && dv[2] == 3;
+    check("a panel up to 75 Hz runs at its own rate, then /2 and /3, never under 20 fps (60: 60/30/20)",
+          lv60 && lv5995 && lv75);
+    int n120 = gov_build_levels(120.0, dv);
+    bool lv120 = n120 == 4 && dv[0] == 2 && dv[1] == 3 && dv[2] == 4 && dv[3] == 5;
+    int n144 = gov_build_levels(144.0, dv);
+    bool lv144 = n144 == 4 && dv[0] == 2 && dv[3] == 5;
+    int n165 = gov_build_levels(165.0, dv);
+    bool lv165 = n165 == 4 && dv[0] == 3 && dv[3] == 6;
+    int n240 = gov_build_levels(240.0, dv);
+    bool lv240 = n240 == 4 && dv[0] == 4 && dv[3] == 7;
+    int n24 = gov_build_levels(24.0, dv);
+    bool lv24 = n24 == 1 && dv[0] == 1;
+    int n0 = gov_build_levels(0.0, dv);
+    check("a faster panel is capped at a divisor: 120 -> 60/40/30/24, 144 -> 72.., 165 -> 55.., 240 -> 60..",
+          lv120 && lv144 && lv165 && lv240 && lv24 && n0 == 3);
+
+    check("the governor is armed for --fps auto, off for --fps N and previews, and the env says otherwise",
+          governor_wanted(NULL, 0, false) && governor_wanted("", 0, false) &&
+          !governor_wanted(NULL, 60, false) && !governor_wanted(NULL, 0, true) &&
+          governor_wanted("1", 60, false) && !governor_wanted("0", 0, false) &&
+          !governor_wanted("1", 0, true) && governor_wanted("junk", 0, false) && !governor_wanted("junk", 30, false));
+    check("the refresh rate is the output's mode, else OMARCHY_AMBIENT_REFRESH, else 60",
+          resolve_refresh_hz(119880, "60") == 119.88 && resolve_refresh_hz(0, "143.97") == 143.97 &&
+          resolve_refresh_hz(0, NULL) == 60.0 && resolve_refresh_hz(0, "bogus") == 60.0);
+
+    FpsGovernor g60, g120, goff;
+    gov_init(&g60, 60.0, true);
+    gov_init(&g120, 120.0, true);
+    gov_init(&goff, 120.0, false);
+    check("auto on a 60 Hz panel follows the compositor's frames; on 120 Hz it is 60, governor armed or not",
+          gov_active_cap(&g60, 0) == 0 && gov_active_cap(&g120, 0) == 60 && gov_active_cap(&goff, 0) == 60);
+    g120.level = 1;
+    check("an explicit --fps N is kept as it is unarmed, and is the ceiling of an armed governor",
+          gov_active_cap(&goff, 120) == 120 && gov_active_cap(&goff, 30) == 30 &&
+          gov_active_cap(&g120, 120) == 40 && gov_active_cap(&g120, 30) == 30);
+    g120.level = 0;
+
+    App hi = make_bg_app("0");
+    gov_init(&hi.gov, 120.0, true);
+    check("an active scene on a 120 Hz panel draws 60 frames a second",
+          compute_target_fps(&hi, 0.0, true) == 60 && hi.fps_class == FPS_CLASS_ACTIVE);
+    hi.rest_fps = 10;
+    check("and its rest rate is counted as rest, not as the governor's",
+          compute_target_fps(&hi, 0.0, true) == 10 && hi.fps_class == FPS_CLASS_REST);
+    hi.is_screensaver = true;
+    check("a screensaver follows the governor's level too",
+          compute_target_fps(&hi, 0.0, true) == 60 && hi.fps_class == FPS_CLASS_ACTIVE);
+    hi.gov.level = 2;
+    check("down to the level it was lowered to", compute_target_fps(&hi, 0.0, true) == 30);
+
+    // The model: a frame costs the same at any rate.
+    gov_init(&g120, 120.0, true);
+    GovAction a1 = gov_feed(&g120, 45.0, 5.0, 60.0);
+    GovAction a2 = gov_feed(&g120, 45.0, 5.0, 60.0);
+    check("over budget once holds; twice goes straight to the fastest level projected under 35 %",
+          a1 == GOV_HOLD && a2 == GOV_DOWN && g120.level == 1 && gov_level_fps(&g120, 1) == 40.0);
+    gov_init(&g120, 120.0, true);
+    GovAction a3 = gov_feed(&g120, 80.0, 5.0, 60.0);
+    check("half again over budget drops at once, as far as the model says (80 % at 60 -> 24 fps)",
+          a3 == GOV_DOWN && g120.level == 3);
+    gov_init(&g120, 120.0, true);
+    gov_feed(&g120, -1.0, 50.0, 60.0);
+    GovAction a4 = gov_feed(&g120, -1.0, 50.0, 60.0);
+    check("the process's own CPU counts alone when no GPU meter exists (50 % at 60 -> 40 fps)",
+          a4 == GOV_DOWN && g120.level == 1);
+    gov_init(&g120, 120.0, true);
+    check("with nothing measured the level stays", gov_feed(&g120, -1.0, -1.0, 60.0) == GOV_HOLD && g120.level == 0);
+    gov_init(&goff, 120.0, false);
+    check("an unarmed governor never moves", gov_feed(&goff, 99.0, 99.0, 60.0) == GOV_HOLD &&
+          gov_feed(&goff, 99.0, 99.0, 60.0) == GOV_HOLD && goff.level == 0);
+
+    gov_init(&g120, 120.0, true);
+    g120.level = 2; // 30 fps
+    bool held = true;
+    for (int i = 0; i < GOV_STEP_UP_SAMPLES - 1; i++) held = held && gov_feed(&g120, 15.0, 5.0, 30.0) == GOV_HOLD;
+    GovAction up = gov_feed(&g120, 15.0, 5.0, 30.0);
+    check("ten clean seconds at 0.55 of the budget or less step one level up (30 -> 40)",
+          held && up == GOV_UP && g120.level == 1);
+    g120.level = 2;
+    g120.clean_samples = 0;
+    for (int i = 0; i < 6; i++) gov_feed(&g120, 15.0, 5.0, 30.0);
+    gov_feed(&g120, 25.0, 5.0, 30.0); // under budget, over 0.55 of it
+    bool reset_ok = g120.clean_samples == 0 && g120.level == 2;
+    for (int i = 0; i < GOV_STEP_UP_SAMPLES - 1; i++) gov_feed(&g120, 15.0, 5.0, 30.0);
+    check("a second over 0.55 of the budget starts the ten over", reset_ok && g120.level == 2 &&
+          gov_feed(&g120, 15.0, 5.0, 30.0) == GOV_UP);
+    gov_init(&g60, 60.0, true);
+    g60.level = 1; // 30 fps, the next is 60
+    bool never = true;
+    for (int i = 0; i < 40; i++) never = never && gov_feed(&g60, 18.5, 5.0, 30.0) == GOV_HOLD;
+    check("no step up to a level the model puts over budget (18.5 % at 30 is 37 % at 60)",
+          never && g60.level == 1);
+
+    gov_init(&g60, 60.0, true);
+    g60.level = 2;
+    GovAction s1 = gov_feed(&g60, 50.0, 5.0, 20.0);
+    GovAction s2 = gov_feed(&g60, 50.0, 5.0, 20.0);
+    GovAction s3 = gov_feed(&g60, 50.0, 5.0, 20.0);
+    check("at the floor and still over budget: the slow class, once",
+          s1 == GOV_HOLD && s2 == GOV_DOWN && g60.slow_class && g60.level == 2 && s3 == GOV_HOLD);
+    App budget = make_bg_app(NULL);
+    bool b_ac = pixel_budget_px(&budget) == 2560.0 * 1440.0;
+    budget.gov.slow_class = true;
+    bool b_slow = pixel_budget_px(&budget) == 1920.0 * 1080.0;
+    budget.gov.slow_class = false;
+    budget.on_battery = true;
+    check("the pixel budget is 1440p on AC and 1080p on battery or in the slow class",
+          b_ac && b_slow && pixel_budget_px(&budget) == 1920.0 * 1080.0);
+    for (int i = 0; i < 2 * GOV_STEP_UP_SAMPLES; i++) gov_feed(&g60, 4.0, 2.0, gov_level_fps(&g60, g60.level));
+    bool forgiven = g60.level == 0 && !g60.slow_class;
+    g60.level = 2;
+    gov_feed(&g60, 50.0, 5.0, 20.0);
+    gov_feed(&g60, 50.0, 5.0, 20.0);
+    for (int i = 0; i < 2 * GOV_STEP_UP_SAMPLES; i++) gov_feed(&g60, 4.0, 2.0, gov_level_fps(&g60, g60.level));
+    check("a first slow class is forgiven back at the top rate; a second one stays",
+          forgiven && g60.level == 0 && g60.slow_class && g60.slow_strikes == 2);
+
+    // A second of frames: all active, all rest, or nothing to measure.
+    FpsGovernor w;
+    gov_init(&w, 60.0, true);
+    double wdt = 0.0, wfps = 0.0;
+    bool w_primed = gov_window_frame(&w, 100.0, FPS_CLASS_ACTIVE, &wdt, &wfps) == GOV_SAMPLE_PRIMED;
+    int w_kind = GOV_SAMPLE_NONE, w_early = 0;
+    for (int i = 1; i <= 30; i++) {
+        w_kind = gov_window_frame(&w, 100.0 + (double)i / 30.0, FPS_CLASS_ACTIVE, &wdt, &wfps);
+        if (i < 30 && w_kind != GOV_SAMPLE_NONE) w_early++;
+    }
+    check("thirty active frames in a second are one active sample at 30 fps",
+          w_primed && w_early == 0 && w_kind == GOV_SAMPLE_ACTIVE && fabs(wdt - 1.0) < 1e-9 && fabs(wfps - 30.0) < 1e-6);
+    for (int i = 1; i <= 10; i++) w_kind = gov_window_frame(&w, 101.0 + (double)i / 10.0, FPS_CLASS_REST, &wdt, &wfps);
+    bool w_rest = w_kind == GOV_SAMPLE_REST && fabs(wfps - 10.0) < 1e-6;
+    for (int i = 1; i <= 10; i++)
+        w_kind = gov_window_frame(&w, 102.0 + (double)i / 10.0, i < 5 ? FPS_CLASS_REST : FPS_CLASS_ACTIVE, &wdt, &wfps);
+    bool w_mixed = w_kind == GOV_SAMPLE_MIXED;
+    for (int i = 1; i <= 4; i++) w_kind = gov_window_frame(&w, 103.0 + (double)i / 4.0, FPS_CLASS_ACTIVE, &wdt, &wfps);
+    check("a second of rest frames is a rest sample; a mixed one, or one of too few frames, measures nothing",
+          w_rest && w_mixed && w_kind == GOV_SAMPLE_MIXED);
+    bool w_stale = gov_window_frame(&w, 110.0, FPS_CLASS_ACTIVE, &wdt, &wfps) == GOV_SAMPLE_PRIMED;
+    bool w_other = gov_window_frame(&w, 110.1, FPS_CLASS_OTHER, &wdt, &wfps) == GOV_SAMPLE_NONE && !w.primed;
+    check("a pause starts the second over, and frames that are neither (battery, a fade) end it",
+          w_stale && w_other);
+
+    // 9. GpuMeter, on sysfs trees of this test's own (argv[2]).
+    if (argc > 2) {
+        char mp[PATH_MAX];
+        #define METER_WRITE(rel, text) do { \
+            snprintf(mp, sizeof(mp), "%s/%s", argv[2], rel); \
+            FILE* mf = fopen(mp, "w"); \
+            if (mf) { fputs(text, mf); fclose(mf); } \
+        } while (0)
+        char root[PATH_MAX];
+        GpuMeter gm;
+
+        snprintf(root, sizeof(root), "%s/drm-rc6", argv[2]);
+        gpu_meter_open(&gm, root);
+        bool rc6_found = gm.kind == GPU_METER_RC6 && gm.n_fds == 2;
+        gpu_meter_prime(&gm, 10.0);
+        double frozen1 = gpu_meter_raw_sample(&gm, 11.0);
+        double frozen2 = gpu_meter_raw_sample(&gm, 12.0);
+        METER_WRITE("drm-rc6/card1/gt/gt0/rc6_residency_ms", "5700\n");  // +700 ms idle
+        METER_WRITE("drm-rc6/card1/gt/gt0/rc6p_residency_ms", "200\n");  // +100 ms idle
+        double busy20 = gpu_meter_raw_sample(&gm, 13.0);
+        double busy100 = gpu_meter_raw_sample(&gm, 14.0); // advanced before: a still counter is a busy GPU now
+        METER_WRITE("drm-rc6/card1/gt/gt0/rc6_residency_ms", "100\n");   // the counter went back
+        double went_back = gpu_meter_raw_sample(&gm, 15.0);
+        check("Intel: rc6 + rc6p residencies are found under card*/gt/gt0 and read through open descriptors",
+              rc6_found && fabs(busy20 - 20.0) < 1e-6 && busy100 == 100.0);
+        check("an RC6 counter that never advanced measures nothing, and neither does one that went back",
+              frozen1 < 0.0 && frozen2 < 0.0 && went_back < 0.0);
+        gpu_meter_set_baseline(&gm, 3.0);
+        bool base_low = gm.baseline == 3.0 && gpu_meter_net(&gm, 50.0) == 47.0 && fabs(gpu_meter_net(&gm, 3.5) - 0.7) < 1e-9;
+        gpu_meter_set_baseline(&gm, 60.0);
+        check("the rest baseline is taken off, 8 % at most, and a fifth of a reading always counts",
+              base_low && gm.baseline == GPU_METER_MAX_BASELINE && gpu_meter_net(&gm, 50.0) == 42.0 &&
+              gpu_meter_net(&gm, -1.0) < 0.0);
+        gpu_meter_close(&gm);
+
+        snprintf(root, sizeof(root), "%s/drm-amd", argv[2]);
+        gpu_meter_open(&gm, root);
+        bool amd_ok = gm.kind == GPU_METER_BUSY_PERCENT && gpu_meter_raw_sample(&gm, 1.0) == 37.0;
+        METER_WRITE("drm-amd/card0/device/gpu_busy_percent", "91\n");
+        amd_ok = amd_ok && gpu_meter_raw_sample(&gm, 2.0) == 91.0;
+        gpu_meter_close(&gm);
+        snprintf(root, sizeof(root), "%s/drm-agx", argv[2]);
+        gpu_meter_open(&gm, root);
+        bool agx_ok = gm.kind == GPU_METER_AGX;
+        gpu_meter_prime(&gm, 1.0);
+        METER_WRITE("drm-agx/card0/device/agx_stats", "frames: 9\nbusy_ns: 1250000000\nidle_ns: 3\n"); // +0.25 s
+        agx_ok = agx_ok && fabs(gpu_meter_raw_sample(&gm, 2.0) - 25.0) < 1e-6;
+        gpu_meter_close(&gm);
+        snprintf(root, sizeof(root), "%s/drm-none", argv[2]);
+        gpu_meter_open(&gm, root);
+        bool none_ok = gm.kind == GPU_METER_NONE && gpu_meter_raw_sample(&gm, 1.0) < 0.0;
+        gpu_meter_close(&gm);
+        gpu_meter_open(&gm, "/nonexistent/drm");
+        none_ok = none_ok && gm.kind == GPU_METER_NONE;
+        check("AMD's gpu_busy_percent and Asahi's agx_stats busy_ns are read; no meter measures nothing",
+              amd_ok && agx_ok && none_ok);
+        uint64_t pv = 0;
+        check("agx_stats and counter files are parsed strictly",
+              meter_parse_agx_busy_ns("busy_ns=42\n", &pv) && pv == 42 &&
+              meter_parse_agx_busy_ns("x: 1\n  busy_ns:\t7 ns\n", &pv) && pv == 7 &&
+              !meter_parse_agx_busy_ns("busy_ns_total: 5\n", &pv) && !meter_parse_agx_busy_ns("busy_ns: none\n", &pv) &&
+              meter_parse_uint(" 123\n", &pv) && pv == 123 && !meter_parse_uint("12 ms", &pv) &&
+              !meter_parse_uint("-3", &pv) && !meter_parse_uint("", &pv));
+
+        // The whole path: a second of 60 active frames on a GPU 80 % busy.
+        App live = make_bg_app("0");
+        gov_init(&live.gov, 60.0, true);
+        METER_WRITE("drm-rc6/card1/gt/gt0/rc6_residency_ms", "1000\n");
+        METER_WRITE("drm-rc6/card1/gt/gt0/rc6p_residency_ms", "0\n");
+        snprintf(root, sizeof(root), "%s/drm-rc6", argv[2]);
+        gpu_meter_open(&live.gpu_meter, root);
+        live.gpu_meter.ever_advanced = true;
+        bool top_first = compute_target_fps(&live, 0.0, true) == 0;
+        governor_after_frame(&live, 50.0, FPS_CLASS_ACTIVE);
+        METER_WRITE("drm-rc6/card1/gt/gt0/rc6_residency_ms", "1200\n");
+        for (int i = 1; i <= 60; i++) governor_after_frame(&live, 50.0 + (double)i / 60.0, FPS_CLASS_ACTIVE);
+        check("a second of active frames on a GPU 80 % busy lowers a 60 Hz scene to 20 fps, with no timer of its own",
+              top_first && live.gov.level == 2 && fabs(live.gov.last_gpu - 80.0) < 1e-6 &&
+              compute_target_fps(&live, 0.0, true) == 20 && live.timer_fd == -1);
+        // Rest seconds calibrate the baseline and never move the level.
+        METER_WRITE("drm-rc6/card1/gt/gt0/rc6_residency_ms", "2150\n"); // 950 ms idle of the next second
+        for (int i = 1; i <= 10; i++) governor_after_frame(&live, 51.0 + (double)i / 10.0, FPS_CLASS_REST);
+        check("a second at rest sets the GPU baseline and leaves the level alone",
+              live.gov.level == 2 && fabs(live.gpu_meter.baseline - 5.0) < 1e-6);
+        live.on_battery = true;
+        governor_after_frame(&live, 52.1, FPS_CLASS_ACTIVE);
+        check("on battery the governor measures nothing", !live.gov.primed);
+        gpu_meter_close(&live.gpu_meter);
+        #undef METER_WRITE
+    }
+
+    // 10. Render scale: the buffer holds the pixel budget at most, in the surface's shape.
+    int vw = 0, vh = 0;
+    om_budget_buffer_size(2880, 1800, PIXEL_BUDGET_AC, &vw, &vh);
+    bool v_retina = vw == 2429 && vh == 1518 && (double)vw * vh <= PIXEL_BUDGET_AC * 1.001 &&
+                    fabs((double)vw / vh - 1.6) < 0.002;
+    om_budget_buffer_size(1920, 1080, PIXEL_BUDGET_AC, &vw, &vh);
+    bool v_small = vw == 1920 && vh == 1080;
+    om_budget_buffer_size(5120, 2880, PIXEL_BUDGET_AC, &vw, &vh);
+    bool v_5k = vw == 2560 && vh == 1440;
+    om_budget_buffer_size(3840, 2160, PIXEL_BUDGET_LOW, &vw, &vh);
+    bool v_4k_bat = vw == 1920 && vh == 1080;
+    om_budget_buffer_size(3, 1, 1.0, &vw, &vh);
+    check("a Retina or 5K surface is drawn at min(1, sqrt(budget / pixels)) of its size; a smaller one as it is",
+          v_retina && v_small && v_5k && v_4k_bat && vw >= 1 && vh >= 1);
+    App nat = make_bg_app(NULL);
+    nat.logical_w = 1440;
+    nat.logical_h = 900;
+    nat.int_scale = 2;
+    native_surface_size(&nat, &vw, &vh);
+    bool n_int = vw == 2880 && vh == 1800;
+    nat.frac_scale = (struct wp_fractional_scale_v1*)(uintptr_t)0x10;
+    nat.scale_120 = 150; // 1.25
+    native_surface_size(&nat, &vw, &vh);
+    check("the surface in device pixels follows the fractional scale when there is one, the output's otherwise",
+          n_int && vw == 1800 && vh == 1125);
+
+    check("a rate that divides the panel's takes a whole number of refreshes, others their own period",
+          fps_period_seconds(60.0, 30) == 2.0 / 60.0 && fps_period_seconds(59.95, 10) == 6.0 / 59.95 &&
+          fps_period_seconds(144.0, 29) == 5.0 / 144.0 && fps_period_seconds(60.0, 50) == 1.0 / 50.0 &&
+          fps_period_seconds(0.0, 30) == 1.0 / 30.0 && fps_period_seconds(240.0, 240) == 1.0 / 240.0 &&
+          fps_period_seconds(1000.0, 1000) == 0.004 && fps_period_seconds(60.0, 0) == 0.0);
+    double pp = 1.0 / 30.0;
+    check("the frame timer keeps the beat of the last deadline and starts over after a late frame",
+          pace_next_deadline(0.0, 5.0, pp) == 5.0 + pp && pace_next_deadline(10.0, 10.0002, pp) == 10.0 + pp &&
+          pace_next_deadline(10.0, 10.05, pp) == 10.05 + pp && pace_next_deadline(99.0, 10.0, pp) == 10.0 + pp);
+
+    // 11. Opaque texels and the 8x8 occupancy grid.
+    check("the layer header carries flags and both cell masks, under a new version",
+          OM_MEMFD_VERSION == 2u && sizeof(OmMemfdLayer) == 96 && OM_OCC_GRID == GRID_N);
+    static uint32_t blk[64 * 64];
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) blk[y * 64 + x] = x < 32 ? 0xff102030u : 0u;
+    uint64_t occ = 0, opq = 0;
+    om_pixels_cells((const uint8_t*)blk, 64 * 4, 64, 64, &occ, &opq);
+    // Cell 4 reads texel 31 through GL_LINEAR; cell 3 reads the clear texel 32.
+    check("a cell is occupied when a texel it can sample shows, opaque when all of them are",
+          occ == 0x1f1f1f1f1f1f1f1full && opq == 0x0707070707070707ull &&
+          om_pixels_occupancy((const uint8_t*)blk, 64 * 4, 64, 64) == occ &&
+          !om_pixels_opaque((const uint8_t*)blk, 64 * 4, 64, 64) && om_pixels_opaque((const uint8_t*)blk, 64 * 4, 32, 64));
+    blk[10 * 64 + 5] = 0xfe102030u;
+    bool one_soft = !om_pixels_opaque((const uint8_t*)blk, 64 * 4, 32, 64);
+    om_pixels_cells((const uint8_t*)blk, 64 * 4, 64, 64, &occ, &opq);
+    check("one texel short of opaque makes its cell blended and leaves the others",
+          one_soft && occ == 0x1f1f1f1f1f1f1f1full && opq == (0x0707070707070707ull & ~(1ull << 8)));
+    memset(blk, 0, sizeof(blk));
+    om_pixels_cells((const uint8_t*)blk, 64 * 4, 64, 64, &occ, &opq);
+    check("a clear block shows in no cell", occ == 0 && opq == 0);
+
+    uint64_t mid = 1ull << (3 * 8 + 3), occ_corner = 1ull << 7;
+    check("water_ripple widens the occupied cells by one, without wrapping around the grid's edge",
+          om_occ_finalize(mid, 0.0f, 0.0f, OM_SHADER_WATER_RIPPLE) == 0x0000001c1c1c0000ull &&
+          om_occ_finalize(occ_corner, 0.0f, 0.0f, OM_SHADER_WATER_RIPPLE) == 0xc0c0ull &&
+          om_occ_finalize(mid, 0.0f, 0.0f, OM_SHADER_NONE) == mid);
+    check("a scrolling layer shows in every cell of the rows (or columns) it holds anything in",
+          om_occ_finalize(mid, 0.1f, 0.0f, OM_SHADER_NONE) == 0xffull << 24 &&
+          om_occ_finalize(mid, 0.0f, -0.1f, OM_SHADER_NONE) == 0x0808080808080808ull &&
+          om_occ_finalize(mid, 0.1f, 0.1f, OM_SHADER_NONE) == OM_OCC_FULL &&
+          om_occ_finalize(0, 0.1f, 0.1f, OM_SHADER_WATER_RIPPLE) == 0);
+    check("opaque cells shrink where the ripple may read a blended neighbour, and by whole rows when scrolling",
+          om_opq_finalize(OM_OCC_FULL, 0.0f, 0.0f, OM_SHADER_WATER_RIPPLE) == OM_OCC_FULL &&
+          om_opq_finalize(OM_OCC_FULL & ~mid, 0.0f, 0.0f, OM_SHADER_WATER_RIPPLE) == (OM_OCC_FULL & ~0x0000001c1c1c0000ull) &&
+          om_opq_finalize(OM_OCC_FULL & ~mid, 0.1f, 0.0f, OM_SHADER_NONE) == (OM_OCC_FULL & ~(0xffull << 24)) &&
+          om_opq_finalize(OM_OCC_FULL & ~mid, 0.0f, 0.1f, OM_SHADER_NONE) == (OM_OCC_FULL & ~0x0808080808080808ull) &&
+          om_opq_finalize(OM_OCC_FULL, 0.1f, 0.1f, OM_SHADER_NONE) == OM_OCC_FULL);
+
+    uint8_t rs[32], rl[32];
+    int nr_full = om_occ_runs(OM_OCC_FULL, rs, rl);
+    bool runs_full = nr_full == 1 && rs[0] == 0 && rl[0] == 64;
+    int nr_some = om_occ_runs(0xbull | (1ull << 63), rs, rl);
+    bool runs_some = nr_some == 3 && rs[0] == 0 && rl[0] == 2 && rs[1] == 3 && rl[1] == 1 && rs[2] == 63 && rl[2] == 1;
+    int nr_alt = om_occ_runs(0x5555555555555555ull, rs, rl);
+    check("occupied cells are drawn as runs of neighbours: one for a full layer, 32 at most",
+          runs_full && runs_some && nr_alt == 32 && om_occ_runs(0, rs, rl) == 0);
+    check("opaque cells get a draw of their own from a quarter of the layer's cells up",
+          om_opq_drawn(OM_OCC_FULL, 0xffffull) == 0xffffull && om_opq_drawn(OM_OCC_FULL, 0x7fffull) == 0 &&
+          om_opq_drawn(0xffull, 0xff03ull) == 0x03ull && om_popcount64(0xf0f0ull) == 8);
+
+    App cov = make_bg_app(NULL);
+    cov.overscan = 1.08f;
+    cov.gaze_x = 0.025f;
+    cov.gaze_y = -0.014f;
+    GpuLayer sky;
+    memset(&sky, 0, sizeof(sky));
+    sky.rect_w = 1.0f;
+    sky.rect_h = 1.0f;
+    sky.depth = 1.0f;
+    sky.flags = OM_LAYER_FLAG_OPAQUE;
+    sky.occ_mask = sky.opq_mask = OM_OCC_FULL;
+    bool covers = layer_covers_buffer(&cov, &sky) && layer_may_skip_blend(&cov, &sky);
+    sky.rect_h = 0.735f;
+    bool short_sky = !layer_covers_buffer(&cov, &sky);
+    sky.rect_h = 1.0f;
+    cov.overscan = 1.0f; // no margin left for the gaze to move the layer in
+    bool no_margin = !layer_covers_buffer(&cov, &sky);
+    cov.overscan = 1.08f;
+    sky.pulse_amp = 0.2f;
+    bool pulsing = !layer_covers_buffer(&cov, &sky) && !layer_may_skip_blend(&cov, &sky);
+    sky.pulse_amp = 0.0f;
+    sky.blend = OM_BLEND_ADD;
+    bool additive = !layer_may_skip_blend(&cov, &sky);
+    sky.blend = OM_BLEND_NORMAL;
+    sky.sway_amp = 0.01f;
+    bool swaying = !layer_covers_buffer(&cov, &sky) && layer_may_skip_blend(&cov, &sky);
+    sky.sway_amp = 0.0f;
+    sky.flags = 0;
+    bool not_flagged = !layer_covers_buffer(&cov, &sky);
+    sky.flags = OM_LAYER_FLAG_OPAQUE;
+    cov.is_preview = true;
+    check("the clear is skipped only under an opaque layer that covers the buffer wherever the gaze puts it",
+          covers && short_sky && no_margin && pulsing && additive && swaying && not_flagged &&
+          !layer_covers_buffer(&cov, &sky) && !layer_may_skip_blend(&cov, &sky));
+
+    // Kyoto, rasterized: every cell left out holds no texel that shows, and
+    // every cell drawn without blending holds opaque texels only.
+    if (argc > 1) {
+        int cfd = memfd_create("svg-kyoto-cells", MFD_CLOEXEC);
+        OmLayerStat kstats[OM_MAX_LAYERS];
+        int kn = 0;
+        pid_t cpid = fork();
+        if (cpid == 0) _exit(om_rasterize_to_memfd_child(cfd, argv[1], 1280, 800, false, false, ""));
+        int cst = 0;
+        waitpid(cpid, &cst, 0);
+        struct stat cs;
+        fstat(cfd, &cs);
+        const uint8_t* cm = (const uint8_t*)mmap(NULL, (size_t)cs.st_size, PROT_READ, MAP_PRIVATE, cfd, 0);
+        bool cells_true = false, solid_true = false, sky_solid = false, some_culled = false, mist_rows = false;
+        uint32_t layers_seen = 0;
+        if (cm != MAP_FAILED && WIFEXITED(cst) && WEXITSTATUS(cst) == 0) {
+            OmMemfdHeader ch;
+            memcpy(&ch, cm, sizeof(ch));
+            size_t off = sizeof(ch);
+            cells_true = solid_true = ch.version == OM_MEMFD_VERSION;
+            for (uint32_t i = 0; i < ch.num_layers; i++) {
+                OmMemfdLayer lh;
+                memcpy(&lh, cm + off, sizeof(lh));
+                off += sizeof(lh);
+                const uint32_t* px = (const uint32_t*)(cm + off);
+                for (uint32_t cy = 0; cy < 8; cy++) {
+                    for (uint32_t cx = 0; cx < 8; cx++) {
+                        uint64_t bit = 1ull << (cy * 8 + cx);
+                        uint32_t x0 = cx * lh.tex_w / 8, x1 = (cx + 1) * lh.tex_w / 8;
+                        uint32_t y0 = cy * lh.tex_h / 8, y1 = (cy + 1) * lh.tex_h / 8;
+                        bool any = false, all = true;
+                        for (uint32_t y = y0; y < y1; y++) {
+                            for (uint32_t x = x0; x < x1; x++) {
+                                uint32_t a = px[(size_t)y * lh.tex_w + x] >> 24;
+                                if (a != 0) any = true;
+                                if (a != 0xffu) all = false;
+                            }
+                        }
+                        if (!(lh.occ_mask & bit) && any) cells_true = false;
+                        if ((lh.opq_mask & bit) && !all) solid_true = false;
+                    }
+                }
+                if (lh.opq_mask & ~lh.occ_mask) solid_true = false;
+                // Whether the sky's last row is opaque depends on where its edge falls at this size.
+                if (i == 0) sky_solid = lh.occ_mask == OM_OCC_FULL && om_popcount64(lh.opq_mask) >= 48;
+                if ((lh.flags & OM_LAYER_FLAG_OPAQUE) && lh.opq_mask != OM_OCC_FULL) solid_true = false;
+                if (om_popcount64(lh.occ_mask) <= 40) some_culled = true;
+                if (lh.scroll_x != 0.0f) {
+                    mist_rows = true;
+                    for (int cy = 0; cy < 8; cy++) {
+                        uint64_t row = (lh.occ_mask >> (cy * 8)) & 0xffull;
+                        if (row != 0 && row != 0xff) mist_rows = false;
+                    }
+                }
+                off += lh.data_bytes;
+                layers_seen++;
+            }
+            munmap((void*)cm, (size_t)cs.st_size);
+        }
+        close(cfd);
+        check("Kyoto: no cell left out holds a texel that shows", layers_seen == 7 && cells_true && some_culled);
+        check("Kyoto: every cell drawn without blending holds opaque texels only, most of the sky among them",
+              solid_true && sky_solid);
+        check("Kyoto: the scrolling mist keeps whole rows of cells", mist_rows);
+
+        int sfd2 = memfd_create("svg-kyoto-stats", MFD_CLOEXEC);
+        int src = om_rasterize_to_memfd_stats(sfd2, argv[1], 1280, 800, false, false, "", kstats, OM_MAX_LAYERS, &kn);
+        close(sfd2);
+        check("the rasterizer names each layer it wrote for --check",
+              src == 0 && kn == 7 && strcmp(kstats[0].id, "L1-sky-celestial") == 0 &&
+              strcmp(kstats[6].id, "L7-foreground-pines") == 0 && kstats[3].occ_mask != OM_OCC_FULL);
+    }
+
+    // 12. The pointer on another output: the scene rests, as the plugin reports it.
+    App mm = make_bg_app(NULL);
+    mm.hypr_plugin_active = true;
+    mm.has_pointer_on_output = true;
+    mm.pointer_on_output = false;
+    bool away6 = compute_target_fps(&mm, 0.0, true) == 6 && mm.fps_class == FPS_CLASS_REST;
+    mm.pointer_on_output = true;
+    bool here10 = compute_target_fps(&mm, 0.0, true) == 10;
+    mm.has_pointer_on_output = false;
+    mm.pointer_on_output = false;
+    bool old_plugin = compute_target_fps(&mm, 0.0, true) == 10;
+    App mm15 = make_bg_app("15");
+    mm15.hypr_plugin_active = true;
+    mm15.has_pointer_on_output = true;
+    mm15.pointer_on_output = false;
+    App mm0 = make_bg_app("0");
+    mm0.hypr_plugin_active = true;
+    mm0.has_pointer_on_output = true;
+    mm0.pointer_on_output = false;
+    check("with the pointer on another output a scene rests at 6 fps; a custom rest rate and rest off are kept",
+          away6 && here10 && old_plugin && compute_target_fps(&mm15, 0.0, true) == 15 &&
+          compute_target_fps(&mm0, 0.0, true) == 0);
+    mm.has_pointer_on_output = true;
+    mm.ws_target = 0.01f; // a workspace glide is drawn in full wherever the pointer is
+    check("a workspace glide on that output still runs at the active rate",
+          compute_target_fps(&mm, 0.0, true) == 0 && mm.fps_class == FPS_CLASS_ACTIVE);
+
+    // hyprctl -j ambient as the plugin answers it, over a socket of this test's own.
+    if (argc > 2) {
+        char sock_path[PATH_MAX];
+        snprintf(sock_path, sizeof(sock_path), "%s/hypr.sock", argv[2]);
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sun_family = AF_UNIX;
+        bool ipc_ok = false, ipc_old = false;
+        if (strlen(sock_path) < sizeof(sa.sun_path)) {
+            snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sock_path);
+            int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (lfd >= 0 && bind(lfd, (struct sockaddr*)&sa, sizeof(sa)) == 0 && listen(lfd, 4) == 0) {
+                pid_t spid = fork();
+                if (spid == 0) {
+                    static const char* const replies[2] = {
+                        "[{\"name\":\"DP-1\",\"state\":\"visible\",\"visible\":100.00,\"ambient\":true,"
+                        "\"output_box\":[0,0,1280,800],\"visible_rects\":[[0,0,1280,800]],"
+                        "\"opaque_visible_rects\":[[0,0,1280,800]],\"cursor_over_window\":false,\"pointer_on_output\":true},"
+                        "{\"name\":\"DP-2\",\"state\":\"visible\",\"visible\":100.00,\"ambient\":true,"
+                        "\"output_box\":[1280,0,1280,800],\"visible_rects\":[[0,0,1280,800]],"
+                        "\"opaque_visible_rects\":[[0,0,1280,800]],\"cursor_over_window\":false,\"pointer_on_output\":false}]",
+                        "[{\"name\":\"DP-2\",\"state\":\"visible\",\"visible\":100.00,"
+                        "\"opaque_visible_rects\":[[0,0,1280,800]],\"cursor_over_window\":false}]",
+                    };
+                    for (int k = 0; k < 2; k++) {
+                        int cfd2 = accept(lfd, NULL, NULL);
+                        if (cfd2 < 0) _exit(1);
+                        char req[64];
+                        ssize_t rn = read(cfd2, req, sizeof(req));
+                        (void)rn;
+                        om_write_all(cfd2, replies[k], strlen(replies[k]));
+                        close(cfd2);
+                    }
+                    _exit(0);
+                }
+                App ipc = make_bg_app(NULL);
+                snprintf(ipc.hypr_sock_path, sizeof(ipc.hypr_sock_path), "%s", sock_path);
+                snprintf(ipc.output_name, sizeof(ipc.output_name), "DP-2");
+                ipc.pointer_on_output = true;
+                ipc_ok = hypr_refresh_ambient(&ipc) && ipc.hypr_plugin_active && ipc.has_pointer_on_output &&
+                         !ipc.pointer_on_output && !ipc.occluded && compute_target_fps(&ipc, 0.0, true) == 6;
+                ipc_old = hypr_refresh_ambient(&ipc) && !ipc.has_pointer_on_output && ipc.pointer_on_output &&
+                          compute_target_fps(&ipc, 0.0, true) == 10;
+                int sst2 = 0;
+                waitpid(spid, &sst2, 0);
+            }
+            if (lfd >= 0) close(lfd);
+        }
+        check("pointer_on_output is read from hyprctl -j ambient for this output, and its absence means here",
+              ipc_ok && ipc_old);
+    }
+
     return g_fail ? 1 : 0;
 }
 EOF
@@ -760,9 +1291,19 @@ EOF
     "$ROOT/build/fractional-scale-v1.c" "$ROOT/build/viewporter.c" \
     $(pkg-config --libs "${svg_deps[@]}") -lm >"$scratch/svg-unit.cc.log" 2>&1
   assert "Cycle 3 C unit test compiles with 0 warnings and 0 errors" test $? -eq 0 -a ! -s "$scratch/svg-unit.cc.log"
-  "$scratch/svg-cycle3-unit" "$kyoto/scene.svg" >"$scratch/svg-unit.out" 2>&1
+  # Sysfs trees of this test's own for the GPU meter: an Intel card behind one
+  # that says nothing, an AMD one, an Asahi one, and one with no meter.
+  unit_fs=$scratch/svg-unit-fs
+  mkdir -p "$unit_fs/drm-rc6/card0/device" "$unit_fs/drm-rc6/card1/gt/gt0" "$unit_fs/drm-rc6/card1-eDP-1" \
+    "$unit_fs/drm-amd/card0/device" "$unit_fs/drm-agx/card0/device" "$unit_fs/drm-none/card0/device"
+  echo 5000 >"$unit_fs/drm-rc6/card1/gt/gt0/rc6_residency_ms"
+  echo 100 >"$unit_fs/drm-rc6/card1/gt/gt0/rc6p_residency_ms"
+  echo "not a number" >"$unit_fs/drm-rc6/card1/gt/gt0/rc6pp_residency_ms"
+  echo 37 >"$unit_fs/drm-amd/card0/device/gpu_busy_percent"
+  printf 'frames: 9\nbusy_ns: 1000000000\nidle_ns: 3\n' >"$unit_fs/drm-agx/card0/device/agx_stats"
+  "$scratch/svg-cycle3-unit" "$kyoto/scene.svg" "$unit_fs" >"$scratch/svg-unit.out" 2>&1
   unit_rc=$?
-  cat "$scratch/svg-unit.out"
+  cat "$scratch/svg-unit.cc.log" "$scratch/svg-unit.out"
   assert "Cycle 3 C unit assertions pass 100%" test $unit_rc -eq 0
 fi
 

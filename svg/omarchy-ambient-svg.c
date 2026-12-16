@@ -94,7 +94,72 @@ typedef struct {
     float pulse_amp, pulse_hz;
     int shader;
     int blend;
+    uint32_t flags;       // OM_LAYER_FLAG_*
+    uint64_t occ_mask;    // the grid cells the layer can show in
+    uint64_t opq_mask;    // those of them that hold opaque texels only
+    // The cells as runs of neighbours, one draw each: all that show, then
+    // the opaque ones and the rest apart.
+    uint8_t run_start[32], run_len[32];
+    uint8_t opq_start[32], opq_len[32];
+    uint8_t mix_start[32], mix_len[32];
+    int n_runs, n_opq, n_mix;
 } GpuLayer;
+
+// ------------------------------------------------------------------ Meter & governor types
+
+enum { GPU_METER_NONE = 0, GPU_METER_RC6, GPU_METER_BUSY_PERCENT, GPU_METER_AGX };
+#define GPU_METER_MAX_BASELINE 8.0
+
+// How busy the GPU is, from sysfs counters whose descriptors stay open: each
+// sample is one pread per file, no open, no readdir, no allocation.
+typedef struct {
+    int kind;
+    int fds[3];
+    int n_fds;
+    bool ever_advanced; // an RC6 counter that never moved measures nothing
+    bool has_prev;
+    uint64_t prev_val;
+    double prev_t;
+    double baseline;    // what the GPU does with the scene at rest, taken off
+} GpuMeter;
+
+#define GOV_MAX_LEVELS 4
+#define GOV_GPU_BUDGET 35.0
+#define GOV_CPU_BUDGET 35.0
+#define GOV_FLOOR_FPS 20.0
+// A panel up to 75 Hz is drawn at its own rate; a faster one at its largest
+// divisor at or under this (120 -> 60, 144 -> 72, 165 -> 55, 240 -> 60).
+#define GOV_TOP_FPS 75.5
+#define GOV_STEP_UP_FRACTION 0.55
+#define GOV_STEP_UP_SAMPLES 10
+#define GOV_SAMPLE_SECONDS 1.0
+#define GOV_STALE_SECONDS 2.5
+#define GOV_MIN_FRAMES 5
+#define PIXEL_BUDGET_AC (2560.0 * 1440.0)
+#define PIXEL_BUDGET_LOW (1920.0 * 1080.0)
+
+typedef enum { GOV_HOLD = 0, GOV_DOWN, GOV_UP } GovAction;
+enum { FPS_CLASS_OTHER = 0, FPS_CLASS_ACTIVE, FPS_CLASS_REST };
+
+// The rate an active scene is drawn at: divisors of the panel's refresh rate,
+// from the top one down, moved by what a second of frames cost.
+typedef struct {
+    bool armed;                 // false: the top level, never moved
+    double refresh_hz;
+    int divisors[GOV_MAX_LEVELS];
+    int n_levels;
+    int level;                  // index into divisors, 0 the fastest
+    int clean_samples;
+    int over_samples;
+    bool slow_class;            // at the floor and still over budget: fewer pixels
+    int slow_strikes;
+    // The second being measured.
+    bool primed;
+    double window_start;
+    int frames_active, frames_rest;
+    double cpu_prev;
+    double last_gpu, last_cpu, last_fps;
+} FpsGovernor;
 
 typedef struct {
     // CLI / config
@@ -206,8 +271,18 @@ typedef struct {
     int opaque_rect_count;
     bool opaque_rects_overflow;
 
+    // Governor
+    GpuMeter gpu_meter;
+    FpsGovernor gov;
+    bool gov_log;
+    int fps_class;        // what the last compute_target_fps answered for
+    bool blend_on;        // GL_BLEND as last set
+    bool has_pointer_on_output; // the plugin says where the pointer is
+    bool pointer_on_output;
+
     // Frame timing
     int timer_fd;
+    double pace_deadline; // when the timer was last armed for, CLOCK_MONOTONIC
     bool frame_pending;
     bool need_redraw;
     bool need_full_redraw;
@@ -334,6 +409,426 @@ static bool should_scissor_for_buffer_age(bool has_buffer_age, bool query_ok, EG
         return query_ok && age > 0 && age <= frames_since_rect_change;
     }
     return full_init_frames <= 0;
+}
+
+// ------------------------------------------------------------------ GPU / CPU meters
+
+static bool meter_pread_text(int fd, char* buf, size_t sz) {
+    if (fd < 0 || sz < 2) return false;
+    ssize_t n = pread(fd, buf, sz - 1, 0);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    return true;
+}
+
+// A file that holds one unsigned number and nothing else.
+static bool meter_parse_uint(const char* text, uint64_t* out) {
+    while (isspace((unsigned char)*text)) text++;
+    if (!isdigit((unsigned char)*text)) return false;
+    char* endp = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(text, &endp, 10);
+    if (errno != 0) return false;
+    while (isspace((unsigned char)*endp)) endp++;
+    if (*endp != '\0') return false;
+    *out = (uint64_t)v;
+    return true;
+}
+
+// Asahi's agx_stats: the line "busy_ns: <n>" among others.
+static bool meter_parse_agx_busy_ns(const char* text, uint64_t* out) {
+    const char* line = text;
+    while (line && *line) {
+        const char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "busy_ns", 7) == 0) {
+            const char* tail = p + 7;
+            if (*tail == ':' || *tail == '=' || *tail == ' ' || *tail == '\t') {
+                while (*tail == ':' || *tail == '=' || *tail == ' ' || *tail == '\t') tail++;
+                if (isdigit((unsigned char)*tail)) {
+                    char* endp = NULL;
+                    errno = 0;
+                    unsigned long long v = strtoull(tail, &endp, 10);
+                    if (errno == 0 && (*endp == '\0' || isspace((unsigned char)*endp))) {
+                        *out = (uint64_t)v;
+                        return true;
+                    }
+                }
+            }
+        }
+        line = strchr(line, '\n');
+        if (line) line++;
+    }
+    return false;
+}
+
+static bool meter_read_uint_fd(int fd, uint64_t* out) {
+    char buf[64];
+    return meter_pread_text(fd, buf, sizeof(buf)) && meter_parse_uint(buf, out);
+}
+
+static bool meter_read_agx_fd(int fd, uint64_t* out) {
+    char buf[4096];
+    return meter_pread_text(fd, buf, sizeof(buf)) && meter_parse_agx_busy_ns(buf, out);
+}
+
+// Opens `path` if it holds an unsigned number now; -1 otherwise.
+static int meter_open_uint(const char* path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    uint64_t v;
+    if (!meter_read_uint_fd(fd, &v)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void gpu_meter_close(GpuMeter* m) {
+    for (int i = 0; i < m->n_fds; i++) {
+        if (m->fds[i] >= 0) close(m->fds[i]);
+    }
+    memset(m, 0, sizeof(*m));
+    for (int i = 0; i < 3; i++) m->fds[i] = -1;
+}
+
+// Finds the first card that says how busy it is, in the order web/host.py
+// looks: Intel's RC6 residencies (rc6 + rc6p + rc6pp, under gt/gt0, power or
+// Xe's gtidle), AMD's gpu_busy_percent, Asahi's agx_stats.
+static void gpu_meter_open(GpuMeter* m, const char* drm_root) {
+    memset(m, 0, sizeof(*m));
+    for (int i = 0; i < 3; i++) m->fds[i] = -1;
+    if (!drm_root || !*drm_root) return;
+
+    int cards[16];
+    int n_cards = 0;
+    DIR* d = opendir(drm_root);
+    if (!d) return;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL && n_cards < 16) {
+        if (strncmp(ent->d_name, "card", 4) != 0 || !isdigit((unsigned char)ent->d_name[4])) continue;
+        char* endp = NULL;
+        long id = strtol(ent->d_name + 4, &endp, 10);
+        if (*endp != '\0' || id < 0 || id > 4095) continue;
+        cards[n_cards++] = (int)id;
+    }
+    closedir(d);
+    for (int i = 1; i < n_cards; i++) {
+        for (int j = i; j > 0 && cards[j - 1] > cards[j]; j--) {
+            int t = cards[j];
+            cards[j] = cards[j - 1];
+            cards[j - 1] = t;
+        }
+    }
+
+    static const char* const rc6_dirs[] = { "gt/gt0", "power", "device/tile0/gt0/gtidle" };
+    static const char* const rc6_files[] = { "rc6_residency_ms", "rc6p_residency_ms", "rc6pp_residency_ms" };
+    char path[PATH_MAX];
+    for (int c = 0; c < n_cards; c++) {
+        for (size_t r = 0; r < sizeof(rc6_dirs) / sizeof(rc6_dirs[0]); r++) {
+            for (size_t f = 0; f < sizeof(rc6_files) / sizeof(rc6_files[0]); f++) {
+                snprintf(path, sizeof(path), "%s/card%d/%s/%s", drm_root, cards[c], rc6_dirs[r], rc6_files[f]);
+                int fd = meter_open_uint(path);
+                if (fd >= 0) m->fds[m->n_fds++] = fd;
+            }
+            if (m->n_fds == 0) {
+                snprintf(path, sizeof(path), "%s/card%d/%s/idle_residency_ms", drm_root, cards[c], rc6_dirs[r]);
+                int fd = meter_open_uint(path);
+                if (fd >= 0) m->fds[m->n_fds++] = fd;
+            }
+            if (m->n_fds > 0) {
+                m->kind = GPU_METER_RC6;
+                return;
+            }
+        }
+        snprintf(path, sizeof(path), "%s/card%d/device/gpu_busy_percent", drm_root, cards[c]);
+        int fd = meter_open_uint(path);
+        if (fd >= 0) {
+            m->fds[m->n_fds++] = fd;
+            m->kind = GPU_METER_BUSY_PERCENT;
+            return;
+        }
+        snprintf(path, sizeof(path), "%s/card%d/device/agx_stats", drm_root, cards[c]);
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            uint64_t v;
+            if (meter_read_agx_fd(fd, &v)) {
+                m->fds[m->n_fds++] = fd;
+                m->kind = GPU_METER_AGX;
+                return;
+            }
+            close(fd);
+        }
+    }
+}
+
+static bool gpu_meter_read_counter(const GpuMeter* m, uint64_t* out) {
+    if (m->kind == GPU_METER_RC6) {
+        uint64_t total = 0;
+        for (int i = 0; i < m->n_fds; i++) {
+            uint64_t v;
+            if (!meter_read_uint_fd(m->fds[i], &v)) return false;
+            total += v;
+        }
+        *out = total;
+        return true;
+    }
+    if (m->kind == GPU_METER_AGX) return meter_read_agx_fd(m->fds[0], out);
+    return false;
+}
+
+// Starts a measurement at `now`: the next sample covers what follows.
+static void gpu_meter_prime(GpuMeter* m, double now) {
+    uint64_t v = 0;
+    m->has_prev = gpu_meter_read_counter(m, &v);
+    m->prev_val = v;
+    m->prev_t = now;
+}
+
+// Percent busy since the last sample or prime, or a negative number when
+// there is none to give: no meter, the first reading, a counter that went
+// back, or an RC6 counter that has never advanced (RC6 off reads as 100 %).
+static double gpu_meter_raw_sample(GpuMeter* m, double now) {
+    if (m->kind == GPU_METER_NONE) return -1.0;
+    if (m->kind == GPU_METER_BUSY_PERCENT) {
+        uint64_t v;
+        m->prev_t = now;
+        if (!meter_read_uint_fd(m->fds[0], &v)) return -1.0;
+        return v > 100 ? 100.0 : (double)v;
+    }
+    uint64_t v;
+    if (!gpu_meter_read_counter(m, &v)) return -1.0;
+    if (!m->has_prev) {
+        m->has_prev = true;
+        m->prev_val = v;
+        m->prev_t = now;
+        return -1.0;
+    }
+    double dt = now - m->prev_t;
+    bool back = v < m->prev_val;
+    uint64_t delta = back ? 0 : v - m->prev_val;
+    m->prev_val = v;
+    m->prev_t = now;
+    if (dt <= 0.0 || back) return -1.0;
+    double busy;
+    if (m->kind == GPU_METER_RC6) {
+        if (delta > 0) m->ever_advanced = true;
+        if (!m->ever_advanced) return -1.0;
+        busy = (1.0 - (double)delta / (dt * 1000.0)) * 100.0;
+    } else {
+        busy = (double)delta / (dt * 1e9) * 100.0;
+    }
+    return busy < 0.0 ? 0.0 : (busy > 100.0 ? 100.0 : busy);
+}
+
+static void gpu_meter_set_baseline(GpuMeter* m, double raw) {
+    if (raw < 0.0) return;
+    m->baseline = raw > GPU_METER_MAX_BASELINE ? GPU_METER_MAX_BASELINE : raw;
+}
+
+// What of a raw reading is the scene's: the rest baseline off, a fifth kept.
+static double gpu_meter_net(const GpuMeter* m, double raw) {
+    if (raw < 0.0) return -1.0;
+    double net = raw - m->baseline;
+    double floor = raw * 0.2;
+    return net > floor ? net : floor;
+}
+
+static double process_cpu_seconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+// ------------------------------------------------------------------ Active-FPS governor
+
+// The levels of a panel: its refresh rate over 1, 2, 3..., the first at or
+// under GOV_TOP_FPS and up to three more under it, none below GOV_FLOOR_FPS
+// (60 Hz: 60/30/20; 120 Hz: 60/40/30/24; 144 Hz: 72/48/36/28.8).
+static int gov_build_levels(double refresh_hz, int* divisors) {
+    if (refresh_hz < 1.0) refresh_hz = 60.0;
+    int n = 0;
+    for (int d = 1; d <= 64 && n < GOV_MAX_LEVELS; d++) {
+        double fps = refresh_hz / (double)d;
+        if (fps > GOV_TOP_FPS) continue;
+        if (n > 0 && fps < GOV_FLOOR_FPS - 0.25) break; // 59.94 / 3 counts as 20
+        divisors[n++] = d;
+        if (fps < GOV_FLOOR_FPS - 0.25) break; // a panel slower than the floor has its own rate only
+    }
+    if (n == 0) divisors[n++] = 1;
+    return n;
+}
+
+static void gov_init(FpsGovernor* g, double refresh_hz, bool armed) {
+    memset(g, 0, sizeof(*g));
+    g->refresh_hz = refresh_hz >= 1.0 ? refresh_hz : 60.0;
+    g->n_levels = gov_build_levels(g->refresh_hz, g->divisors);
+    g->armed = armed;
+    g->last_gpu = g->last_cpu = -1.0;
+}
+
+static double gov_level_fps(const FpsGovernor* g, int level) {
+    if (level < 0) level = 0;
+    if (level >= g->n_levels) level = g->n_levels - 1;
+    return g->refresh_hz / (double)g->divisors[level];
+}
+
+// What compute_target_fps answers for an active scene: 0 for every frame the
+// compositor asks for (the panel's own rate), or the level's rate, under the
+// user's cap when there is one.
+static int gov_active_cap(const FpsGovernor* g, int user_cap) {
+    int lvl = (g->n_levels > 0 && g->divisors[g->level] > 1) ? (int)lrint(gov_level_fps(g, g->level)) : 0;
+    if (user_cap > 0) {
+        if (!g->armed) return user_cap;
+        return (lvl > 0 && lvl < user_cap) ? lvl : user_cap;
+    }
+    return lvl;
+}
+
+// One second of an active scene: how busy the GPU and this process were
+// (percent, negative for unknown) at `actual_fps` frames a second. The cost
+// of a frame is taken as constant, so a level's load is the measured one
+// times its rate over the measured rate.
+//
+// Over budget twice running (or once by half again): down to the fastest
+// level the model puts under budget, the floor if none. At the floor and
+// still over: the slow class, which draws fewer pixels. Under 0.55 of the
+// budget, with the next level up projected under budget, ten samples
+// running: one level up.
+static GovAction gov_feed(FpsGovernor* g, double gpu_busy, double cpu_busy, double actual_fps) {
+    g->last_gpu = gpu_busy;
+    g->last_cpu = cpu_busy;
+    g->last_fps = actual_fps;
+    if (!g->armed || g->n_levels <= 0) return GOV_HOLD;
+    if (gpu_busy < 0.0 && cpu_busy < 0.0) return GOV_HOLD;
+    double cur_fps = actual_fps > 1.0 ? actual_fps : gov_level_fps(g, g->level);
+    bool over_gpu = gpu_busy > GOV_GPU_BUDGET, over_cpu = cpu_busy > GOV_CPU_BUDGET;
+
+    if (over_gpu || over_cpu) {
+        g->clean_samples = 0;
+        g->over_samples++;
+        bool severe = gpu_busy > GOV_GPU_BUDGET * 1.5 || cpu_busy > GOV_CPU_BUDGET * 1.5;
+        if (g->over_samples < 2 && !severe) return GOV_HOLD;
+        if (g->level >= g->n_levels - 1) {
+            if (g->over_samples >= 2 && !g->slow_class) {
+                g->slow_class = true;
+                g->slow_strikes++;
+                g->over_samples = 0;
+                return GOV_DOWN;
+            }
+            return GOV_HOLD;
+        }
+        int target = g->n_levels - 1;
+        for (int l = g->level + 1; l < g->n_levels; l++) {
+            double ratio = gov_level_fps(g, l) / cur_fps;
+            bool gpu_ok = gpu_busy < 0.0 || gpu_busy * ratio <= GOV_GPU_BUDGET;
+            bool cpu_ok = cpu_busy < 0.0 || cpu_busy * ratio <= GOV_CPU_BUDGET;
+            if (gpu_ok && cpu_ok) {
+                target = l;
+                break;
+            }
+        }
+        g->level = target;
+        g->over_samples = 0;
+        return GOV_DOWN;
+    }
+
+    g->over_samples = 0;
+    bool under_gpu = gpu_busy < 0.0 || gpu_busy <= GOV_GPU_BUDGET * GOV_STEP_UP_FRACTION;
+    bool under_cpu = cpu_busy < 0.0 || cpu_busy <= GOV_CPU_BUDGET * GOV_STEP_UP_FRACTION;
+    if (g->level == 0 || !under_gpu || !under_cpu) {
+        g->clean_samples = 0;
+        return GOV_HOLD;
+    }
+    double ratio = gov_level_fps(g, g->level - 1) / cur_fps;
+    if ((gpu_busy >= 0.0 && gpu_busy * ratio > GOV_GPU_BUDGET) ||
+        (cpu_busy >= 0.0 && cpu_busy * ratio > GOV_CPU_BUDGET)) {
+        g->clean_samples = 0;
+        return GOV_HOLD;
+    }
+    if (++g->clean_samples < GOV_STEP_UP_SAMPLES) return GOV_HOLD;
+    g->clean_samples = 0;
+    g->level--;
+    // Back at the top with room to spare: the first slow class is forgiven
+    // (another program's load, gone now); a second one stays.
+    if (g->level == 0 && g->slow_class && g->slow_strikes < 2) g->slow_class = false;
+    return GOV_UP;
+}
+
+// What a drawn frame did to the second being measured.
+enum {
+    GOV_SAMPLE_NONE = 0, // still running, or nothing is measured (a preview, battery)
+    GOV_SAMPLE_PRIMED,   // a new second begins with this frame: start the meters
+    GOV_SAMPLE_ACTIVE,   // a full second of active frames
+    GOV_SAMPLE_REST,     // a full second of rest frames
+    GOV_SAMPLE_MIXED     // a full second of both, or of too few: read the meters and drop it
+};
+
+// Counts a drawn frame and says when a second of them is full. A second that
+// began before a pause (no frame for GOV_STALE_SECONDS) is dropped and a new
+// one begins. *out_dt is a full second's length, *out_fps its frame rate.
+static int gov_window_frame(FpsGovernor* g, double now, int fps_class, double* out_dt, double* out_fps) {
+    if (fps_class != FPS_CLASS_ACTIVE && fps_class != FPS_CLASS_REST) {
+        g->primed = false;
+        return GOV_SAMPLE_NONE;
+    }
+    if (!g->primed || now - g->window_start > GOV_STALE_SECONDS || now < g->window_start) {
+        g->primed = true;
+        g->window_start = now;
+        g->frames_active = g->frames_rest = 0;
+        return GOV_SAMPLE_PRIMED;
+    }
+    if (fps_class == FPS_CLASS_ACTIVE) g->frames_active++;
+    else g->frames_rest++;
+    double dt = now - g->window_start;
+    if (dt < GOV_SAMPLE_SECONDS) return GOV_SAMPLE_NONE;
+    int kind = GOV_SAMPLE_MIXED;
+    if (g->frames_rest == 0 && g->frames_active >= GOV_MIN_FRAMES) kind = GOV_SAMPLE_ACTIVE;
+    else if (g->frames_active == 0 && g->frames_rest > 0) kind = GOV_SAMPLE_REST;
+    if (out_dt) *out_dt = dt;
+    if (out_fps) *out_fps = (double)(g->frames_active + g->frames_rest) / dt;
+    g->window_start = now;
+    g->frames_active = g->frames_rest = 0;
+    return kind;
+}
+
+// ------------------------------------------------------------------ Render scale & pacing
+
+// The buffer a surface of native_w x native_h device pixels is drawn into:
+// the same shape, scaled down to hold `budget_px` pixels at most. The
+// compositor stretches it back over the surface (wp_viewport).
+static void om_budget_buffer_size(int native_w, int native_h, double budget_px, int* out_w, int* out_h) {
+    double px = (double)native_w * (double)native_h;
+    double s = (budget_px > 0.0 && px > budget_px) ? sqrt(budget_px / px) : 1.0;
+    int w = (int)lrint((double)native_w * s);
+    int h = (int)lrint((double)native_h * s);
+    *out_w = w < 1 ? 1 : w;
+    *out_h = h < 1 ? 1 : h;
+}
+
+// The time between two frames at `fps`. A rate that is the panel's over a
+// whole number takes exactly that many refreshes, so no frame is shown one
+// refresh longer than its neighbours.
+static double fps_period_seconds(double refresh_hz, int fps) {
+    if (fps <= 0) return 0.0;
+    double period = 1.0 / (double)fps;
+    if (refresh_hz >= 1.0) {
+        double d = floor(refresh_hz / (double)fps + 0.5);
+        if (d >= 1.0 && fabs(refresh_hz / d - (double)fps) <= 0.51 + 0.01 * (double)fps) {
+            period = d / refresh_hz;
+        }
+    }
+    return period < 0.004 ? 0.004 : period;
+}
+
+// When the timer fires next: a period after the last deadline, so the delay
+// of each wakeup does not add up and drift across the panel's refreshes, or a
+// period from now when that deadline is gone (the first frame, a frame that
+// came late, a change of rate).
+static double pace_next_deadline(double prev_deadline, double now, double period) {
+    double next = prev_deadline + period;
+    if (prev_deadline <= 0.0 || next <= now || next > now + period * 1.5) next = now + period;
+    return next;
 }
 
 // ------------------------------------------------------------------ Power
@@ -549,6 +1044,10 @@ static bool hypr_refresh_ambient(App* app) {
     if (v_over) {
         app->cursor_over_window = (strncmp(v_over, "true", 4) == 0);
     }
+    // Plugins before pointer_on_output say nothing: the pointer counts as here.
+    const char* v_on = json_obj_find_key(entry, "pointer_on_output");
+    app->has_pointer_on_output = v_on != NULL;
+    app->pointer_on_output = !v_on || strncmp(v_on, "false", 5) != 0;
     if (v_vis) {
         app->visible_pct = strtof(v_vis, NULL);
     }
@@ -1046,12 +1545,32 @@ static void update_opaque_region(App* app, bool opaque) {
     wl_region_destroy(reg);
 }
 
+// The pixels a background is drawn with at most: 2560x1440 on AC, 1920x1080
+// on battery or once the governor found the GPU slow. The rasterizer caps its
+// textures the same way, so a larger buffer would only stretch them.
+static double pixel_budget_px(const App* app) {
+    return (app->on_battery || app->gov.slow_class) ? PIXEL_BUDGET_LOW : PIXEL_BUDGET_AC;
+}
+
+// The surface in device pixels, from the fractional scale when the compositor
+// gave one and the output's whole scale otherwise.
+static void native_surface_size(const App* app, int* out_w, int* out_h) {
+    int64_t s120 = (app->frac_scale && app->scale_120 > 0)
+        ? (int64_t)app->scale_120 : (int64_t)(app->int_scale > 0 ? app->int_scale : 1) * 120;
+    *out_w = (int)(((int64_t)app->logical_w * s120 + 60) / 120);
+    *out_h = (int)(((int64_t)app->logical_h * s120 + 60) / 120);
+}
+
 static void update_surface_geometry(App* app) {
     if (app->logical_w <= 0 || app->logical_h <= 0) return;
     int new_bw, new_bh;
-    if (app->frac_scale && app->viewport && app->scale_120 > 0) {
-        new_bw = (int)(((int64_t)app->logical_w * (int64_t)app->scale_120 + 60) / 120);
-        new_bh = (int)(((int64_t)app->logical_h * (int64_t)app->scale_120 + 60) / 120);
+    if (app->viewport) {
+        // Any buffer size goes: the viewport says how large the surface is,
+        // and the buffer holds the pixel budget at most (a 5K or Retina
+        // output is not shaded pixel for pixel).
+        int native_w, native_h;
+        native_surface_size(app, &native_w, &native_h);
+        om_budget_buffer_size(native_w, native_h, pixel_budget_px(app), &new_bw, &new_bh);
         wp_viewport_set_destination(app->viewport, app->logical_w, app->logical_h);
         wl_surface_set_buffer_scale(app->surface, 1);
     } else {
@@ -1430,6 +1949,7 @@ static bool init_egl_and_gl(App* app) {
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
+    app->blend_on = true;
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     return true;
 }
@@ -1510,6 +2030,12 @@ static bool upload_layers_from_memfd(App* app, int memfd) {
         gl->pulse_hz = lh.pulse_hz;
         gl->shader = lh.shader;
         gl->blend = lh.blend;
+        gl->flags = lh.flags;
+        gl->occ_mask = lh.occ_mask;
+        gl->opq_mask = om_opq_drawn(lh.occ_mask, lh.opq_mask);
+        gl->n_runs = om_occ_runs(gl->occ_mask, gl->run_start, gl->run_len);
+        gl->n_opq = om_occ_runs(gl->opq_mask, gl->opq_start, gl->opq_len);
+        gl->n_mix = om_occ_runs(gl->occ_mask & ~gl->opq_mask, gl->mix_start, gl->mix_len);
 
         glGenTextures(1, &gl->tex);
         glBindTexture(GL_TEXTURE_2D, gl->tex);
@@ -1763,6 +2289,7 @@ static bool step_physics(App* app, double now) {
 //   == 0 => uncapped frame-callback paced (60/120 Hz)
 //   > 0  => timer-capped FPS
 static int compute_target_fps(App* app, double now, bool physics_active) {
+    app->fps_class = FPS_CLASS_OTHER;
     if (!app->is_preview && !app->is_screensaver) {
         if (app->hypr_plugin_active && app->occluded) return -1;
         if (app->on_battery && app->battery_mode == BAT_MODE_OFF) return -1;
@@ -1771,18 +2298,27 @@ static int compute_target_fps(App* app, double now, bool physics_active) {
 
     int cap = app->user_fps; // 0 = auto
 
-    if (app->fading_in) {
-        return cap; // 0 => full refresh rate during crossfade
-    }
-
     if (app->is_preview) {
+        if (app->fading_in) return cap;
         int pv = (app->on_battery && app->battery_mode == BAT_MODE_20FPS) ? 20 : 30;
         return (cap > 0 && cap < pv) ? cap : pv;
     }
 
+    // What an active scene runs at: the governor's level (the panel's rate
+    // or a divisor of it, 60 on a 120 Hz panel), under the user's cap.
+    int active = gov_active_cap(&app->gov, cap);
+
+    if (app->fading_in) {
+        return active; // 0 => every frame of the panel during the crossfade
+    }
+
     if (app->is_screensaver) {
-        int ss = (app->on_battery && app->battery_mode == BAT_MODE_20FPS) ? 20 : 60;
-        return (cap > 0 && cap < ss) ? cap : ss;
+        if (app->on_battery && app->battery_mode == BAT_MODE_20FPS) {
+            return (cap > 0 && cap < 20) ? cap : 20;
+        }
+        app->fps_class = FPS_CLASS_ACTIVE;
+        if (active > 0 && (double)active <= GOV_TOP_FPS) return active;
+        return (cap > 0 && cap < 60) ? cap : 60;
     }
 
     // Background mode
@@ -1803,12 +2339,20 @@ static int compute_target_fps(App* app, double now, bool physics_active) {
             int lim = app->has_custom_rest_fps ? app->rest_fps : 6;
             return (cap > 0 && cap < lim) ? cap : lim;
         }
+        // The pointer is on another output: nobody is moving anything here.
+        if (!active_input && app->hypr_plugin_active && app->has_pointer_on_output && !app->pointer_on_output) {
+            int lim = app->has_custom_rest_fps ? app->rest_fps : (app->rest_fps < 6 ? app->rest_fps : 6);
+            app->fps_class = FPS_CLASS_REST;
+            return (cap > 0 && cap < lim) ? cap : lim;
+        }
         if (!active_input) {
             int lim = app->rest_fps;
+            app->fps_class = FPS_CLASS_REST;
             return (cap > 0 && cap < lim) ? cap : lim;
         }
     }
-    return cap; // 0 => frame-callback paced 60/120 Hz
+    app->fps_class = FPS_CLASS_ACTIVE;
+    return active; // 0 => frame-callback paced at the panel's rate
 }
 
 static void arm_timer_ms(int tfd, int ms) {
@@ -1819,6 +2363,95 @@ static void arm_timer_ms(int tfd, int ms) {
         its.it_value.tv_nsec = (long)(ms % 1000) * 1000000L;
     }
     timerfd_settime(tfd, 0, &its, NULL);
+}
+
+// Arms the timer for a moment of CLOCK_MONOTONIC, in seconds.
+static void arm_timer_at(int tfd, double deadline) {
+    struct itimerspec its;
+    memset(&its, 0, sizeof(its));
+    double whole = floor(deadline);
+    its.it_value.tv_sec = (time_t)whole;
+    its.it_value.tv_nsec = (long)((deadline - whole) * 1e9);
+    if (its.it_value.tv_nsec > 999999999L) its.it_value.tv_nsec = 999999999L;
+    if (its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0) its.it_value.tv_nsec = 1;
+    timerfd_settime(tfd, TFD_TIMER_ABSTIME, &its, NULL);
+}
+
+static double app_refresh_hz(const App* app) {
+    return app->gov.refresh_hz;
+}
+
+// Arms the frame timer for the next frame at `fps`, on the beat of the last.
+static void arm_frame_timer(App* app, int fps) {
+    double period = fps_period_seconds(app_refresh_hz(app), fps);
+    app->pace_deadline = pace_next_deadline(app->pace_deadline, now_monotonic(), period);
+    arm_timer_at(app->timer_fd, app->pace_deadline);
+}
+
+// Should the governor move the active rate? Yes for --fps auto (or none), no
+// for an explicit --fps N and for previews; OMARCHY_AMBIENT_SVG_GOVERNOR=1|0
+// says otherwise for a background or a screensaver.
+static bool governor_wanted(const char* env, int user_fps, bool is_preview) {
+    if (is_preview) return false;
+    if (env && *env) {
+        if (strcmp(env, "1") == 0 || strcasecmp(env, "on") == 0 || strcasecmp(env, "true") == 0) return true;
+        if (strcmp(env, "0") == 0 || strcasecmp(env, "off") == 0 || strcasecmp(env, "false") == 0) return false;
+    }
+    return user_fps == 0;
+}
+
+// The panel's refresh rate: the output's current mode, else what the
+// launcher read from Hyprland (OMARCHY_AMBIENT_REFRESH), else 60.
+static double resolve_refresh_hz(int32_t refresh_mhz, const char* env_refresh) {
+    if (refresh_mhz >= 1000) return (double)refresh_mhz / 1000.0;
+    if (env_refresh && *env_refresh) {
+        char* endp = NULL;
+        double v = strtod(env_refresh, &endp);
+        if (endp != env_refresh && v >= 1.0 && v <= 1000.0) return v;
+    }
+    return 60.0;
+}
+
+// After each frame drawn: once a second of frames is full, the GPU and CPU
+// meters are read and the governor fed. No timer of its own: a scene that
+// draws nothing measures nothing and wakes nothing.
+static void governor_after_frame(App* app, double now, int fps_class) {
+    FpsGovernor* g = &app->gov;
+    if (!g->armed) return;
+    // On battery the rate is the battery's, not the governor's.
+    if (app->on_battery && app->battery_mode == BAT_MODE_20FPS) fps_class = FPS_CLASS_OTHER;
+    double dt = 0.0, seconds_fps = 0.0;
+    int kind = gov_window_frame(g, now, fps_class, &dt, &seconds_fps);
+    if (kind == GOV_SAMPLE_NONE) return;
+    if (kind == GOV_SAMPLE_PRIMED) {
+        gpu_meter_prime(&app->gpu_meter, now);
+        g->cpu_prev = process_cpu_seconds();
+        return;
+    }
+
+    // Every full second reads the meters, so the next one starts from here.
+    double cpu_now = process_cpu_seconds();
+    double cpu_busy = dt > 0.0 ? (cpu_now - g->cpu_prev) / dt * 100.0 : -1.0;
+    g->cpu_prev = cpu_now;
+    double raw = gpu_meter_raw_sample(&app->gpu_meter, now);
+    if (kind == GOV_SAMPLE_REST) {
+        // What the GPU does while the scene rests is not the active scene's.
+        gpu_meter_set_baseline(&app->gpu_meter, raw);
+        return;
+    }
+    if (kind != GOV_SAMPLE_ACTIVE) return;
+
+    int level_before = g->level;
+    bool slow_before = g->slow_class;
+    GovAction action = gov_feed(g, gpu_meter_net(&app->gpu_meter, raw), cpu_busy, seconds_fps);
+    if (action == GOV_HOLD) return;
+    if (app->gov_log) {
+        fprintf(stderr, "omarchy-ambient-svg: governor %.1f -> %.1f fps%s (gpu %.0f%% cpu %.0f%% at %.1f fps)\n",
+                gov_level_fps(g, level_before), gov_level_fps(g, g->level),
+                g->slow_class ? " slow-class" : "", g->last_gpu, g->last_cpu, seconds_fps);
+    }
+    app->pace_deadline = 0.0;
+    if (g->slow_class != slow_before) update_surface_geometry(app);
 }
 
 // ------------------------------------------------------------------ Rendering
@@ -1883,6 +2516,58 @@ static void layer_bind(App* app, const GpuLayer* L, float t) {
     }
     glUniform1f(app->u_alpha, alpha);
     glUniform1f(app->u_additive, additive);
+}
+
+static void set_blend(App* app, bool on) {
+    if (app->blend_on == on) return;
+    app->blend_on = on;
+    if (on) glEnable(GL_BLEND);
+    else glDisable(GL_BLEND);
+}
+
+// Can the layer's opaque texels go without blending? At full strength they
+// write what they hold over what is there, blended or not. A pulse or an
+// additive layer changes its alpha, and a preview's is cut by its mask.
+static bool layer_may_skip_blend(const App* app, const GpuLayer* L) {
+    return !app->is_preview && L->pulse_amp <= 0.0f && L->blend != OM_BLEND_ADD;
+}
+
+// Does the layer cover every pixel of the buffer this frame, opaque all
+// over? Then nothing that was there shows, and the buffer needs no clear.
+static bool layer_covers_buffer(const App* app, const GpuLayer* L) {
+    if (!(L->flags & OM_LAYER_FLAG_OPAQUE) || !layer_may_skip_blend(app, L)) return false;
+    if (L->occ_mask != OM_OCC_FULL) return false;
+    if (L->sway_amp != 0.0f || L->spin != 0.0f) return false;
+    float px = (app->gaze_x + app->ws_x) * L->depth + 0.5f;
+    float py = app->gaze_y * L->depth + 0.5f;
+    float x0 = (L->rect_x - 0.5f) * app->overscan + px;
+    float x1 = (L->rect_x + L->rect_w - 0.5f) * app->overscan + px;
+    float y0 = (L->rect_y - 0.5f) * app->overscan + py;
+    float y1 = (L->rect_y + L->rect_h - 0.5f) * app->overscan + py;
+    return x0 <= 0.0f && y0 <= 0.0f && x1 >= 1.0f && y1 >= 1.0f;
+}
+
+static void draw_cell_runs(const uint8_t* starts, const uint8_t* lengths, int n) {
+    for (int r = 0; r < n; r++) {
+        glDrawElements(GL_TRIANGLES, (GLsizei)lengths[r] * 6, GL_UNSIGNED_SHORT,
+                       (const void*)((size_t)starts[r] * 6u * sizeof(GLushort)));
+    }
+}
+
+// The layer's quad, bound by the caller: only the grid cells its texels can
+// show in, the opaque ones without blending.
+static void layer_draw_cells(App* app, const GpuLayer* L) {
+    if (!layer_may_skip_blend(app, L) || L->n_opq == 0) {
+        set_blend(app, true);
+        draw_cell_runs(L->run_start, L->run_len, L->n_runs);
+        return;
+    }
+    set_blend(app, false);
+    draw_cell_runs(L->opq_start, L->opq_len, L->n_opq);
+    if (L->n_mix > 0) {
+        set_blend(app, true);
+        draw_cell_runs(L->mix_start, L->mix_len, L->n_mix);
+    }
 }
 
 // The buffer pixels a layer's quad can reach this frame, as a rect in GL's
@@ -1980,7 +2665,15 @@ static void draw_scene_pass(App* app) {
     float t = (float)app->anim_time;
     float aspect = app->buf_h > 0 ? (float)app->buf_w / (float)app->buf_h : 1.0f;
 
-    scene_clear(app);
+    // An opaque bottom layer over all of the buffer leaves nothing of a clear
+    // to see. The buffer's old contents are given up instead, so a tiling GPU
+    // neither clears its tiles nor loads the last frame into them.
+    if (app->layer_count > 0 && layer_covers_buffer(app, &app->layers[0])) {
+        const GLenum attachments[1] = { GL_COLOR };
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, attachments);
+    } else {
+        scene_clear(app);
+    }
     scene_begin(app, t, aspect);
 
     // In preview mode, paint bg_deep strictly inside the slanted slice clip
@@ -1992,9 +2685,12 @@ static void draw_scene_pass(App* app) {
     }
 
     for (int i = 0; i < app->layer_count; i++) {
-        layer_bind(app, &app->layers[i], t);
-        glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
+        const GpuLayer* L = &app->layers[i];
+        if (L->occ_mask == 0) continue;
+        layer_bind(app, L, t);
+        layer_draw_cells(app, L);
     }
+    set_blend(app, true);
 
     // Smooth crossfade from OMARCHY_AMBIENT_FROM_STILL (`mix(still, scene, smoothstep)`),
     // or premultiplied fade-in when no outgoing still texture was supplied.
@@ -2045,14 +2741,18 @@ static void draw_scene_scissored(App* app, const RectI* rects, int n) {
     float t = (float)app->anim_time;
     float aspect = app->buf_h > 0 ? (float)app->buf_w / (float)app->buf_h : 1.0f;
 
-    for (int r = 0; r < n; r++) {
-        glScissor(rects[r].x, rects[r].y, rects[r].w, rects[r].h);
-        scene_clear(app);
+    // Nothing to clear under an opaque bottom layer that covers the buffer.
+    if (!(app->layer_count > 0 && layer_covers_buffer(app, &app->layers[0]))) {
+        for (int r = 0; r < n; r++) {
+            glScissor(rects[r].x, rects[r].y, rects[r].w, rects[r].h);
+            scene_clear(app);
+        }
     }
 
     scene_begin(app, t, aspect);
     for (int i = 0; i < app->layer_count; i++) {
         const GpuLayer* L = &app->layers[i];
+        if (L->occ_mask == 0) continue;
         RectI reach = layer_bounds_px(app, L, aspect);
         bool bound = false;
         for (int r = 0; r < n; r++) {
@@ -2062,9 +2762,10 @@ static void draw_scene_scissored(App* app, const RectI* rects, int n) {
                 bound = true;
             }
             glScissor(rects[r].x, rects[r].y, rects[r].w, rects[r].h);
-            glDrawElements(GL_TRIANGLES, GRID_INDICES, GL_UNSIGNED_SHORT, 0);
+            layer_draw_cells(app, L);
         }
     }
+    set_blend(app, true);
 
     glBindVertexArray(0);
 }
@@ -2224,7 +2925,10 @@ static void print_usage(FILE* out) {
         "  --preview-rect x,y,w,h  Preview box in logical pixels (or OMARCHY_AMBIENT_RECT)\n"
         "  --output <name>         Target Wayland output name\n"
         "  --layer <layer>         bottom | overlay | background | top\n"
-        "  --fps <N|auto>          Frame rate cap (1..240 or auto)\n"
+        "  --fps <N|auto>          Frame rate cap (1..240), or auto: the panel's rate up to\n"
+        "                          75 Hz, a divisor of it above (120 -> 60), lowered while\n"
+        "                          the GPU or this process is over 35 %% busy\n"
+        "                          (OMARCHY_AMBIENT_SVG_GOVERNOR=0|1 turns that off or on)\n"
         "  --fade-in <ms>          Smooth premultiplied fade-in over outgoing background\n"
         "  --namespace <ns>        Layer surface namespace\n");
 }
@@ -2260,6 +2964,8 @@ int main(int argc, char** argv) {
     app.scale_120 = 120;
     app.int_scale = 1;
     app.visible_pct = 100.0f;
+    app.pointer_on_output = true;
+    for (int i = 0; i < 3; i++) app.gpu_meter.fds[i] = -1;
 
     bool mode_check = false;
     const char* poster_out = NULL;
@@ -2352,7 +3058,22 @@ int main(int argc, char** argv) {
 
     // Headless modes (no Wayland / EGL required)
     if (mode_check) {
-        return om_svg_check_file(app.scene_path);
+        int rc = om_svg_check_file(app.scene_path);
+        // What the renderer will draw of each layer: opaque or blended, and
+        // the grid cells it skips. It takes a rasterization, so a caller that
+        // throws the output away (>/dev/null, as the launcher's check does)
+        // or sets OMARCHY_AMBIENT_SVG_CHECK_COVERAGE=0 is spared it.
+        const char* cov = getenv("OMARCHY_AMBIENT_SVG_CHECK_COVERAGE");
+        struct stat out_st, null_st;
+        bool to_null = fstat(STDOUT_FILENO, &out_st) == 0 && stat("/dev/null", &null_st) == 0 &&
+                       S_ISCHR(out_st.st_mode) && out_st.st_rdev == null_st.st_rdev;
+        if (rc == 0 && !to_null && !(cov && strcmp(cov, "0") == 0)) {
+            if (om_svg_print_coverage(app.scene_path, stdout) != 0) {
+                fprintf(stderr, "omarchy-ambient-svg: coverage unavailable for %s\n", app.scene_path);
+            }
+            fflush(stdout);
+        }
+        return rc;
     }
     if (poster_out) {
         return om_svg_render_poster(app.scene_path, poster_out);
@@ -2405,11 +3126,32 @@ int main(int argc, char** argv) {
         app.int_scale = app.outputs[0].scale > 0 ? app.outputs[0].scale : 1;
     }
 
+    // The governor: armed for --fps auto, with the panel's own levels.
+    {
+        int32_t mhz = app.chosen_output_idx >= 0 ? app.outputs[app.chosen_output_idx].refresh_mhz : 0;
+        bool armed = governor_wanted(getenv("OMARCHY_AMBIENT_SVG_GOVERNOR"), app.user_fps, app.is_preview);
+        gov_init(&app.gov, resolve_refresh_hz(mhz, getenv("OMARCHY_AMBIENT_REFRESH")), armed);
+        const char* gl = getenv("OMARCHY_AMBIENT_SVG_GOVERNOR_LOG");
+        app.gov_log = gl && *gl && strcmp(gl, "0") != 0;
+        if (armed) {
+            gpu_meter_open(&app.gpu_meter, env_or("OMARCHY_AMBIENT_DRM_SYSFS", "/sys/class/drm"));
+        }
+        if (app.gov_log) {
+            fprintf(stderr, "omarchy-ambient-svg: governor %s, %.2f Hz, top %.1f fps, floor %.1f fps, gpu meter %d\n",
+                    armed ? "armed" : "off", app.gov.refresh_hz, gov_level_fps(&app.gov, 0),
+                    gov_level_fps(&app.gov, app.gov.n_levels - 1), app.gpu_meter.kind);
+        }
+    }
+
     app.surface = wl_compositor_create_surface(app.compositor);
-    if (app.frac_mgr && app.viewporter) {
-        app.frac_scale = wp_fractional_scale_manager_v1_get_fractional_scale(app.frac_mgr, app.surface);
-        wp_fractional_scale_v1_add_listener(app.frac_scale, &frac_listener, &app);
+    // A viewport whenever the compositor has them, fractional scale or not:
+    // it lets the buffer be smaller than the surface (update_surface_geometry).
+    if (app.viewporter) {
         app.viewport = wp_viewporter_get_viewport(app.viewporter, app.surface);
+        if (app.frac_mgr) {
+            app.frac_scale = wp_fractional_scale_manager_v1_get_fractional_scale(app.frac_mgr, app.surface);
+            wp_fractional_scale_v1_add_listener(app.frac_scale, &frac_listener, &app);
+        }
     }
 
     const char* ns = app.ns_str[0] ? app.ns_str
@@ -2573,9 +3315,12 @@ int main(int argc, char** argv) {
         if (app.has_charger && (now - app.last_battery_check) >= 5.0) {
             bool hc = false, ob = false;
             probe_power_supplies(app.power_supplies_path, &hc, &ob);
+            bool budget_changed = (ob != app.on_battery);
             app.has_charger = hc;
             app.on_battery = ob;
             app.last_battery_check = now;
+            // The pixel budget follows the charger.
+            if (budget_changed) update_surface_geometry(&app);
         }
 
         bool physics_active = app.fading_in ||
@@ -2586,31 +3331,32 @@ int main(int argc, char** argv) {
                               ((app.is_screensaver || app.is_preview) && app.has_parallax);
 
         int fps = compute_target_fps(&app, now, physics_active);
+        int fps_class = app.fps_class;
 
         if (fps < 0) {
             // Occluded or static-settled: disarm timer, zero wakeups!
             arm_timer_ms(app.timer_fd, 0);
+            app.pace_deadline = 0.0;
             timer_due = false;
         } else if (!app.frame_pending && (app.need_redraw || fps == 0 || timer_due)) {
             bool still_moving = step_physics(&app, now);
             render_frame(&app);
             timer_due = false;
+            governor_after_frame(&app, now, fps_class);
             int next_fps = compute_target_fps(&app, now, still_moving);
             if (next_fps > 0) {
-                int period_ms = (int)lrint(1000.0 / (double)next_fps);
-                if (period_ms < 4) period_ms = 4;
-                arm_timer_ms(app.timer_fd, period_ms);
+                arm_frame_timer(&app, next_fps);
             } else {
                 arm_timer_ms(app.timer_fd, 0);
+                app.pace_deadline = 0.0;
             }
         } else if (fps > 0 && !timer_due) {
             // Ensure timer is armed if we woke up from sleep into capped mode
             struct itimerspec cur;
             if (timerfd_gettime(app.timer_fd, &cur) == 0 &&
                 cur.it_value.tv_sec == 0 && cur.it_value.tv_nsec == 0) {
-                int period_ms = (int)lrint(1000.0 / (double)fps);
-                if (period_ms < 4) period_ms = 4;
-                arm_timer_ms(app.timer_fd, period_ms);
+                app.pace_deadline = 0.0;
+                arm_frame_timer(&app, fps);
             }
         }
 
@@ -2675,6 +3421,7 @@ int main(int argc, char** argv) {
     }
 
     // Cleanup
+    gpu_meter_close(&app.gpu_meter);
     if (app.timer_fd >= 0) close(app.timer_fd);
     if (app.hypr_fd >= 0) close(app.hypr_fd);
     if (app.frame_cb) wl_callback_destroy(app.frame_cb);
