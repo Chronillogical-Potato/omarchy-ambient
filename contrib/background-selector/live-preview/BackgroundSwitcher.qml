@@ -1,49 +1,274 @@
+pragma ComponentBehavior: Bound
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import QtQuick
 import QtQuick.Window
 import "PreviewGrid.js" as PreviewGrid
-import QtQuick.Effects
-import QtQuick.Shapes
-import QtMultimedia
+import "SelectorModel.js" as SelectorModel
 import Qt.labs.folderlistmodel
 import qs.Commons
 import qs.Ui
 
+// One selector for backgrounds, screensavers and themes, in two views of the
+// same cards: a carousel of slanted slices and a grid of tiles. Every card is
+// one MorphCard that is moved and reshaped between the two, so switching views
+// makes no card again and decodes no image twice.
 Item {
   id: root
 
   // ------------------------------------------------------------------ state
   readonly property string home: Quickshell.env("HOME")
-  readonly property string stateHome: home + "/.local/state"
-  readonly property string bgSourceTypeFile: stateHome + "/omarchy/current/bg-source-type"
-  readonly property string bgSourcePathFile: stateHome + "/omarchy/current/bg-source-path"
+  readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || home + "/.local/state"
+  readonly property string cacheHome: Quickshell.env("XDG_CACHE_HOME") || home + "/.cache"
+  readonly property string viewStateDir: stateHome + "/omarchy/ambient-selector"
+  readonly property string snapshotDir: cacheHome + "/omarchy/ambient-selector"
 
   property bool opened: false
 
   // Plugin context (set by Service.qml): own IPC target + plugin dir for bins.
-  property string ipcTarget: "io.github.avillagran.omarchy-animated-backgrounds"
+  property string ipcTarget: "avillagran.ambient-selector"
   property string pluginDir: ""
+  // The lists as they were when the selector last closed, kept by Service.qml:
+  // an open draws them at once and replaces them only if the fresh list differs.
+  property string cachedBgTsv: ""
+  property string cachedThemeTsv: ""
+  property string cachedTab: ""
+  property string cachedChoice: ""
+  // The lists as shown now, for Service.qml to keep.
+  property string bgTsv: ""
+  property string themeTsv: ""
 
-  // The same carousel chooses for the background or for the screensaver.
+  // "backgrounds" or "themes". Backgrounds also chooses for the screensaver,
+  // which takes only the categories a screensaver can run.
+  property string selectorMode: "backgrounds"
   property bool pickingScreensaver: false
-  property var categories: [ { id: "audio", label: "Screensaver", color: "#89dceb" } ]
+  readonly property bool backgroundsMode: selectorMode === "backgrounds"
+  readonly property bool themesMode: selectorMode === "themes"
+
+  // { id, label, icon, count, indices } for each category that has items.
+  property var categories: []
   property int categoryIndex: 0
-  property bool parallaxEnabled: true
+  readonly property string activeCategoryId: backgroundsMode && categories[categoryIndex] ? categories[categoryIndex].id : ""
+  property string currentTab: ""
   property bool amigaLoop: true
   property bool amigaMute: false
 
   property var currentItems: []
+  // Bumped when currentItems is changed in place or replaced.
+  property int itemsRev: 0
   property int selectedIndex: 0
+  property int appliedIndex: -1
   property bool itemsLoaded: false
-  // When true, the next listProc result swaps items WITHOUT blanking the
-  // selector (category transitions and live dir-watch refreshes). Only the
-  // initial open uses the blanking path.
-  property bool silentListReload: false
-  property int parallaxResolution: 2
+  property bool ingesting: false
+  // The user moved the selection: a late answer about what is applied no
+  // longer moves it.
+  property bool userNavigated: false
+  // rev is itemsRev: naming it makes a binding follow changes made in place.
+  function itemAt(rev, index) { return root.currentItems[index] || null }
+  readonly property var selectedItem: root.itemAt(root.itemsRev, root.selectedIndex)
 
-  // live ascii/audio effect previews — one daemon serves every visible slice
+  // --------------------------------------------------------------- filter
+  property string filterText: ""
+  // Keys are typed into the filter instead of running shortcuts.
+  property bool filterFocused: false
+  function filtered(rev, text) { return SelectorModel.filterItems(root.currentItems, text) }
+  readonly property var filterResult: root.filtered(root.itemsRev, root.filterText)
+  // What the cards show: the matches, of the open category in backgrounds.
+  readonly property var visibleIndices: root.backgroundsMode
+    ? SelectorModel.indicesInCategory(root.currentItems, root.filterResult.indices, root.activeCategoryId)
+    : root.filterResult.indices
+  readonly property int visibleCount: visibleIndices.length
+  readonly property int selectedPos: Math.max(0, visibleIndices.indexOf(selectedIndex))
+  onVisibleIndicesChanged: {
+    root.scrubAnchor = null
+    if (root.ingesting) return
+    root.fixSelection()
+    root.queueSync()
+  }
+  onSelectedPosChanged: { if (!root.ingesting) { root.revealSelected(); root.queueSync() } }
+
+  function setFilter(text) {
+    if (text === root.filterText) return
+    root.filterText = text
+    // A filter that leaves the open category empty moves to one with matches.
+    if (root.backgroundsMode && text && root.visibleCount === 0) {
+      for (var i = 0; i < root.categories.length; i++) {
+        if (root.filterResult.counts[root.categories[i].id] > 0) { root.setCategory(i); break }
+      }
+    }
+    root.jumpScroll(0)
+    root.revealSelected()
+  }
+  function clearFilter() {
+    root.filterFocused = false
+    root.setFilter("")
+  }
+  // Reads the list itself: visibleCount may still be the old one while the
+  // list is changing, and selectedIndex is an int that takes no undefined.
+  function fixSelection() {
+    var indices = root.visibleIndices
+    if (!indices || indices.length === 0 || indices.indexOf(root.selectedIndex) !== -1) return
+    root.selectedIndex = indices.indexOf(root.appliedIndex) !== -1 ? root.appliedIndex
+      : SelectorModel.indexAtPos(indices, 0, root.selectedIndex)
+  }
+  function selectPos(pos) {
+    root.selectedIndex = SelectorModel.indexAtPos(root.visibleIndices, pos, root.selectedIndex)
+  }
+
+  // ------------------------------------------------------ view and morph
+  // "carousel" or "tiles": what the user asked for. morph follows it, 0 in the
+  // carousel and 1 in the grid, and every card lies between the two by it.
+  property string viewMode: "carousel"
+  property real morph: 0
+  readonly property real morphGoal: viewMode === "tiles" ? 1 : 0
+  readonly property bool morphing: morph !== morphGoal
+  onMorphingChanged: root.queueSync()
+
+  NumberAnimation {
+    id: morphAnim
+    target: root
+    property: "morph"
+  }
+  // A morph to the grid waits for the previewer to go, but not for long.
+  Timer {
+    id: morphGate
+    interval: 90
+    onTriggered: root.startMorph()
+  }
+  // Starts from wherever morph is, so a second toggle mid-flight turns back.
+  function startMorph() {
+    morphGate.stop()
+    morphAnim.stop()
+    if (root.morph === root.morphGoal) return
+    root.syncWindow()
+    morphAnim.from = root.morph
+    morphAnim.to = root.morphGoal
+    morphAnim.duration = Style.duration(root.morphGoal === 1 ? 280 : 300)
+    morphAnim.easing.type = root.morphGoal === 1 ? Easing.OutCubic : Easing.OutExpo
+    morphAnim.start()
+  }
+  function setViewMode(mode, instant) {
+    mode = SelectorModel.normalizeViewMode(mode, "carousel")
+    if (mode === root.viewMode && !instant) return
+    // From here no preview is wanted: the previewer is told to end and the
+    // live window hides before a single card moves.
+    root.viewMode = mode
+    root.scrubAnchor = null
+    if (mode === "tiles") root.revealSelected(true)
+    if (instant) {
+      morphGate.stop()
+      morphAnim.stop()
+      root.morph = root.morphGoal
+      root.syncWindow()
+      return
+    }
+    if (mode === "tiles" && root.previewBusy) morphGate.restart()
+    else root.startMorph()
+  }
+  function toggleViewMode() {
+    root.setViewMode(root.viewMode === "tiles" ? "carousel" : "tiles")
+    Quickshell.execDetached(["sh", "-c", 'mkdir -p "$1" && printf %s "$3" > "$1/$2"', "sh",
+      root.viewStateDir, "view-" + root.selectorMode, root.viewMode])
+  }
+  FileView { id: viewFile; blockLoading: true; printErrors: false }
+  function loadViewMode() {
+    viewFile.path = root.viewStateDir + "/view-" + root.selectorMode
+    viewFile.reload()
+    root.setViewMode(SelectorModel.normalizeViewMode(viewFile.text(), "carousel"), true)
+  }
+
+  // ---------------------------------------------------------- geometry
+  readonly property real panelW: panel.width
+  readonly property real panelH: panel.height
+  readonly property int catCount: backgroundsMode ? categories.length : 0
+  // Under the desktop's own bar, which shows through the scrim: this window
+  // ignores exclusive zones, so the bar's strip is not kept clear for it.
+  readonly property int barY: 48
+  readonly property int barH: 40
+  readonly property int headerH: 34
+  readonly property int catSpacing: 8
+  readonly property int labelH: 28
+  readonly property int tabW: 136
+  readonly property int tabGap: 6
+  // The hero keeps Omarchy's image picker proportions and shrinks only where
+  // the screen cannot hold it with every category header.
+  readonly property real heroScale: Math.max(0.5, Math.min(1,
+    (panelH - 2 * 96 - catCount * (headerH + catSpacing) - labelH - 12) / SelectorModel.HERO_HEIGHT,
+    panelW * 0.56 / SelectorModel.HERO_WIDTH))
+  readonly property int expandedWidth: Math.round(SelectorModel.HERO_WIDTH * heroScale)
+  readonly property int expandedHeight: Math.round(SelectorModel.HERO_HEIGHT * heroScale)
+  readonly property int sliceWidth: Math.round(108 * heroScale)
+  readonly property int sliceHeight: Math.round(432 * heroScale)
+  readonly property int sliceSpacing: -Math.round(30 * heroScale)
+  readonly property int skewOffset: Math.round(28 * heroScale)
+  readonly property int carouselRadius: 7
+  readonly property var carGeo: ({
+    width: panelW, heroW: expandedWidth, heroH: expandedHeight,
+    sliceW: sliceWidth, sliceH: sliceHeight, spacing: sliceSpacing
+  })
+  // Carousel: the headers stacked, the open one with its band of slices under it.
+  readonly property int bandH: 6 + expandedHeight + labelH
+  readonly property int stackH: catCount * headerH + Math.max(0, catCount - 1) * catSpacing + bandH
+  readonly property int stackTop: Math.round((panelH - stackH) / 2)
+  readonly property int carouselTop: stackTop + (catCount > 0 ? categoryIndex * (headerH + catSpacing) + headerH : 0) + 6
+  readonly property rect heroRect: Qt.rect(Math.round((panelW - expandedWidth) / 2), carouselTop, expandedWidth, expandedHeight)
+  // Tiles: the headers in a strip on the top bar, the grid under it.
+  readonly property var layout: SelectorModel.gridLayout(panelW, panelH, { top: barY + barH + 18, bottom: 96 })
+  readonly property int totalRows: SelectorModel.rowsFor(visibleCount, layout.cols)
+  readonly property int tabsLeft: Math.round((panelW - (catCount * tabW + Math.max(0, catCount - 1) * tabGap)) / 2)
+
+  // The grid scrolls by this, with no Flickable: cards place themselves.
+  property real scrollTarget: 0
+  property bool scrollAnimated: true
+  property real scrollY: scrollTarget
+  Behavior on scrollY {
+    enabled: root.scrollAnimated
+    NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic }
+  }
+  readonly property var gridRange: SelectorModel.gridWindow(visibleCount, layout.cols, layout.rowPitch, scrollY, layout.viewportH, 1)
+  readonly property int gridFirst: gridRange.first
+  readonly property int gridLast: gridRange.last
+  onGridFirstChanged: root.queueSync()
+  onGridLastChanged: root.queueSync()
+  readonly property var scrollThumb: SelectorModel.scrollIndicator(scrollY, totalRows, layout, layout.viewportH)
+
+  function jumpScroll(y) {
+    root.scrollAnimated = false
+    root.scrollTarget = SelectorModel.clampScrollY(y, root.totalRows, root.layout)
+    root.scrollAnimated = true
+  }
+  function scrollBy(rows) {
+    root.scrollTarget = SelectorModel.clampScrollY(root.scrollTarget + rows * root.layout.rowPitch, root.totalRows, root.layout)
+  }
+  function revealSelected(instant) {
+    if (root.viewMode !== "tiles" || root.visibleCount === 0) return
+    var row = Math.floor(root.selectedPos / root.layout.cols)
+    var y = SelectorModel.clampScrollY(SelectorModel.scrollYForRow(root.scrollTarget, row, root.layout), root.totalRows, root.layout)
+    if (instant) root.jumpScroll(y); else root.scrollTarget = y
+  }
+
+  // ------------------------------------------------------- card window
+  // The cards that exist: the slices around the selection, the tiles in view,
+  // or both while one view turns into the other.
+  ListModel { id: windowModel }
+  property bool syncQueued: false
+  function queueSync() {
+    if (root.syncQueued) return
+    root.syncQueued = true
+    Qt.callLater(root.syncWindow)
+  }
+  function syncWindow() {
+    root.syncQueued = false
+    if (!root.opened) { windowModel.clear(); return }
+    var carousel = root.viewMode === "carousel" || root.morph < 1
+    var grid = root.viewMode === "tiles" || root.morph > 0
+    SelectorModel.syncWindowModel(windowModel, SelectorModel.unionWindow(root.visibleIndices, root.selectedPos,
+      carousel ? root.carouselRadius : -1, grid ? { first: root.gridFirst, last: root.gridLast } : null))
+  }
+
+  // ------------------------------------------------------ live effects
+  // live ascii/audio effect previews — one daemon serves the selected slice
   property var fxCells: ({})
   property real fxVolume: 0
   property int receivedWindow: 0
@@ -63,7 +288,13 @@ Item {
   property var pixelGrid: ({})
   property var activePreviewCanvas: null
   property bool fxDaemonUp: false
-  readonly property bool fxWanted: root.opened && root.categories[root.categoryIndex].id === "audio"
+  // The ASCII daemon runs only while the carousel's selected slice is an
+  // ASCII scene, and never beside the web or video previewer: one preview
+  // process at most. A GL scene in the same category has its own previewer.
+  readonly property bool fxWanted: SelectorModel.cellsDaemonWanted(root.selectedItem, {
+    opened: root.opened && root.itemsLoaded && root.backgroundsMode && root.visibleCount > 0,
+    viewMode: root.viewMode, previewBusy: root.previewBusy
+  })
   property int fxFramesRcvd: 0
   property string fxLastErr: ""
   property int fxLinesSeen: 0
@@ -155,9 +386,14 @@ Item {
     try {
       root.liveNative = Qt.createQmlObject('import QtQuick; import "' + Qt.resolvedUrl("native/AmbientCells")
         + '" as Native; Native.CellPreview { anchors.fill: parent }', livePreviewHost, "ambient-cells")
-      root.liveNative.skew = root.skewOffset
+      root.liveNative.skew = Qt.binding(function() { return root.skewOffset })
+      // The slice's own stroke is under the live window: the native view
+      // draws it again along its slanted edge, with no Shape over it.
+      if (root.liveNative.borderWidth !== undefined) {
+        root.liveNative.borderColor = Qt.binding(function() { return root.selectedBorder })
+        root.liveNative.borderWidth = 3
+      }
       root.previewNative = true
-      if (root.previewLevel === 1 && root.previewPaints.length === 0) root.previewLevel = 0
       root.liveNative.painted.connect(function(ms) {
         root.paintWindow += 1
         root.notePreviewPaint(ms)
@@ -191,15 +427,14 @@ Item {
   property var previewCpuLast: null
   property int previewCpuSettle: 0
   FileView { id: shellStat; path: "/proc/self/stat"; blockLoading: true }
-  // How far from the selected slice a video preview plays: three slices each
-  // way, or the selected one alone where memory is short (2.5 GiB or less):
-  // every playing slice is a GStreamer pipeline with its decoded frames.
-  property int videoSliceRadius: 3
+  // A video preview is a decoder with its frames: with 2.5 GiB of memory or
+  // less none runs, and a video shows its poster.
+  property int memTotalKb: 0
   FileView {
     id: memInfo; path: "/proc/meminfo"; blockLoading: true
     onLoaded: {
       const total = /^MemTotal:\s+(\d+)\s*kB/m.exec(String(memInfo.text() || ""))
-      if (total && Number(total[1]) <= 2621440) root.videoSliceRadius = 0
+      if (total) root.memTotalKb = Number(total[1])
     }
   }
   FileView { id: daemonChildren; blockLoading: true
@@ -273,7 +508,7 @@ Item {
     }
   }
 
-  // The slice whose native view takes raw daemon lines for its effect.
+  // The live view whose native painter takes raw daemon lines for its effect.
   property var nativeSink: null
   // A frame the native stream gave the sink; the rest of what fxLine does for one.
   function fxFrame(volume) {
@@ -332,16 +567,12 @@ Item {
     root.fxWrite(JSON.stringify({ cmd: "unsub", fx: fx }) + "\n")
   }
 
-  property string originalType: ""
+  // What is applied now, as `select --current-choice` names it.
   property string originalPath: ""
 
-  // Live-refresh: path the user had selected before a re-list, restored by
-  // listProc when the refreshed items still contain it.
-  property string keepSelectionPath: ""
-
-  // Sequential category transition: collapse -> swap -> expand.
-  property bool collapsing: false
-  property int pendingCategory: -1
+  // An item to select once the next list has it: what takes a deleted
+  // theme's place.
+  property string keepSelectionId: ""
 
   // Visual language copied 1:1 from the Omarchy image picker.
   property bool showLabels: true
@@ -350,32 +581,41 @@ Item {
   property color scrim: (Color.imagePicker && Color.imagePicker.scrim) || "#90101315"
   property color selectedBorder: (Color.imagePicker && Color.imagePicker.selectedBorder) || Color.accent || "#89dceb"
   property color unselectedBorder: (Color.imagePicker && Color.imagePicker.unselectedBorder) || "#557b8b92"
-  property int expandedWidth: 768
-  property int expandedHeight: 475
-  property int sliceWidth: 108
-  property int sliceHeight: 432
-  property int sliceSpacing: -30
-  property int skewOffset: 28
-  property int headerH: 34
-  property int catSpacing: 8
-  property int labelH: 28
 
   onOpenedChanged: { root.receivedWindow=0; root.paintWindow=0; root.measuredAt=Date.now(); if (!opened) root.resetSelection() }
 
   function fileUrl(path) {
     if (!path) return ""
     if (path.indexOf("://") !== -1) return path
+    if (path.charAt(0) !== "/") return ""
     return "file://" + path
   }
 
   function resetSelection() {
+    morphGate.stop()
+    morphAnim.stop()
+    swapAnim.stop()
+    previewDelay.stop()
+    root.previewQueued = false
+    previewProc.running = false
+    posterProc.running = false
     root.itemsLoaded = false
     root.currentItems = []
+    root.itemsRev += 1
+    root.categories = []
     root.selectedIndex = 0
+    root.appliedIndex = -1
     root.categoryIndex = 0
-    root.collapsing = false
     root.pendingCategory = -1
+    root.catSwapping = false
+    root.bandOpen = 1
+    root.filterText = ""
+    root.filterFocused = false
+    root.deleteConfirmOpen = false
+    root.scrubAnchor = null
+    root.shownTsv = ""
     root.nativeSink = null
+    root.nativeSettled = false
     if (root.liveNative) {
       root.liveNative.destroy()
       root.liveNative = null
@@ -383,31 +623,259 @@ Item {
     root.activePreviewCanvas = null
     root.liveNativeRect = Qt.rect(0, 0, 0, 0)
     root.tuningOverrides = ({})
+    windowModel.clear()
   }
 
   function scriptPath(name) {
     return root.pluginDir + "/" + name
   }
 
-  function open() {
+  // -------------------------------------------------------- open, lists
+  // The single IpcHandler for the whole plugin lives in Service.qml (target
+  // = plugin id); it delegates here. mode is "backgrounds", "themes" or ""
+  // for the mode last shown.
+  function toggleMode(mode, screensaver) {
+    mode = mode || root.selectorMode
+    if (!root.opened) root.open(mode, screensaver)
+    else if (mode === root.selectorMode && !!screensaver === root.pickingScreensaver) root.close(true)
+    else root.showMode(mode, screensaver)
+  }
+  function toggle() { root.toggleMode("", root.pickingScreensaver) }
+
+  function open(mode, screensaver) {
     root.opened = true
-    root.itemsLoaded = false
-    root.currentItems = []
-    root.originalType="audio"
-    root.loadCategory(0)
-    readPathProc.running = true
-
-
-    categoryFallbackTimer.restart()
+    root.showMode(mode || root.selectorMode, screensaver)
+    loadFallbackTimer.restart()
   }
 
-  function toggleParallax() {
-    root.parallaxEnabled = !root.parallaxEnabled
-    Quickshell.execDetached(["omarchy-shell", "-q", root.ipcTarget, "toggleParallax"])
+  // Draws the mode from what is at hand (the list kept in memory, else the
+  // snapshot on disk) and asks for the fresh one behind it.
+  function showMode(mode, screensaver) {
+    if (root.resolutionChanged) Quickshell.execDetached([root.scriptPath("bin/select"),"--tune-revert"])
+    root.resolutionChanged = false
+    resolutionApplyTimer.stop()
+    root.resetSelection()
+    root.selectorMode = mode === "themes" ? "themes" : "backgrounds"
+    root.pickingScreensaver = root.backgroundsMode && !!screensaver
+    root.userNavigated = false
+    root.posterAsked = false
+    // The screensaver's choice is its own: nothing remembered applies to it.
+    root.originalPath = root.pickingScreensaver ? "" : (root.originalPath || root.cachedChoice)
+    root.currentTab = root.pickingScreensaver ? "" : (root.currentTab || root.cachedTab)
+    root.loadViewMode()
+    var known = root.themesMode ? (root.themeTsv || root.cachedThemeTsv) : (root.bgTsv || root.cachedBgTsv)
+    if (!known) {
+      var snap = root.themesMode ? themeSnapshotFile : bgSnapshotFile
+      snap.reload()
+      known = String(snap.text() || "")
+    }
+    if (known) root.ingest(root.selectorMode, known)
+    root.refreshList()
+    if (root.backgroundsMode) {
+      pickingForRead.running = true
+      fpsCounterRead.running = true
+      readPathProc.running = true
+      currentTabProc.running = true
+    }
+    Qt.callLater(() => { if (root.opened) keyHandler.forceActiveFocus() })
+  }
+  FileView { id: bgSnapshotFile; path: root.snapshotDir + "/snapshot-backgrounds.tsv"; blockLoading: true; printErrors: false }
+  FileView { id: themeSnapshotFile; path: root.snapshotDir + "/snapshot-themes.tsv"; blockLoading: true; printErrors: false }
+
+  // Even with nothing to list, the panel has to show and take Escape.
+  Timer {
+    id: loadFallbackTimer
+    interval: 1500
+    onTriggered: if (root.opened && !root.itemsLoaded) root.itemsLoaded = true
   }
 
-  function amigaActive() { return root.categories[root.categoryIndex].id === "amiga" }
-  function audioActive() { return root.categories[root.categoryIndex].id === "audio" }
+  property string listMode: ""
+  property bool listAgain: false
+  function refreshList() {
+    if (listProc.running) { root.listAgain = true; return }
+    root.listMode = root.selectorMode
+    listProc.command = root.themesMode
+      ? [root.scriptPath("bin/select"), "--list-themes", "--tsv"]
+      : [root.scriptPath("bin/select"), "--preview-list", "all", "--tuning"]
+    listProc.running = true
+  }
+  Process {
+    id: listProc
+    stdout: StdioCollector {
+      onStreamFinished: {
+        if (!root.opened || root.listMode !== root.selectorMode) return
+        // A selector that printed nothing leaves what is shown alone.
+        if (this.text.trim() === "" && root.itemsLoaded && root.currentItems.length > 0) return
+        root.ingest(root.listMode, this.text)
+      }
+    }
+    onExited: {
+      if (!root.opened) return
+      if (root.listAgain || root.listMode !== root.selectorMode) {
+        root.listAgain = false
+        Qt.callLater(root.refreshList)
+      } else if (!root.itemsLoaded) {
+        root.itemsLoaded = true
+      }
+    }
+  }
+
+  // The text the cards were last built from, and for which target.
+  property string shownTsv: ""
+  property bool shownForScreensaver: false
+  function ingest(mode, tsv) {
+    if (mode !== root.selectorMode) return
+    var keepId = root.keepSelectionId || (root.userNavigated && root.selectedItem ? root.selectedItem.id : "")
+    root.keepSelectionId = ""
+    if (root.itemsLoaded && tsv === root.shownTsv && root.shownForScreensaver === root.pickingScreensaver) return
+    var keepCategory = root.activeCategoryId
+    var items, cats = []
+    if (mode === "themes") {
+      items = SelectorModel.parseThemeRows(tsv)
+    } else {
+      var parsed = SelectorModel.parseBackgroundRows(tsv, root.pickingScreensaver ? { only: SelectorModel.SCREENSAVER_CATEGORIES } : {})
+      items = parsed.items
+      cats = parsed.categories
+    }
+    var applied = -1
+    if (mode === "themes") {
+      for (var t = 0; t < items.length; t++) { if (items[t].active) { applied = t; break } }
+    } else {
+      applied = SelectorModel.indexOfApplied(items, root.originalPath)
+    }
+    var selected = keepId ? SelectorModel.indexOfId(items, keepId) : -1
+    if (selected === -1) selected = applied
+    var category = SelectorModel.categoryIndexFor(cats, selected !== -1 ? items[selected].category
+      : (root.userNavigated ? keepCategory : root.currentTab || keepCategory))
+    if (category === -1) category = 0
+    if (selected === -1) selected = SelectorModel.indexAtPos(cats.length > 0 ? cats[category].indices : null, 0, 0)
+
+    root.ingesting = true
+    root.shownTsv = tsv
+    root.shownForScreensaver = root.pickingScreensaver
+    root.appliedIndex = applied
+    root.categoryIndex = category
+    root.categories = cats
+    root.currentItems = items
+    root.selectedIndex = selected
+    root.itemsRev += 1
+    root.ingesting = false
+    root.itemsLoaded = true
+    if (mode === "themes") root.themeTsv = tsv; else root.bgTsv = tsv
+    root.fixSelection()
+    root.revealSelected(true)
+    root.syncWindow()
+    root.askPosters()
+    Qt.callLater(() => { if (root.opened) keyHandler.forceActiveFocus() })
+  }
+
+  // Selects what is applied, once the selector has said what that is, unless
+  // the user has already moved.
+  function selectCurrentItem() {
+    if (!root.itemsLoaded || !root.backgroundsMode || root.currentItems.length === 0) return
+    var applied = SelectorModel.indexOfApplied(root.currentItems, root.originalPath)
+    root.appliedIndex = applied
+    if (root.userNavigated) return
+    if (applied !== -1) {
+      var category = SelectorModel.categoryIndexFor(root.categories, root.currentItems[applied].category)
+      if (category !== -1 && category !== root.categoryIndex) root.setCategory(category)
+      root.selectedIndex = applied
+    } else if (root.currentTab) {
+      var tab = SelectorModel.categoryIndexFor(root.categories, root.currentTab)
+      if (tab !== -1 && tab !== root.categoryIndex) root.setCategory(tab)
+    }
+    root.revealSelected(true)
+  }
+
+  // Videos without a poster yet get one made in the background, and themes
+  // still showing their full-size PNG get a small JPEG: each arrives as a
+  // line and is set on its card in place, with nothing else redrawn.
+  property bool posterAsked: false
+  function askPosters() {
+    if (root.posterAsked || posterProc.running) return
+    for (var i = 0; i < root.currentItems.length; i++) {
+      var item = root.currentItems[i]
+      if (root.themesMode ? SelectorModel.needsThemeThumb(item) : (item.kind === "video" && !item.preview)) {
+        root.posterAsked = true
+        posterProc.command = [root.scriptPath("bin/select"), root.themesMode ? "--cache-theme-thumbs" : "--cache-posters"]
+        posterProc.running = true
+        return
+      }
+    }
+  }
+  Process {
+    id: posterProc
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (SelectorModel.applyPosterLine(root.currentItems, line) !== -1) root.itemsRev += 1
+      }
+    }
+  }
+
+  // ------------------------------------------------------- categories
+  // A category change closes the band, swaps, and opens it again.
+  property bool catSwapping: false
+  property int pendingCategory: -1
+  property real bandOpen: 1
+  SequentialAnimation {
+    id: swapAnim
+    NumberAnimation { target: root; property: "bandOpen"; to: 0; duration: Style.duration(120); easing.type: Easing.OutCubic }
+    ScriptAction { script: root.commitCategory() }
+    NumberAnimation { target: root; property: "bandOpen"; to: 1; duration: Style.duration(200); easing.type: Easing.OutCubic }
+    ScriptAction { script: root.catSwapping = false }
+  }
+  function commitCategory() {
+    var idx = root.pendingCategory
+    root.pendingCategory = -1
+    if (idx >= 0 && idx < root.categories.length) root.setCategory(idx)
+  }
+  function setCategory(idx) {
+    root.categoryIndex = idx
+    root.jumpScroll(0)
+    root.fixSelection()
+    root.revealSelected(true)
+    root.syncWindow()
+  }
+  function switchCategory(idx) {
+    if (idx < 0 || idx >= root.categories.length) return
+    if (idx === (root.pendingCategory >= 0 ? root.pendingCategory : root.categoryIndex)) return
+    root.userNavigated = true
+    root.flushResolution()
+    root.pendingCategory = idx
+    swapAnim.restart()
+    root.catSwapping = true
+  }
+  function stepCategory(dir) {
+    var count = root.categories.length
+    if (count < 2) return
+    var from = root.pendingCategory >= 0 ? root.pendingCategory : root.categoryIndex
+    root.switchCategory((from + dir + count) % count)
+  }
+
+  // --------------------------------------------------------- selection
+  function select(index) {
+    if (index < 0 || index >= root.currentItems.length) return
+    root.userNavigated = true
+    var item = root.currentItems[index]
+    var category = SelectorModel.categoryIndexFor(root.categories, item.category)
+    if (root.backgroundsMode && category !== -1 && category !== root.categoryIndex) root.setCategory(category)
+    root.selectedIndex = index
+  }
+  // dx moves along the list; dy moves a row in the grid.
+  function moveItem(dx, dy) {
+    if (root.catSwapping || root.visibleCount === 0) return
+    root.scrubAnchor = null
+    root.scrubSeen = false
+    var count = root.visibleCount
+    var pos = root.viewMode === "tiles"
+      ? SelectorModel.gridMove(root.selectedPos, count, root.layout.cols, dx, dy || 0)
+      : (root.selectedPos + dx + count) % count
+    root.userNavigated = true
+    root.selectPos(pos)
+  }
+
+  function amigaActive() { return root.backgroundsMode && !!root.selectedItem && root.selectedItem.kind === "amiga" }
+  function audioActive() { return root.backgroundsMode && root.tunable(root.selectedItem) }
 
   function toggleAmigaLoop() {
     if (!root.amigaActive()) return
@@ -442,9 +910,10 @@ Item {
   readonly property string fpsLabel: fpsLimit !== autoFps ? fpsLimit + " fps"
     : "auto" + (learnedFps > 0 ? " (" + learnedFps + " fps)" : "")
   property bool fpsCounter: false
-  // ASCII scenes and HTML scenes take the same resolution and frame rate
-  // limit: HTML ones draw at a lower scale where ASCII ones draw a coarser grid.
-  function tunable(item) { return !!item && (item.type === "audio" || item.type === "web") }
+  // ASCII, HTML, GL and parallax scenes take the same resolution and frame
+  // rate limit: the others draw at a lower scale where ASCII ones draw a
+  // coarser grid.
+  function tunable(item) { return root.backgroundsMode && SelectorModel.tunable(item) }
   function toggleFpsCounter() {
     root.fpsCounter=!root.fpsCounter
     Quickshell.execDetached([root.scriptPath("bin/select"),"--fps-counter"])
@@ -508,8 +977,9 @@ Item {
     resolutionRead.command=[root.scriptPath("bin/select"),"--tune-get",item.path]
     resolutionRead.running=true
   }
-  onSelectedIndexChanged: readResolution()
-  onCurrentItemsChanged: readResolution()
+  onSelectedIndexChanged: if (!root.ingesting) readResolution()
+  onCurrentItemsChanged: if (!root.ingesting) readResolution()
+  onIngestingChanged: if (!root.ingesting) readResolution()
 
   function close(restore) {
     if (!restore) { root.applyCurrent(); return }
@@ -521,77 +991,57 @@ Item {
   }
   function applyCurrent() {
     const item=root.currentItems[root.selectedIndex]
+    if (root.themesMode) {
+      if (item) Quickshell.execDetached([root.scriptPath("bin/select"),"--apply-theme",item.id])
+      root.opened=false
+      return
+    }
     const pending=resolutionApplyTimer.running && item && root.resolutionItem === item.path
     resolutionApplyTimer.stop()
     root.resolutionChanged=false
-    if (item) Quickshell.execDetached([root.scriptPath("bin/select"),"--apply-ascii",item.path].concat(pending ? [String(root.resolutionSteps),String(root.fpsLimit)] : []))
+    if (item) {
+      Quickshell.execDetached([root.scriptPath("bin/select"),"--apply",item.category,item.id].concat(pending ? [String(root.resolutionSteps),String(root.fpsLimit)] : []))
+      if (!root.pickingScreensaver) {
+        root.originalPath=item.applied || item.id
+        root.currentTab=item.category
+      }
+    }
     root.opened=false
   }
-  function loadCategory(idx, silent) {
-    const prev = root.currentItems[root.selectedIndex]
-    root.keepSelectionPath = prev ? (prev.applied || prev.path) : ""
-    root.silentListReload = silent === true
-    if (!root.silentListReload) {
-      root.itemsLoaded = false
-      root.currentItems = []
-    }
-    root.categoryIndex = idx
-    root.selectedIndex = 0
-    const cat = root.categories[idx].id
-    listProc.command = ["bash", root.scriptPath("bin/list.sh"), cat]
-    listProc.running = true
-  }
 
-  function moveItem(dir) {
-    if (root.collapsing) return
-    const count = root.currentItems.length
-    if (count === 0) return
-    root.selectedIndex = (root.selectedIndex + dir + count) % count
+  // ------------------------------------------------------ theme delete
+  property bool deleteConfirmOpen: false
+  property string pendingDeleteId: ""
+  property string pendingDeleteName: ""
+  function requestDelete() {
+    const item = root.selectedItem
+    if (!root.themesMode || !item || !item.deletable) return
+    root.pendingDeleteId = item.id
+    root.pendingDeleteName = item.name
+    root.deleteConfirmOpen = true
   }
-
-  // Phase 2 (after compression): swap category SILENTLY — keep the old items
-  // on screen until the new list is parsed; blanking itemsLoaded here made
-  // the whole selector (and scrim) disappear for a frame = visible flicker.
-  Timer {
-    id: collapseTimer
-    interval: 260
-    onTriggered: {
-      const cat = root.categories[root.pendingCategory].id
-      root.silentListReload = true
-      listProc.command = ["bash", root.scriptPath("bin/list.sh"), cat]
-      listProc.running = true
-      root.selectedIndex = 0
-      root.categoryIndex = root.pendingCategory
-      root.collapsing = false
-      root.pendingCategory = -1
-      Qt.callLater(() => { if (root.opened) keyHandler.forceActiveFocus() })
-    }
+  function cancelDelete() {
+    root.deleteConfirmOpen = false
+    root.pendingDeleteId = ""
+  }
+  function confirmDelete() {
+    root.deleteConfirmOpen = false
+    const index = SelectorModel.indexOfId(root.currentItems, root.pendingDeleteId)
+    if (index === -1 || deleteProc.running) return
+    root.keepSelectionId = SelectorModel.replacementSelection(root.currentItems, index, root.visibleIndices).id
+    deleteProc.command = [root.scriptPath("bin/select"), "--delete-theme", root.pendingDeleteId]
+    deleteProc.running = true
+    root.pendingDeleteId = ""
+  }
+  Process {
+    id: deleteProc
+    onExited: if (root.opened && root.themesMode) root.refreshList()
   }
 
   // ------------------------------------------------------------------ procs
-  Process {
-    id: readTypeProc
-    command: ["cat", root.bgSourceTypeFile]
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.originalType = this.text.trim()
-        // Open on the category that matches the CURRENT background type
-        // instead of always landing on IMAGES.
-        let idx = 0
-        for (let i = 0; i < root.categories.length; i++) {
-          if (root.categories[i].id === root.originalType) { idx = i; break }
-        }
-        categoryFallbackTimer.stop()
-        root.loadCategory(idx)
-      }
-    }
-  }
-
-  // Live ascii/audio effect daemon. One instance while the switcher is open;
-  // every visible audio slice subscribes to its effect and streams real,
-  // audio-reactive frames into its Canvas. Pure Rust, in-process rendering:
-  // the companion omarchy-audio-background binary runs its --preview-daemon
-  // mode (native effects wave/bars/donut/fire/starfield/life always work).
+  // Live ascii/audio effect daemon, where the native stream is missing. One
+  // instance while the carousel shows ASCII scenes; the selected slice
+  // subscribes to its effect and paints the frames it streams.
   Process {
     id: fxDaemon
     command: [root.scriptPath("bin/select"),"--preview-daemon"]
@@ -611,91 +1061,97 @@ Item {
     }
   }
 
-  // ------------------------------------------------------------ HTML preview
-  // The selected HTML scene runs live in a box of its own over its slice:
-  // omarchy-ambient preview draws it there, cut to the slice's slant, at no
-  // more than 30 fps. It starts once the carousel settles on the scene, ends
-  // the moment the selection moves on or the carousel closes (it ends with
-  // its stdin, so not even a crashed shell leaves it behind), and the poster
-  // stays under it, so it fades in over the same picture.
+  // ----------------------------------------------------- preview director
+  // One live preview at most, and only over the carousel's selected slice
+  // while nothing moves. SelectorModel.previewPlan names it: "cells" is the
+  // ASCII stream painted in the live window below; "web" and "video" are a
+  // process of their own (omarchy-ambient preview) that draws in a box over
+  // the slice, cut to its slant. It starts once the selection has rested,
+  // ends the moment the selection moves, the view turns to tiles or the
+  // selector closes (it ends with its stdin, so not even a crashed shell
+  // leaves it behind), and the poster stays under it.
   //
-  // One at a time: a WebKitGTK preview takes a moment to end after it is
-  // asked to, and the next one starts only once it has, so a run through the
-  // HTML scenes never holds two browsers. A preview that ends by itself (3:
-  // too little free memory for one) leaves its poster showing.
-  property var selectedSlice: null
-  readonly property string webPreviewWanted: {
-    const item = root.currentItems[root.selectedIndex]
-    return root.opened && root.itemsLoaded && !root.collapsing && !!item && item.type === "web" ? item.path : ""
+  // One at a time: a previewer takes a moment to end after it is asked to,
+  // and the next one starts only once it has, so a run through the scenes
+  // never holds two. One that ends by itself (3: too little free memory)
+  // leaves its poster showing.
+  readonly property var previewPlan: SelectorModel.previewPlan(root.selectedItem, {
+    opened: root.opened && root.itemsLoaded && root.backgroundsMode && !root.deleteConfirmOpen && root.visibleCount > 0,
+    viewMode: root.viewMode, morphing: root.morphing, catSwapping: root.catSwapping,
+    filterFocused: root.filterFocused, memTotalKb: root.memTotalKb
+  })
+  readonly property bool cellsPreview: previewPlan.mode === "cells"
+  // The live view is built only once the painter is known and its first level
+  // is chosen: its session string depends on previewLevel, and a level changed
+  // while the view is still being built is a binding loop on that string.
+  property bool nativeSettled: false
+  onCellsPreviewChanged: {
+    if (!root.cellsPreview) { root.nativeSettled = false; return }
+    // Native painting starts at the finest level; Canvas stays one below.
+    if (root.sharedNativeView() && root.previewLevel === 1 && root.previewPaints.length === 0) root.previewLevel = 0
+    root.nativeSettled = true
   }
-  // A preview was started and has not ended yet.
-  property bool webPreviewBusy: false
-  // The selection settled on a scene while the last preview was still ending.
-  property bool webPreviewQueued: false
-  onWebPreviewWantedChanged: {
-    root.webPreviewQueued = false
-    webPreview.running = false
-    if (root.webPreviewWanted) webPreviewDelay.restart(); else webPreviewDelay.stop()
+  // "<mode>\t<what to preview>", or "" when no process is wanted.
+  readonly property string externalWanted: previewPlan.mode === "web" ? "web\t" + root.selectedItem.id
+    : previewPlan.mode === "video" ? "video\t" + root.selectedItem.media : ""
+  // A previewer was started and has not ended yet.
+  property bool previewBusy: false
+  // The selection settled on a scene while the last previewer was still ending.
+  property bool previewQueued: false
+  onExternalWantedChanged: {
+    root.previewQueued = false
+    previewProc.running = false
+    if (root.externalWanted) {
+      previewDelay.interval = root.previewPlan.settleMs
+      previewDelay.restart()
+    } else {
+      previewDelay.stop()
+    }
   }
-  function startWebPreview() {
-    const slice = root.selectedSlice
-    if (!root.webPreviewWanted || !slice || !panel.screen) return
-    if (root.webPreviewBusy) { root.webPreviewQueued = true; return }
-    root.webPreviewQueued = false
-    const origin = slice.mapToItem(null, 0, 0)
-    webPreview.command = [root.scriptPath("bin/select"), "--preview-web", root.webPreviewWanted, panel.screen.name,
-      [Math.round(origin.x), Math.round(origin.y), Math.round(slice.width), Math.round(slice.height)].join(","),
-      String(root.skewOffset)]
-    root.webPreviewBusy = true
-    webPreview.running = true
+  function startPreview() {
+    if (!root.externalWanted || !panel.screen) return
+    if (root.previewBusy) { root.previewQueued = true; return }
+    root.previewQueued = false
+    const wanted = root.externalWanted.split("\t")
+    const box = root.heroRect
+    previewProc.command = [root.scriptPath("bin/select"), wanted[0] === "video" ? "--preview-video" : "--preview-web",
+      wanted[1], panel.screen.name, [box.x, box.y, box.width, box.height].join(","), String(root.skewOffset)]
+    root.previewBusy = true
+    previewProc.running = true
   }
-  function webPreviewEnded() {
-    root.webPreviewBusy = false
+  function previewEnded() {
+    root.previewBusy = false
+    // The grid was waiting for this.
+    if (morphGate.running) root.startMorph()
     // Once the Process is done telling that it ended.
-    if (root.webPreviewQueued) Qt.callLater(root.startQueuedWebPreview)
+    if (root.previewQueued) Qt.callLater(root.startQueuedPreview)
   }
-  function startQueuedWebPreview() {
-    if (root.webPreviewQueued) root.startWebPreview()
+  function startQueuedPreview() {
+    if (root.previewQueued) root.startPreview()
   }
   Timer {
-    id: webPreviewDelay
-    // Past the slices' own movement, and past a quick run through the carousel.
-    interval: 400
-    onTriggered: root.startWebPreview()
+    id: previewDelay
+    onTriggered: root.startPreview()
   }
   Process {
-    id: webPreview
+    id: previewProc
     stdinEnabled: true
     stdout: SplitParser {
       // A click on the live scene is a click on its slice.
-      onRead: function(line) { if (line === "click" && root.webPreviewWanted) root.applyCurrent() }
+      onRead: function(line) { if (line === "click" && root.externalWanted) root.applyCurrent() }
     }
-    onExited: root.webPreviewEnded()
+    onExited: root.previewEnded()
     // A command that could not start never exits.
-    onRunningChanged: if (!running && root.webPreviewBusy) root.webPreviewEnded()
+    onRunningChanged: if (!running && root.previewBusy) root.previewEnded()
   }
 
-  // delegates are created lazily by the carousel and may outlive the daemon's
-  // startup race — a fast heartbeat tops up any slice the pre-warm missed
+  // the live view may outlive the daemon's startup race — a heartbeat lets it
+  // subscribe again
   Timer {
     interval: 800
     repeat: true
-    running: root.opened && root.categories[root.categoryIndex].id === "audio"
+    running: root.fxWanted
     onTriggered: root.fxTick += 1
-  }
-
-  // Select the item matching the CURRENTLY APPLIED background (by its
-  // applied path), falling back to the first item.
-  function selectCurrentItem() {
-    if (!root.itemsLoaded || root.currentItems.length === 0) return
-    const current = root.originalPath
-    if (!current) { root.selectedIndex = 0; return }
-    for (let i = 0; i < root.currentItems.length; i++) {
-      const item = root.currentItems[i]
-      const applied = item.applied || item.path
-      if (applied === current) { root.selectedIndex = i; return }
-    }
-    root.selectedIndex = 0
   }
 
   Timer {
@@ -707,16 +1163,22 @@ Item {
   Process {
     id: pickingForRead
     command: [root.scriptPath("bin/select"),"--picking-for"]
-    running: root.opened
     stdout: StdioCollector {
-      onStreamFinished: root.pickingScreensaver=this.text.trim()==="screensaver"
+      onStreamFinished: {
+        // What the selector will apply to decides, whatever opened the panel.
+        const screensaver = this.text.trim()==="screensaver"
+        if (!root.opened || !root.backgroundsMode || screensaver === root.pickingScreensaver) return
+        root.pickingScreensaver = screensaver
+        if (screensaver) { root.originalPath = ""; root.currentTab = "" }
+        if (root.shownTsv) root.ingest("backgrounds", root.shownTsv)
+        readPathProc.running = true
+      }
     }
   }
 
   Process {
     id: fpsCounterRead
     command: [root.scriptPath("bin/select"),"--fps-counter-get"]
-    running: root.opened
     stdout: StdioCollector {
       onStreamFinished: root.fpsCounter=this.text.trim()==="1"
     }
@@ -742,44 +1204,23 @@ Item {
     command: [root.scriptPath("bin/select"),"--current-choice"]
     stdout: StdioCollector {
       onStreamFinished: {
-        root.originalPath = this.text.trim()
-        // Fresh boot / theme switch: bg-source-path may be stale or empty,
-        // fall back to the canonical background symlink.
-        if (!root.originalPath) readlinkProc.running = true
-        else root.selectCurrentItem()
+        const choice = this.text.trim()
+        if (!root.opened || !root.backgroundsMode || !choice) return
+        root.originalPath = choice
+        root.selectCurrentItem()
       }
     }
   }
 
   Process {
-    id: readlinkProc
-    command: ["readlink", "-f", home + "/.local/state/omarchy/current/background"]
+    id: currentTabProc
+    command: [root.scriptPath("bin/select"),"--current-tab"]
     stdout: StdioCollector {
       onStreamFinished: {
-        if (!root.originalPath) {
-          root.originalPath = this.text.trim()
-          root.selectCurrentItem()
-        }
-      }
-    }
-  }
-
-  Process {
-    id: readParallaxProc
-    command: ["cat", root.bgSourceTypeFile.replace("bg-source-type", "bg-parallax")]
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.parallaxEnabled = this.text.trim() !== "off"
-      }
-    }
-  }
-
-  Process {
-    id: readParallaxResolutionProc
-    command: ["cat", root.bgSourceTypeFile.replace("bg-source-type", "bg-parallax-resolution")]
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.parallaxResolution = Math.max(1, Math.min(8, parseInt(this.text.trim()) || 2))
+        const tab = this.text.trim()
+        if (!root.opened || !root.backgroundsMode || !SelectorModel.CATEGORY_META[tab] || tab === root.currentTab) return
+        root.currentTab = tab
+        root.selectCurrentItem()
       }
     }
   }
@@ -798,67 +1239,16 @@ Item {
     stdout: StdioCollector { onStreamFinished: root.amigaMute = this.text.trim() === "on" }
   }
 
-  // If the type read stalls (missing state file), still land on IMAGES.
-  Timer {
-    id: categoryFallbackTimer
-    interval: 600
-    repeat: false
-    onTriggered: { if (!root.itemsLoaded) root.loadCategory(0) }
-  }
-
-  Process {
-    id: listProc
-    stdout: StdioCollector {
-      onStreamFinished: {
-        const lines = this.text.split("\n").filter(l => l.trim().length > 0)
-        const items = []
-        for (const line of lines) {
-          const parts = line.split("\t")
-          if (parts.length >= 4) {
-            const hasTuning = parts.length >= 10
-            const parsedFps = hasTuning ? parseInt(parts[7]) : NaN
-            items.push({
-              type: parts[0], path: parts[1], name: parts[2],
-              preview: parts[3], media: parts[4] || "",
-              applied: parts[5] || "",
-              hasTuning: hasTuning,
-              resSteps: hasTuning ? (parseInt(parts[6]) || 0) : 0,
-              fpsLimit: hasTuning && !isNaN(parsedFps) ? parsedFps : root.autoFps,
-              learnedFps: hasTuning ? (parseInt(parts[8]) || 0) : 0,
-              learnedDensity: hasTuning ? (parseInt(parts[9]) || 0) : 0
-            })
-          }
-        }
-        root.currentItems = items
-        root.itemsLoaded = true
-        // the expanded slice's live effect spawns via fxSync — nothing else
-        // to pre-warm now that collapsed items show the static poster
-        if (root.keepSelectionPath) {
-          const keep = root.keepSelectionPath
-          root.keepSelectionPath = ""
-          root.selectedIndex = 0
-          for (let i = 0; i < items.length; i++) {
-            if ((items[i].applied || items[i].path) === keep) { root.selectedIndex = i; break }
-          }
-        } else {
-          root.selectCurrentItem()
-        }
-        Qt.callLater(() => { if (root.opened) keyHandler.forceActiveFocus() })
-      }
-    }
-  }
-
-  // Live refresh: re-list the open category when its source dir changes
-  // (user added/removed scenes while the panel is still open).
+  // Live refresh: re-list when the open category's source dir changes (the
+  // user added or removed something while the panel is still open).
   readonly property string watchDir: {
-    const cat = root.categories[root.categoryIndex].id
-    // A scene dropped into ~/Wallpapers/Web shows up while the carousel is open.
-    if (cat === "audio") return Quickshell.env("OMARCHY_AMBIENT_WEB_DIR") || home + "/Wallpapers/Web"
-    if (cat === "animated") return home + "/Wallpapers/Animated"
-    if (cat === "retro") return home + "/Wallpapers/Retro"
-    if (cat === "amiga") return home + "/Wallpapers/Amiga"
-    if (cat === "video") return home + "/Wallpapers/Videos"
-    if (cat === "image") return home + "/Wallpapers/Images"
+    if (root.themesMode) return home + "/.config/omarchy/themes"
+    const cat = root.activeCategoryId
+    // A scene dropped into ~/Wallpapers/Web shows up while the selector is open.
+    if (cat === "web") return Quickshell.env("OMARCHY_AMBIENT_WEB_DIR") || home + "/Wallpapers/Web"
+    if (cat === "parallax") return home + "/Wallpapers/Animated"
+    if (cat === "videos") return home + "/Wallpapers/Videos"
+    if (cat === "images") return home + "/Wallpapers/Images"
     return home + "/.config/omarchy/animated"
   }
 
@@ -875,15 +1265,107 @@ Item {
     interval: 500
     repeat: false
     onTriggered: {
-      if (root.opened && root.itemsLoaded && !root.collapsing)
-        root.loadCategory(root.categoryIndex, true)
+      if (root.opened && root.itemsLoaded && !root.catSwapping) root.refreshList()
     }
   }
 
-  // The single IpcHandler for the whole plugin lives in Service.qml (target
-  // = plugin id); it delegates toggle() here.
-  function toggle() {
-    if (root.opened) { root.close(true) } else { root.open() }
+  // ----------------------------------------------------------- keyboard
+  // Pointer scrubbing over the carousel band, anchored on its first move.
+  property var scrubAnchor: null
+  property bool scrubSeen: false
+  property real scrubStartX: 0
+
+  function handleKey(event) {
+    const key = event.key, mods = event.modifiers
+    const shift = !!(mods & Qt.ShiftModifier)
+    if (key === Qt.Key_Escape) {
+      if (root.filterText || root.filterFocused) root.clearFilter(); else root.close(true)
+      return true
+    }
+    if (key === Qt.Key_Return || key === Qt.Key_Enter) { root.applyCurrent(); return true }
+    if (key === Qt.Key_Tab || key === Qt.Key_Backtab) { root.toggleViewMode(); return true }
+    if (key === Qt.Key_Left) { root.moveItem(-1, 0); return true }
+    if (key === Qt.Key_Right) { root.moveItem(1, 0); return true }
+    if (key === Qt.Key_Up || key === Qt.Key_Down) {
+      const down = key === Qt.Key_Down ? 1 : -1
+      // The carousel's categories are stacked, so up and down walk them; with
+      // one category, or with Shift, they set how fine the scene is drawn.
+      if (shift) root.stepResolution(-down)
+      else if (root.viewMode === "tiles") root.moveItem(0, down)
+      else if (root.catCount > 1) root.stepCategory(down)
+      else root.stepResolution(-down)
+      return true
+    }
+    if (key === Qt.Key_PageUp) { root.stepCategory(-1); return true }
+    if (key === Qt.Key_PageDown) { root.stepCategory(1); return true }
+    if (key === Qt.Key_Home || key === Qt.Key_End) {
+      if (root.visibleCount > 0) {
+        root.userNavigated = true
+        root.selectPos(key === Qt.Key_Home ? 0 : root.visibleCount - 1)
+      }
+      return true
+    }
+    if (key === Qt.Key_Delete) { root.requestDelete(); return true }
+    if (mods & (Qt.AltModifier | Qt.MetaModifier)) return false
+    if (key === Qt.Key_Backspace) {
+      if (!root.filterText) root.filterFocused = false
+      else if (mods & Qt.ControlModifier) root.setFilter(root.filterText.replace(/\s+$/, "").replace(/\S+$/, ""))
+      else root.setFilter(root.filterText.slice(0, -1))
+      return true
+    }
+    if (key === Qt.Key_U && mods === Qt.ControlModifier) { root.setFilter(""); return true }
+    if (mods & Qt.ControlModifier) return false
+    if (key === Qt.Key_Slash && !root.filterFocused) { root.filterFocused = true; return true }
+
+    const text = event.text
+    const printable = !!text && text.length === 1 && text >= " " && text !== "\x7f"
+    // Themes filter as soon as a letter is typed; backgrounds after "/".
+    if (root.filterFocused || (root.themesMode && printable && /[^\s\/+\-=_*]/.test(text))) {
+      if (!printable) return false
+      root.filterFocused = true
+      root.setFilter(root.filterText + text)
+      return true
+    }
+
+    if (key === Qt.Key_G) { root.toggleViewMode(); return true }
+    if (!root.backgroundsMode) return false
+    if (key >= Qt.Key_1 && key <= Qt.Key_9) { root.switchCategory(key - Qt.Key_1); return true }
+    if (key === Qt.Key_F) { root.toggleFpsCounter(); return true }
+    if (root.amigaActive() && key === Qt.Key_L) { root.toggleAmigaLoop(); return true }
+    if (root.amigaActive() && key === Qt.Key_M) { root.toggleAmigaMute(); return true }
+    if (key === Qt.Key_Plus || key === Qt.Key_Equal || key === Qt.Key_Asterisk) {
+      // Shift on + and - types another key on many layouts.
+      root.stepFpsLimit(root.fpsStep * (key === Qt.Key_Asterisk || shift ? 2 : 1))
+      return true
+    }
+    if (key === Qt.Key_Minus || key === Qt.Key_Underscore) {
+      root.stepFpsLimit(-root.fpsStep * (key === Qt.Key_Underscore || shift ? 2 : 1))
+      return true
+    }
+    return false
+  }
+
+  // The keys that do something right now, for the bar at the bottom.
+  readonly property var hints: {
+    const fg = root.foreground, on = root.selectedBorder, off = Util.alpha(root.foreground, 0.45)
+    const tiles = root.viewMode === "tiles", many = root.catCount > 1
+    const list = [{ text: tiles ? "← → ↑ ↓ item" : "← → item", color: fg }]
+    if (many) list.push({ text: tiles ? "pgup pgdn category" : "↑ ↓ category", color: fg })
+    list.push({ text: "⏎ apply", color: on, bold: true })
+    list.push({ text: "tab " + (tiles ? "carousel" : "tiles"), color: fg })
+    list.push({ text: root.themesMode ? "type to filter" : "/ filter", color: root.filterFocused || root.filterText ? on : fg })
+    if (root.themesMode && root.selectedItem && root.selectedItem.deletable === true) list.push({ text: "del delete", color: fg })
+    if (root.audioActive()) {
+      list.push({ text: (!tiles && !many ? "↑ ↓" : "shift ↑ ↓") + " resolution " + root.resolutionLabel, color: fg })
+      list.push({ text: "+ − limit " + root.fpsLabel + " · shift ×2", color: fg })
+    }
+    if (root.backgroundsMode) list.push({ text: "F fps " + (root.fpsCounter ? "on" : "off"), color: root.fpsCounter ? on : off })
+    if (root.amigaActive()) {
+      list.push({ text: "L loop " + (root.amigaLoop ? "on" : "off"), color: root.amigaLoop ? on : off })
+      list.push({ text: "M mute " + (root.amigaMute ? "on" : "off"), color: root.amigaMute ? off : on })
+    }
+    list.push({ text: "esc " + (root.filterText || root.filterFocused ? "clear" : "cancel"), color: fg })
+    return list
   }
 
   // ------------------------------------------------------------------ layer
@@ -891,8 +1373,9 @@ Item {
     id: livePreviewWindow
     screen: panel.screen
     // Shown once the selected effect has drawn a frame: until then the slice
-    // keeps its poster, so switching never shows the desktop through it.
-    visible: root.opened && !!root.liveNative && !!root.nativeSink && root.nativeSink.lastCells !== ""
+    // keeps its poster, so switching never shows the desktop through it. It
+    // hides the moment the director stops wanting it, before any card moves.
+    visible: root.opened && root.cellsPreview && !!root.liveNative && !!root.nativeSink && root.nativeSink.lastCells !== ""
       && root.liveNativeRect.width > 0
     color: "transparent"
     anchors { top: true; left: true }
@@ -905,26 +1388,8 @@ Item {
     exclusionMode: ExclusionMode.Ignore
     // Clicks go through to the carousel underneath.
     mask: Region {}
+    // The native view draws the slice's stroke itself, along its slant.
     Item { id: livePreviewHost; anchors.fill: parent }
-    // The slice's own stroke is under this window: draw it again on top.
-    Shape {
-      id: liveStroke
-      anchors.fill: parent
-      antialiasing: true
-      preferredRendererType: Shape.CurveRenderer
-      readonly property real k: Math.abs(root.skewOffset)
-      readonly property bool leansRight: root.skewOffset >= 0
-      ShapePath {
-        fillColor: "transparent"
-        strokeColor: root.selectedBorder
-        strokeWidth: 3
-        startX: liveStroke.leansRight ? liveStroke.k : 0; startY: 0
-        PathLine { x: liveStroke.leansRight ? liveStroke.width : liveStroke.width - liveStroke.k; y: 0 }
-        PathLine { x: liveStroke.leansRight ? liveStroke.width - liveStroke.k : liveStroke.width; y: liveStroke.height }
-        PathLine { x: liveStroke.leansRight ? 0 : liveStroke.k; y: liveStroke.height }
-        PathLine { x: liveStroke.leansRight ? liveStroke.k : 0; y: 0 }
-      }
-    }
   }
 
   PanelWindow {
@@ -947,6 +1412,16 @@ Item {
       MouseArea {
         anchors.fill: parent
         onClicked: root.close(true)
+        // The wheel scrolls the grid by rows and walks the carousel by items.
+        property real wheelRest: 0
+        onWheel: function(wheel) {
+          wheelRest += wheel.angleDelta.y
+          const steps = wheelRest > 0 ? Math.floor(wheelRest / 120) : Math.ceil(wheelRest / 120)
+          if (steps === 0) return
+          wheelRest -= steps * 120
+          if (root.viewMode === "tiles") root.scrollBy(-steps)
+          else root.moveItem(-steps, 0)
+        }
       }
     }
 
@@ -956,536 +1431,578 @@ Item {
       focus: true
       Keys.priority: Keys.BeforeItem
       Keys.onPressed: function(event) {
-        if (event.key === Qt.Key_Escape) {
-          root.close(true)
-          event.accepted = true
-        } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-          root.applyCurrent()
-          event.accepted = true
-        } else if (event.key === Qt.Key_Left || event.key === Qt.Key_Backtab) {
-          root.moveItem(-1)
-          event.accepted = true
-        } else if (event.key === Qt.Key_Right || event.key === Qt.Key_Tab) {
-          root.moveItem(1)
-          event.accepted = true
-        } else if (event.key === Qt.Key_Up) {
-          root.stepResolution(1)
-          event.accepted = true
-        } else if (event.key === Qt.Key_Down) {
-          root.stepResolution(-1)
-          event.accepted = true
-        } else if (event.key === Qt.Key_F) {
-          root.toggleFpsCounter()
-          event.accepted = true
-        } else if (root.amigaActive() && event.key === Qt.Key_L) {
-          root.toggleAmigaLoop()
-          event.accepted = true
-        } else if (root.amigaActive() && event.key === Qt.Key_M) {
-          root.toggleAmigaMute()
-          event.accepted = true
-        } else if (event.key === Qt.Key_Plus || event.key === Qt.Key_Equal || event.key === Qt.Key_Asterisk) {
-          // Shift on + and - types another key on many layouts.
-          root.stepFpsLimit(root.fpsStep * (event.key === Qt.Key_Asterisk || (event.modifiers & Qt.ShiftModifier) ? 2 : 1))
-          event.accepted = true
-        } else if (event.key === Qt.Key_Minus || event.key === Qt.Key_Underscore) {
-          root.stepFpsLimit(-root.fpsStep * (event.key === Qt.Key_Underscore || (event.modifiers & Qt.ShiftModifier) ? 2 : 1))
-          event.accepted = true
-        }
+        // While the dialog asks, no key reaches the selector behind it.
+        if (root.deleteConfirmOpen) { deleteConfirm.handleKey(event); event.accepted = true }
+        else event.accepted = root.handleKey(event)
       }
     }
 
     // ------------------------------------------------------------ selector
-    Column {
-      id: selector
+    Item {
+      id: stage
+      anchors.fill: parent
       visible: root.opened && root.itemsLoaded
-      anchors.centerIn: parent
-      spacing: root.catSpacing
 
+      // ---- top bar: what is being chosen, the filter, the view toggle
+      Row {
+        x: root.layout.gridLeft
+        y: root.barY
+        height: root.barH
+        spacing: 12
+
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          text: root.themesMode ? "Themes" : (root.pickingScreensaver ? "Screensaver" : "Backgrounds")
+          color: root.foreground
+          font.family: Style.fontFamily
+          font.pixelSize: Style.font.heading
+          font.bold: true
+          style: Text.Outline
+          styleColor: Util.alpha(root.dimColor, 0.7)
+        }
+        Rectangle {
+          anchors.verticalCenter: parent.verticalCenter
+          visible: root.filterFocused || root.filterText !== ""
+          width: filterLabel.implicitWidth + 24
+          height: 26
+          radius: 13
+          color: Util.alpha(root.dimColor, 0.85)
+          border.width: 1
+          border.color: root.filterFocused ? root.selectedBorder : Util.alpha(root.foreground, 0.2)
+          Text {
+            id: filterLabel
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "/ " + root.filterText + (root.filterFocused ? "▏" : "") + "   " + root.filterResult.total
+            color: root.filterResult.total > 0 ? root.foreground : Util.alpha(root.foreground, 0.5)
+            font.family: Style.fontFamily
+            font.pixelSize: Style.font.body
+          }
+        }
+      }
+
+      Rectangle {
+        id: viewToggle
+        x: root.panelW - root.layout.gridLeft - width
+        y: root.barY + (root.barH - height) / 2
+        width: viewToggleLabel.implicitWidth + 28
+        height: 30
+        radius: 15
+        color: Util.alpha(root.dimColor, viewToggleArea.containsMouse ? 1 : 0.85)
+        border.width: 1
+        border.color: Util.alpha(root.foreground, viewToggleArea.containsMouse ? 0.35 : 0.12)
+        Text {
+          id: viewToggleLabel
+          anchors.centerIn: parent
+          // The view a press turns to: nf-md-view_grid, nf-md-view_carousel.
+          text: root.viewMode === "tiles" ? "\u{F056B}  Carousel" : "\u{F0570}  Tiles"
+          color: root.foreground
+          font.family: Style.fontFamily
+          font.pixelSize: Style.font.body
+        }
+        MouseArea {
+          id: viewToggleArea
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.toggleViewMode()
+        }
+      }
+
+      // ---- category headers: stacked in the carousel, a tab strip over the grid
       Repeater {
-        model: root.categories
+        model: root.backgroundsMode ? root.categories : []
 
-        delegate: Column {
-          id: catDelegate
+        delegate: Item {
+          id: tab
           required property int index
           required property var modelData
           readonly property bool active: root.categoryIndex === index
+          readonly property int matches: root.filterText ? (root.filterResult.counts[modelData.id] || 0) : modelData.count
+          // Under the open category its band of slices pushes the rest down.
+          property real carY: root.stackTop + index * (root.headerH + root.catSpacing) + (index > root.categoryIndex ? root.bandH : 0)
+          Behavior on carY { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
 
-          spacing: 6
+          width: root.tabW
+          height: root.headerH
+          x: SelectorModel.lerp((root.panelW - width) / 2, root.tabsLeft + index * (root.tabW + root.tabGap), root.morph)
+          y: SelectorModel.lerp(carY, root.barY + (root.barH - height) / 2, root.morph)
+          opacity: active || matches > 0 ? 1 : 0.4
 
-          // ---- category header (always visible, fixed width)
-          Item {
-            width: catCarousel.width
-            height: root.headerH
-
+          Rectangle {
+            anchors.fill: parent
+            radius: height / 2
+            opacity: root.morph
+            color: Util.alpha(tab.active ? root.selectedBorder : root.dimColor, tab.active ? 0.22 : 0.6)
+            border.width: 1
+            border.color: tab.active ? root.selectedBorder : Util.alpha(root.foreground, 0.12)
+          }
+          Row {
+            anchors.centerIn: parent
+            spacing: 7
             Text {
-              anchors.centerIn: parent
-              text: root.pickingScreensaver ? "Screensaver" : "Background"
-              color: catDelegate.active ? catDelegate.modelData.color : Util.alpha(root.foreground, 0.6)
-              font.family: Style.font.display
-              font.pixelSize: catDelegate.active ? 18 : 15
-              font.bold: catDelegate.active
+              anchors.verticalCenter: parent.verticalCenter
+              text: tab.modelData.icon
+              color: tab.active ? root.selectedBorder : Util.alpha(root.foreground, 0.6)
+              font.family: Style.fontFamily
+              font.pixelSize: Style.font.heading
               style: Text.Outline
               styleColor: Util.alpha(root.dimColor, 0.7)
-
-              Behavior on color { ColorAnimation { duration: 200 } }
+            }
+            Text {
+              anchors.verticalCenter: parent.verticalCenter
+              text: tab.modelData.label
+              color: tab.active ? root.selectedBorder : Util.alpha(root.foreground, 0.6)
+              font.family: Style.fontFamily
+              font.pixelSize: tab.active ? Style.font.heading : Style.font.title
+              font.bold: tab.active
+              style: Text.Outline
+              styleColor: Util.alpha(root.dimColor, 0.7)
+              Behavior on color { ColorAnimation { duration: Style.duration(200) } }
+            }
+            Text {
+              anchors.verticalCenter: parent.verticalCenter
+              text: tab.matches
+              color: Util.alpha(root.foreground, root.filterText && tab.matches > 0 ? 0.9 : 0.45)
+              font.family: Style.fontFamily
+              font.pixelSize: Style.font.caption
             }
           }
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.switchCategory(tab.index)
+          }
+        }
+      }
 
-          // ---- items carousel (compress/expand around the category swap)
-          Item {
-            width: catCarousel.width
-            height: catDelegate.active && !root.collapsing ? root.expandedHeight : 0
-            clip: true
+      // ---- the cards: one delegate per item in the window, in both views.
+      // They live in the grid's viewport, which cuts them at its edges whenever
+      // the grid is in play: a scrolled tile never reaches the bar above. The
+      // cut is a scissor rectangle, not a layer. The carousel's band lies
+      // inside this viewport, so a morph crosses it uncut.
+      Item {
+        id: cardsView
+        y: root.layout.viewportTop
+        width: parent.width
+        height: root.layout.viewportH
+        clip: root.morph > 0
 
-            Behavior on height {
-              NumberAnimation { duration: 250; easing.type: Easing.OutCubic }
+        Repeater {
+          id: cards
+          model: windowModel
+
+          delegate: Item {
+            id: card
+            required property int key
+            required property int itemIndex
+            required property int pos
+            required property int rel
+
+            readonly property var itemData: root.itemAt(root.itemsRev, itemIndex)
+            readonly property bool selected: itemIndex === root.selectedIndex
+            readonly property bool applied: !!itemData && (itemData.active === true || itemIndex === root.appliedIndex)
+
+            // The slice glides to its new place when the selection moves.
+            property real relAnim: rel
+            Behavior on relAnim {
+              enabled: root.viewMode === "carousel" && !root.morphing
+              NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic }
+            }
+            // 1 on the selected slice, 0 on its neighbors, between while it moves.
+            readonly property real hero: Math.max(0, 1 - Math.abs(relAnim))
+            readonly property var carR: SelectorModel.carouselRectAt(relAnim, root.carGeo)
+            readonly property var gridR: SelectorModel.gridRect(pos, root.layout)
+            readonly property real carY: root.carouselTop + carR.y
+            readonly property real gridY: root.layout.viewportTop + gridR.y - root.scrollY
+            readonly property real m: root.morph
+            // A slice past the carousel's reach exists only for the grid, and a
+            // tile fades as it leaves the grid's viewport, which cuts the rest.
+            readonly property real carShown: Math.max(0, Math.min(1, root.carouselRadius + 1 - Math.abs(relAnim)))
+            readonly property real gridShown: SelectorModel.gridShown(gridY, gridR.height, root.layout)
+
+            x: m >= 1 ? gridR.x : m <= 0 ? Math.round(carR.x) : carR.x + (gridR.x - carR.x) * m
+            // carY and gridY are the stage's; the card sits in the viewport.
+            y: (m >= 1 ? Math.round(gridY) : m <= 0 ? Math.round(carY) : carY + (gridY - carY) * m) - cardsView.y
+            width: m >= 1 ? gridR.width : m <= 0 ? Math.round(carR.width) : carR.width + (gridR.width - carR.width) * m
+            height: m >= 1 ? gridR.height : m <= 0 ? Math.round(carR.height) : carR.height + (gridR.height - carR.height) * m
+            z: m >= 1 ? (selected ? 1 : 0) : (selected ? 100 : 50 - Math.min(Math.abs(rel), 40))
+            opacity: (carShown + (gridShown - carShown) * m) * root.bandOpen
+            visible: opacity > 0
+
+            MorphCard {
+              id: face
+              anchors.fill: parent
+              source: card.itemData ? root.fileUrl(card.itemData.preview) : ""
+              // The selected slice shows its picture at the hero's size, once
+              // the carousel has settled: its decode and fade never share a
+              // frame with the morph. A theme's thumbnail keeps the full one.
+              heroSource: card.selected && card.itemData && root.viewMode === "carousel" && !root.morphing
+                ? root.fileUrl(card.itemData.full || card.itemData.preview) : ""
+              thumbWidth: root.layout.tileW
+              thumbHeight: root.layout.tileH
+              heroWidth: root.expandedWidth
+              heroHeight: root.expandedHeight
+              skew: root.skewOffset * (1 - card.m)
+              radius: 10 * card.m
+              borderWidth: card.selected ? 3 : 1
+              borderColor: card.selected ? root.selectedBorder : root.unselectedBorder
+              dimColor: Util.alpha(root.dimColor, 0.42 * (1 - card.hero) * (1 - card.m))
+              fallbackColor: card.itemData && card.itemData.bg ? card.itemData.bg : Util.alpha(root.dimColor, 1)
+              dpr: Screen.devicePixelRatio
             }
 
-            // Exact ImagePicker slice mechanics.
-            Item {
-              id: catCarousel
-              anchors.horizontalCenter: parent.horizontalCenter
-              anchors.verticalCenter: parent.verticalCenter
-              width: root.expandedWidth + 13 * (root.sliceWidth + root.sliceSpacing)
-              height: root.expandedHeight
-              visible: catDelegate.active
-              clip: false
+            // An item without a picture shows what it is.
+            Text {
+              anchors.centerIn: parent
+              visible: !!card.itemData && !card.itemData.preview
+              text: !card.itemData ? "" : card.itemData.kind === "audio" ? "♪"
+                : (SelectorModel.CATEGORY_META[card.itemData.category] || { icon: "\u{F03D8}" }).icon
+              color: Util.alpha(root.foreground, 0.75)
+              font.family: Style.fontFamily
+              font.pixelSize: Style.font.display
+            }
 
-              readonly property real itemStep: root.sliceWidth + root.sliceSpacing
-              readonly property real previewX: (width - root.expandedWidth) / 2
-
-              Repeater {
-                model: catDelegate.active ? root.currentItems.length : 0
-
-                delegate: Item {
-                  id: slice
-                  required property int index
-
-                  readonly property var itemData: root.currentItems[index]
-                  readonly property int relativeIndex: index - root.selectedIndex
-                  readonly property bool selected: index === root.selectedIndex
-                  onSelectedChanged: if (selected) root.selectedSlice = slice
-                  Component.onCompleted: if (selected) root.selectedSlice = slice
-                  Component.onDestruction: if (root.selectedSlice === slice) root.selectedSlice = null
-                  readonly property bool nearby: Math.abs(relativeIndex) <= 7
-                  readonly property bool liveMedia: !!slice.itemData && slice.itemData.media !== ""
-                  property bool sourceActivated: nearby
-                  onNearbyChanged: sourceActivated = nearby
-
-                  visible: nearby
-                  x: selected ? catCarousel.previewX : (relativeIndex < 0
-                    ? catCarousel.previewX + relativeIndex * catCarousel.itemStep
-                    : catCarousel.previewX + root.expandedWidth + root.sliceSpacing + (relativeIndex - 1) * catCarousel.itemStep)
-                  width: selected ? root.expandedWidth : root.sliceWidth
-                  height: selected ? root.expandedHeight : root.sliceHeight
-                  y: selected ? 0 : (root.expandedHeight - root.sliceHeight) / 2
-                  z: selected ? 100 : 50 - Math.min(Math.abs(relativeIndex), 40)
-
-                  readonly property real skAbs: Math.abs(root.skewOffset)
-                  readonly property real topLeft: root.skewOffset >= 0 ? skAbs : 0
-                  readonly property real topRight: root.skewOffset >= 0 ? width : width - skAbs
-                  readonly property real bottomRight: root.skewOffset >= 0 ? width - skAbs : width
-                  readonly property real bottomLeft: root.skewOffset >= 0 ? 0 : skAbs
-
-                  // skew mask
-                  Item {
-                    id: maskShape
-                    anchors.fill: parent
-                    visible: false
-                    layer.enabled: slice.visible
-
-                    Shape {
-                      anchors.fill: parent
-                      antialiasing: true
-                      preferredRendererType: Shape.CurveRenderer
-                      ShapePath {
-                        fillColor: "white"
-                        strokeColor: "transparent"
-                        startX: slice.topLeft; startY: 0
-                        PathLine { x: slice.topRight; y: 0 }
-                        PathLine { x: slice.bottomRight; y: slice.height }
-                        PathLine { x: slice.bottomLeft; y: slice.height }
-                        PathLine { x: slice.topLeft; y: 0 }
-                      }
-                    }
-                  }
-
-                  // preview content (masked)
-                  Item {
-                    anchors.fill: parent
-                    // The live window fades in and out over this: the poster under it
-                    // stays, so the slice is never see-through while it does.
-                    layer.enabled: slice.visible
-                    layer.smooth: false
-                    layer.effect: MultiEffect {
-                      maskEnabled: true
-                      maskSource: maskShape
-                      maskThresholdMin: 0.3
-                      maskSpreadAtMin: 0.3
-                    }
-
-                    // static preview (thumb/poster) stays visible UNDER the
-                    // live media so there is no black gap while it buffers.
-                    Image {
-                      id: staticPreview
-                      anchors.fill: parent
-                      source: {
-                        if (!slice.sourceActivated || !slice.itemData) return ""
-                        return root.fileUrl(slice.itemData.preview)
-                      }
-                      fillMode: Image.PreserveAspectCrop
-                      asynchronous: !slice.selected
-                      cache: false
-                      sourceSize: Qt.size(root.expandedWidth, root.expandedHeight)
-                      smooth: true
-                    }
-
-                    // live video / animated playback, slightly oversized so the
-                    // skew mask clips it and the real stroke draws on top.
-                    // Only the slices that fit on screen instantiate a
-                    // MediaPlayer/VideoOutput (expanded ± 3, or the expanded
-                    // one alone on little memory): off-screen and audio
-                    // slices allocate zero GStreamer pipelines.
-                    Loader {
-                      id: liveOutLoader
-                      active: Math.abs(slice.relativeIndex) <= root.videoSliceRadius && slice.liveMedia && !!slice.itemData && slice.itemData.type !== "audio"
-                      x: -8; y: -8
-                      width: parent.width + 16
-                      height: parent.height + 16
-                      sourceComponent: VideoOutput {
-                        id: liveOut
-                        anchors.fill: parent
-                        // explicit skew mask on the video layer itself — some
-                        // graphics backends composite video ABOVE the parent's
-                        // masked layer, which would draw a rectangle over the
-                        // slice shape
-                        layer.enabled: true
-                        layer.smooth: false
-                        layer.effect: MultiEffect {
-                          maskEnabled: true
-                          maskSource: maskShape
-                          maskThresholdMin: 0.3
-                          maskSpreadAtMin: 0.3
-                        }
-
-                        Component.onDestruction: slicePlayer.stop()
-
-                        MediaPlayer {
-                          id: slicePlayer
-                          loops: MediaPlayer.Infinite
-                          videoOutput: liveOut
-                          // Previews are silent: do not create an audio device.
-                          // Even a zero-volume AudioOutput synchronously probes
-                          // PipeWire and can stall the whole shell if it hangs.
-                          activeAudioTrack: -1
-                          // Qt reselects track 0 as the source finishes loading.
-                          onMediaStatusChanged: if (mediaStatus === MediaPlayer.LoadedMedia) activeAudioTrack = -1
-                          source: slice.itemData ? root.fileUrl(slice.itemData.media) : ""
-                          onSourceChanged: if (source.toString() !== "") play()
-                          Component.onCompleted: if (source.toString() !== "") play()
-                        }
-                      }
-                    }
-
-                    // LIVE ascii/audio effect: instantiated ONLY on the
-                    // selected audio slice so unselected neighbors hold zero
-                    // fxTick handlers or fallback Canvas objects.
-                    Loader {
-                      id: fxLiveLoader
-                      active: slice.selected && !!slice.itemData && slice.itemData.type === "audio"
-                      anchors.fill: parent
-                      sourceComponent: Item {
-                        id: fxLive
-                        anchors.fill: parent
-
-                        // single shared grid — every slice for the same effect
-                        // consumes one session, so resizing per-slice would
-                        // desync the collapsed copies. A level names the columns
-                        // it aims for; the expanded slice's size gives the grid
-                        // that covers it in whole cells.
-                        readonly property var fxLevel: root.previewLevels[root.previewLevel]
-                        readonly property real fxDpr: Screen.devicePixelRatio
-                        readonly property var fxGrid: PreviewGrid.cover(root.expandedWidth, root.expandedHeight, fxLevel.cols, fxDpr)
-                        readonly property int fxCols: fxGrid.cols
-                        readonly property int fxRows: fxGrid.rows
-                        readonly property string fxSession: fxCols + "x" + fxRows + "@" + fxLevel.fps
-                        property bool subbed: false
-                        property string subbedFx: ""
-                        property string lastCells: ""
-                        property double lastFrameAt: 0
-                        property string fxName: (slice.itemData && slice.itemData.path) || ""
-
-                        onFxNameChanged: {
-                          if (subbed && subbedFx) { root.fxUnsub(subbedFx); subbed = false; subbedFx = "" }
-                          lastCells = ""
-                          fxSync()
-                        }
-                        onFxSessionChanged: {
-                          if (subbed && subbedFx) { root.fxUnsub(subbedFx); subbed = false; subbedFx = "" }
-                          lastCells = ""
-                          fxSync()
-                        }
-
-                        property var nativeView: null
-                        property string _nativeMetricsKey: ""
-                        function loadNativeView() {
-                          if (nativeView || root.nativePreviewUnavailable) return
-                          nativeView = root.sharedNativeView()
-                          _nativeMetricsKey = ""
-                          if (nativeView) root.nativeSink = fxLive
-                        }
-                        function frameTaken() {
-                          lastFrameAt = Date.now()
-                          lastCells = "native"
-                          prepareNative()
-                        }
-                        function takeLine(line) {
-                          lastFrameAt = Date.now()
-                          lastCells = "native"
-                          prepareNative()
-                          nativeView.setFrameLine(line)
-                        }
-                        function prepareNative() {
-                          var origin = fxLive.mapToItem(null, 0, 0)
-                          var rx = Math.round(origin.x), ry = Math.round(origin.y)
-                          var rw = Math.round(width), rh = Math.round(height)
-                          if (rx !== root.liveNativeRect.x || ry !== root.liveNativeRect.y
-                              || rw !== root.liveNativeRect.width || rh !== root.liveNativeRect.height)
-                            root.liveNativeRect = Qt.rect(rx, ry, rw, rh)
-                          var dpr = fxLive.fxDpr
-                          if (root.activePreviewCanvas !== nativeView)
-                            root.activePreviewCanvas = nativeView
-                          var key = rx + "," + ry + "," + rw + "," + rh + "," + fxCols + "," + fxRows + "," + dpr
-                          if (key !== _nativeMetricsKey) {
-                            _nativeMetricsKey = key
-                            var grid = PreviewGrid.metrics(rw, rh, fxCols, fxRows, dpr, rx, ry)
-                            if (root.pixelGrid.cw !== grid.pixelWidth || root.pixelGrid.ch !== grid.pixelHeight || root.pixelGrid.dpr !== dpr)
-                              root.pixelGrid = {cw:grid.pixelWidth,ch:grid.pixelHeight,dpr:dpr,cols:fxCols,rows:fxRows}
-                            nativeView.metrics = grid
-                          }
-                          var alpha = root.cellAlpha(fxName)
-                          if (nativeView.cellOpacity !== alpha)
-                            nativeView.cellOpacity = alpha
-                        }
-                        function showNative(cells) {
-                          prepareNative()
-                          nativeView.cells = cells
-                        }
-
-                        function fxSync() {
-                          loadNativeView()
-                          if (root.fxDaemonUp && fxName) {
-                            if (!subbed) {
-                              root.fxSub(fxName, fxCols, fxRows, fxLevel.fps, !!nativeView)
-                              subbed = true
-                              subbedFx = fxName
-                            }
-                          } else if (subbed && subbedFx) {
-                            root.fxUnsub(subbedFx)
-                            subbed = false
-                            subbedFx = ""
-                          }
-                        }
-
-                        Component.onCompleted: {
-                          root.fxVisCount += 1
-                          fxSync()
-                        }
-                        Component.onDestruction: {
-                          root.fxVisCount -= 1
-                          if (root.nativeSink === fxLive) root.nativeSink = null
-                          if (subbed && subbedFx) root.fxUnsub(subbedFx)
-                        }
-
-                        Connections {
-                          target: root
-                          function onFxDaemonUpChanged() {
-                            fxLive.fxSync()
-                          }
-                          function onFxTickChanged() {
-                            // watchdog: a live slice that stopped receiving
-                            // frames lost its daemon session — re-subscribe
-                            if (fxLive.subbed && Date.now() - fxLive.lastFrameAt > 2000) {
-                              root.fxUnsub(fxLive.subbedFx)
-                              fxLive.subbed = false
-                              fxLive.subbedFx = ""
-                              fxLive.fxSync()
-                            } else {
-                              fxLive.fxSync()
-                            }
-                          }
-                          function onFxCellsChanged() {
-                            var d = root.fxCells[fxLive.fxName]
-                            if (d === fxLive.lastCells) return
-                            fxLive.lastCells = d || ""
-                            fxLive.lastFrameAt = Date.now()
-                            if (fxLive.nativeView) fxLive.showNative(fxLive.lastCells)
-                            else if (fxCanvasLoader.item) fxCanvasLoader.item.requestPaint()
-                          }
-                        }
-
-                        Loader {
-                          id: fxCanvasLoader
-                          active: root.nativePreviewUnavailable
-                          anchors.fill: parent
-                          sourceComponent: Canvas {
-                            id: fxCanvas
-                            smooth: false
-                            antialiasing: false
-                            property real previewDpr: Screen.devicePixelRatio
-                            anchors.fill: parent
-                            Component.onCompleted: if (fxLive.lastCells) requestPaint()
-                            onPaint: {
-                              root.paintWindow += 1
-                              var ctx = getContext("2d")
-                              ctx.reset()
-                              ctx.fillStyle = "#07070d"
-                              ctx.fillRect(0, 0, width, height)
-                              var data = fxLive.lastCells
-                              if (!data) return
-                              var paintBegan = Date.now()
-                              var cols = fxLive.fxCols, rows = fxLive.fxRows
-                              // draw the grid slightly smaller than the box (same
-                              // cell count, more breathing room around the band).
-                              // Keep it close to 1.0: glyph size derives from the
-                              // cell size, so aggressive scaling kills legibility.
-                              var origin=fxCanvas.mapToItem(null,0,0)
-                              var grid=PreviewGrid.metrics(width,height,cols,rows,previewDpr,origin.x,origin.y)
-                              var cw=grid.cw,chh=grid.ch,x0=grid.x,y0=grid.y
-                              root.activePreviewCanvas=fxCanvas
-                              if(root.pixelGrid.cw!==grid.pixelWidth || root.pixelGrid.ch!==grid.pixelHeight || root.pixelGrid.dpr!==previewDpr)
-                                root.pixelGrid={cw:grid.pixelWidth,ch:grid.pixelHeight,dpr:previewDpr,cols:cols,rows:rows}
-                              ctx.imageSmoothingEnabled=false
-                              ctx.font="bold "+grid.font+"px monospace"
-                              ctx.textBaseline = "alphabetic"
-                              ctx.globalAlpha=root.cellAlpha(fxLive.fxName)
-                              var cells = data.split(";"), style = ""
-                              for (var i = 0; i < cells.length; i++) {
-                                var p = cells[i].split(",")
-                                if (p.length < 4) continue
-                                if (p[3] !== style) ctx.fillStyle = style = p[3]
-                                // Bars are most of a neon scene: a rectangle costs far less than a glyph.
-                                if(p[2]==="█")ctx.fillRect(x0+parseInt(p[0])*cw,y0+parseInt(p[1])*chh,cw,chh)
-                                else if(p[2]==="▬")ctx.fillRect(x0+parseInt(p[0])*cw,y0+(parseInt(p[1])+0.36)*chh,cw,chh*0.28)
-                                else if(p[2]==="▌")ctx.fillRect(x0+parseInt(p[0])*cw,y0+parseInt(p[1])*chh,cw*0.5,chh)
-                                else if(p[2]==="▪")ctx.fillRect(x0+(parseInt(p[0])+0.3)*cw,y0+(parseInt(p[1])+0.38)*chh,cw*0.4,chh*0.24)
-                                else ctx.fillText(p[2], x0 + parseInt(p[0]) * cw, y0 + (parseInt(p[1]) + 0.82) * chh)
-                              }
-                              root.notePreviewPaint(Date.now() - paintBegan)
-                            }
-                          }
-                        }
-                      }
-                    }
-
-                    // An HTML scene without a poster shows a globe.
-                    Text {
-                      anchors.centerIn: parent
-                      visible: !!slice.itemData && slice.itemData.type === "web" && !slice.itemData.preview && !slice.itemData.media
-                      text: "󰖟"
-                      color: Util.alpha(root.foreground, 0.75)
-                      font.pixelSize: 26
-                      font.family: Style.font.display
-                    }
-
-                    // audio glyph on collapsed neighbor slices
-                    Text {
-                      anchors.centerIn: parent
-                      visible: !slice.selected && slice.itemData && slice.itemData.type === "audio" &&
-                               (!slice.itemData.preview || slice.itemData.preview === slice.itemData.name)
-                      text: "♪"
-                      color: Util.alpha(root.foreground, 0.75)
-                      font.pixelSize: 26
-                      font.family: Style.font.display
-                    }
-
-                    // live parallax drift for static animated sources (SVG
-                    // artwork): the slice breathes so the preview feels alive.
-                    Image {
-                      id: parallaxPreview
-                      visible: slice.selected && !!slice.itemData &&
-                               slice.itemData.type === "animated" && !slice.liveMedia &&
-                               root.parallaxEnabled
-                      width: parent.width * 1.2
-                      height: parent.height * 1.2
-                      source: visible && slice.itemData ? root.fileUrl(slice.itemData.preview) : ""
-                      fillMode: Image.PreserveAspectCrop
-                      asynchronous: false
-                      smooth: true
-                      property real t: 0
-                      x: (parent.width - width) / 2 + Math.sin(t) * width * 0.035
-                      y: (parent.height - height) / 2 + Math.cos(t * 0.83) * height * 0.03
-                      // Every slice has one: running hidden, they would redraw the shell nonstop.
-                      NumberAnimation on t {
-                        running: parallaxPreview.visible
-                        from: 0; to: Math.PI * 2
-                        duration: 6000; loops: Animation.Infinite
-                      }
-                    }
-
-                    // dim unselected
-                    Rectangle {
-                      anchors.fill: parent
-                      color: Util.alpha(root.dimColor, slice.selected ? 0 : 0.42)
-                    }
-                  }
-
-                  // border stroke (skew shape) drawn on top of everything
-                  Shape {
-                    anchors.fill: parent
-                    antialiasing: true
-                    preferredRendererType: Shape.CurveRenderer
-                    ShapePath {
-                      fillColor: "transparent"
-                      strokeColor: slice.selected ? root.selectedBorder : root.unselectedBorder
-                      strokeWidth: slice.selected ? 3 : 1
-                      startX: slice.topLeft; startY: 0
-                      PathLine { x: slice.topRight; y: 0 }
-                      PathLine { x: slice.bottomRight; y: slice.height }
-                      PathLine { x: slice.bottomLeft; y: slice.height }
-                      PathLine { x: slice.topLeft; y: 0 }
-                    }
-                  }
-
-                  MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: slice.selected ? root.applyCurrent() : root.selectedIndex = index
+            // A theme's palette, from its colors.toml: the accent as a capsule,
+            // the text color, then its chromatic colors, on its own background.
+            Rectangle {
+              id: swatchStrip
+              visible: !!card.itemData && card.itemData.kind === "theme" && !!card.itemData.accent && opacity > 0
+              opacity: Math.max(card.hero * (1 - card.m), card.m)
+              anchors.bottom: parent.bottom
+              anchors.bottomMargin: 10
+              x: 10 + face.skew * 32 / Math.max(1, card.height)
+              width: swatches.implicitWidth + 16
+              height: 22
+              radius: 11
+              color: card.itemData && card.itemData.bg ? card.itemData.bg : root.dimColor
+              border.width: 1
+              border.color: Util.alpha(card.itemData && card.itemData.fg ? card.itemData.fg : root.foreground, 0.25)
+              Row {
+                id: swatches
+                anchors.centerIn: parent
+                spacing: 5
+                Rectangle {
+                  width: 26; height: 10; radius: 5
+                  color: card.itemData && card.itemData.accent ? card.itemData.accent : "transparent"
+                }
+                Rectangle {
+                  width: 10; height: 10; radius: 5
+                  color: card.itemData && card.itemData.fg ? card.itemData.fg : "transparent"
+                }
+                Repeater {
+                  model: card.itemData && card.itemData.swatches ? card.itemData.swatches : []
+                  delegate: Rectangle {
+                    required property var modelData
+                    width: 10; height: 10; radius: 5
+                    color: modelData
                   }
                 }
               }
             }
-          }
 
-          // ---- selected item name, under the box: the live preview window
-          // covers the slice once it draws, so a name inside it would vanish.
-          Item {
-            width: catCarousel.width
-            height: catDelegate.active && root.showLabels ? root.labelH : 0
-            visible: height > 0
-
+            // The tile's name, under it in the grid.
             Text {
-              anchors.horizontalCenter: parent.horizontalCenter
-              anchors.verticalCenter: parent.verticalCenter
-              width: root.expandedWidth - 40
-              text: {
-                var item = root.currentItems[root.selectedIndex]
-                return item ? item.name : ""
-              }
-              opacity: root.collapsing ? 0 : 1
-              color: root.foreground
+              visible: card.m > 0
+              opacity: card.m
+              y: parent.height + 5
+              width: parent.width
+              textFormat: Text.PlainText
+              text: card.itemData ? (card.applied ? "● " : "") + card.itemData.name : ""
+              color: card.selected || card.applied ? root.selectedBorder : root.foreground
               style: Text.Outline
               styleColor: Util.alpha(root.dimColor, 0.7)
-              font.family: Style.font.display
-              font.pixelSize: 16
-              font.weight: Font.DemiBold
+              font.family: Style.fontFamily
+              font.pixelSize: Style.font.body
+              font.weight: card.selected ? Font.DemiBold : Font.Normal
               horizontalAlignment: Text.AlignHCenter
               elide: Text.ElideRight
+            }
 
-              Behavior on opacity { NumberAnimation { duration: 150 } }
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: card.selected ? root.applyCurrent() : root.select(card.itemIndex)
             }
           }
         }
+      }
+
+      // ---- pointer scrubbing: moving along the band walks the carousel
+      MouseArea {
+        x: 0
+        y: root.carouselTop
+        width: parent.width
+        height: root.expandedHeight
+        z: 200
+        enabled: root.viewMode === "carousel" && !root.morphing && !root.catSwapping && !root.deleteConfirmOpen
+        acceptedButtons: Qt.NoButton
+        hoverEnabled: true
+        onExited: { root.scrubAnchor = null; root.scrubSeen = false }
+        onPositionChanged: function(mouse) {
+          // The first position is where the panel opened under a still
+          // pointer; scrubbing starts once the pointer has really moved.
+          if (!root.scrubSeen) { root.scrubSeen = true; root.scrubStartX = mouse.x; return }
+          if (root.visibleCount < 2) return
+          if (!root.scrubAnchor) {
+            if (Math.abs(mouse.x - root.scrubStartX) < 8) return
+            root.scrubAnchor = SelectorModel.createScrubAnchor(root.visibleCount, root.selectedPos, mouse.x, width)
+            return
+          }
+          const pos = SelectorModel.scrubPosition(root.visibleCount, root.selectedPos, root.scrubAnchor, mouse.x)
+          if (pos !== root.selectedPos) {
+            root.userNavigated = true
+            root.selectPos(pos)
+          }
+        }
+      }
+
+      // ---- LIVE ascii/audio effect over the selected slice: it exists only
+      // while the director wants it, so nothing else holds an fxTick handler
+      // or a fallback Canvas.
+      Loader {
+        id: fxLiveLoader
+        active: root.cellsPreview && root.nativeSettled
+        x: root.heroRect.x
+        y: root.heroRect.y
+        width: root.heroRect.width
+        height: root.heroRect.height
+        z: 150
+        sourceComponent: Item {
+          id: fxLive
+          anchors.fill: parent
+
+          // A level names the columns it aims for; the hero's size gives the
+          // grid that covers it in whole cells.
+          readonly property var fxLevel: root.previewLevels[root.previewLevel]
+          readonly property real fxDpr: Screen.devicePixelRatio
+          readonly property var fxGrid: PreviewGrid.cover(root.expandedWidth, root.expandedHeight, fxLevel.cols, fxDpr)
+          readonly property int fxCols: fxGrid.cols
+          readonly property int fxRows: fxGrid.rows
+          readonly property string fxSession: fxCols + "x" + fxRows + "@" + fxLevel.fps
+          property bool subbed: false
+          property string subbedFx: ""
+          property string lastCells: ""
+          property double lastFrameAt: 0
+          property string fxName: (root.selectedItem && root.selectedItem.path) || ""
+
+          onFxNameChanged: {
+            if (subbed && subbedFx) { root.fxUnsub(subbedFx); subbed = false; subbedFx = "" }
+            lastCells = ""
+            fxSync()
+          }
+          onFxSessionChanged: {
+            if (subbed && subbedFx) { root.fxUnsub(subbedFx); subbed = false; subbedFx = "" }
+            lastCells = ""
+            fxSync()
+          }
+
+          property var nativeView: null
+          property string _nativeMetricsKey: ""
+          function loadNativeView() {
+            if (nativeView || root.nativePreviewUnavailable) return
+            nativeView = root.sharedNativeView()
+            _nativeMetricsKey = ""
+            if (nativeView) root.nativeSink = fxLive
+          }
+          function frameTaken() {
+            lastFrameAt = Date.now()
+            lastCells = "native"
+            prepareNative()
+          }
+          function takeLine(line) {
+            lastFrameAt = Date.now()
+            lastCells = "native"
+            prepareNative()
+            nativeView.setFrameLine(line)
+          }
+          function prepareNative() {
+            var origin = fxLive.mapToItem(null, 0, 0)
+            var rx = Math.round(origin.x), ry = Math.round(origin.y)
+            var rw = Math.round(width), rh = Math.round(height)
+            if (rx !== root.liveNativeRect.x || ry !== root.liveNativeRect.y
+                || rw !== root.liveNativeRect.width || rh !== root.liveNativeRect.height)
+              root.liveNativeRect = Qt.rect(rx, ry, rw, rh)
+            var dpr = fxLive.fxDpr
+            if (root.activePreviewCanvas !== nativeView)
+              root.activePreviewCanvas = nativeView
+            var key = rx + "," + ry + "," + rw + "," + rh + "," + fxCols + "," + fxRows + "," + dpr
+            if (key !== _nativeMetricsKey) {
+              _nativeMetricsKey = key
+              var grid = PreviewGrid.metrics(rw, rh, fxCols, fxRows, dpr, rx, ry)
+              if (root.pixelGrid.cw !== grid.pixelWidth || root.pixelGrid.ch !== grid.pixelHeight || root.pixelGrid.dpr !== dpr)
+                root.pixelGrid = {cw:grid.pixelWidth,ch:grid.pixelHeight,dpr:dpr,cols:fxCols,rows:fxRows}
+              nativeView.metrics = grid
+            }
+            var alpha = root.cellAlpha(fxName)
+            if (nativeView.cellOpacity !== alpha)
+              nativeView.cellOpacity = alpha
+          }
+          function showNative(cells) {
+            prepareNative()
+            nativeView.cells = cells
+          }
+
+          function fxSync() {
+            loadNativeView()
+            if (root.fxDaemonUp && fxName) {
+              if (!subbed) {
+                root.fxSub(fxName, fxCols, fxRows, fxLevel.fps, !!nativeView)
+                subbed = true
+                subbedFx = fxName
+              }
+            } else if (subbed && subbedFx) {
+              root.fxUnsub(subbedFx)
+              subbed = false
+              subbedFx = ""
+            }
+          }
+
+          Component.onCompleted: {
+            root.fxVisCount += 1
+            fxSync()
+          }
+          Component.onDestruction: {
+            root.fxVisCount -= 1
+            if (root.nativeSink === fxLive) root.nativeSink = null
+            if (subbed && subbedFx) root.fxUnsub(subbedFx)
+          }
+
+          Connections {
+            target: root
+            function onFxDaemonUpChanged() {
+              fxLive.fxSync()
+            }
+            function onFxTickChanged() {
+              // watchdog: a live view that stopped receiving frames lost its
+              // daemon session — re-subscribe
+              if (fxLive.subbed && Date.now() - fxLive.lastFrameAt > 2000) {
+                root.fxUnsub(fxLive.subbedFx)
+                fxLive.subbed = false
+                fxLive.subbedFx = ""
+                fxLive.fxSync()
+              } else {
+                fxLive.fxSync()
+              }
+            }
+            function onFxCellsChanged() {
+              var d = root.fxCells[fxLive.fxName]
+              if (d === fxLive.lastCells) return
+              fxLive.lastCells = d || ""
+              fxLive.lastFrameAt = Date.now()
+              if (fxLive.nativeView) fxLive.showNative(fxLive.lastCells)
+              else if (fxCanvasLoader.item) fxCanvasLoader.item.requestPaint()
+            }
+          }
+
+          Loader {
+            id: fxCanvasLoader
+            active: root.nativePreviewUnavailable
+            anchors.fill: parent
+            sourceComponent: Canvas {
+              id: fxCanvas
+              smooth: false
+              antialiasing: false
+              property real previewDpr: Screen.devicePixelRatio
+              anchors.fill: parent
+              visible: fxLive.lastCells !== ""
+              Component.onCompleted: if (fxLive.lastCells) requestPaint()
+              onPaint: {
+                root.paintWindow += 1
+                var ctx = getContext("2d")
+                ctx.reset()
+                // Cut to the slice's slant: the canvas sits over the card.
+                var k = Math.abs(root.skewOffset), right = root.skewOffset >= 0
+                ctx.beginPath()
+                ctx.moveTo(right ? k : 0, 0)
+                ctx.lineTo(right ? width : width - k, 0)
+                ctx.lineTo(right ? width - k : width, height)
+                ctx.lineTo(right ? 0 : k, height)
+                ctx.closePath()
+                ctx.clip()
+                ctx.fillStyle = "#07070d"
+                ctx.fillRect(0, 0, width, height)
+                var data = fxLive.lastCells
+                if (!data) return
+                var paintBegan = Date.now()
+                var cols = fxLive.fxCols, rows = fxLive.fxRows
+                // draw the grid slightly smaller than the box (same
+                // cell count, more breathing room around the band).
+                // Keep it close to 1.0: glyph size derives from the
+                // cell size, so aggressive scaling kills legibility.
+                var origin=fxCanvas.mapToItem(null,0,0)
+                var grid=PreviewGrid.metrics(width,height,cols,rows,previewDpr,origin.x,origin.y)
+                var cw=grid.cw,chh=grid.ch,x0=grid.x,y0=grid.y
+                root.activePreviewCanvas=fxCanvas
+                if(root.pixelGrid.cw!==grid.pixelWidth || root.pixelGrid.ch!==grid.pixelHeight || root.pixelGrid.dpr!==previewDpr)
+                  root.pixelGrid={cw:grid.pixelWidth,ch:grid.pixelHeight,dpr:previewDpr,cols:cols,rows:rows}
+                ctx.imageSmoothingEnabled=false
+                ctx.font="bold "+grid.font+"px monospace"
+                ctx.textBaseline = "alphabetic"
+                ctx.globalAlpha=root.cellAlpha(fxLive.fxName)
+                var cells = data.split(";"), style = ""
+                for (var i = 0; i < cells.length; i++) {
+                  var p = cells[i].split(",")
+                  if (p.length < 4) continue
+                  if (p[3] !== style) ctx.fillStyle = style = p[3]
+                  // Bars are most of a neon scene: a rectangle costs far less than a glyph.
+                  if(p[2]==="█")ctx.fillRect(x0+parseInt(p[0])*cw,y0+parseInt(p[1])*chh,cw,chh)
+                  else if(p[2]==="▬")ctx.fillRect(x0+parseInt(p[0])*cw,y0+(parseInt(p[1])+0.36)*chh,cw,chh*0.28)
+                  else if(p[2]==="▌")ctx.fillRect(x0+parseInt(p[0])*cw,y0+parseInt(p[1])*chh,cw*0.5,chh)
+                  else if(p[2]==="▪")ctx.fillRect(x0+(parseInt(p[0])+0.3)*cw,y0+(parseInt(p[1])+0.38)*chh,cw*0.4,chh*0.24)
+                  else ctx.fillText(p[2], x0 + parseInt(p[0]) * cw, y0 + (parseInt(p[1]) + 0.82) * chh)
+                }
+                root.notePreviewPaint(Date.now() - paintBegan)
+              }
+            }
+          }
+        }
+      }
+
+      // ---- selected item name, under the hero: the live preview window
+      // covers the slice once it draws, so a name inside it would vanish.
+      Text {
+        visible: root.showLabels && opacity > 0
+        opacity: (1 - root.morph) * root.bandOpen
+        x: root.heroRect.x + 20
+        y: root.carouselTop + root.expandedHeight
+        width: root.expandedWidth - 40
+        height: root.labelH
+        textFormat: Text.PlainText
+        text: root.visibleCount === 0 ? "" : root.selectedItem ? root.selectedItem.name : ""
+        color: root.foreground
+        style: Text.Outline
+        styleColor: Util.alpha(root.dimColor, 0.7)
+        font.family: Style.fontFamily
+        font.pixelSize: Style.font.heading
+        font.weight: Font.DemiBold
+        horizontalAlignment: Text.AlignHCenter
+        verticalAlignment: Text.AlignVCenter
+        elide: Text.ElideRight
+      }
+
+      // ---- nothing to show
+      Text {
+        anchors.centerIn: parent
+        visible: root.visibleCount === 0
+        text: root.filterText ? "No matches" : (root.themesMode ? "No themes found" : "No backgrounds found")
+        color: Util.alpha(root.foreground, 0.7)
+        style: Text.Outline
+        styleColor: Util.alpha(root.dimColor, 0.7)
+        font.family: Style.fontFamily
+        font.pixelSize: Style.font.heading
+      }
+
+      // ---- thin scroll indicator at the grid's right edge
+      Rectangle {
+        visible: root.scrollThumb.visible && opacity > 0
+        opacity: root.morph
+        x: root.panelW - Math.round(root.layout.gridLeft / 2)
+        y: root.layout.viewportTop + root.scrollThumb.y
+        width: 3
+        height: root.scrollThumb.height
+        radius: 1.5
+        color: Util.alpha(root.foreground, 0.45)
       }
     }
 
@@ -1508,48 +2025,32 @@ Item {
         anchors.centerIn: parent
         spacing: 18
 
-        Text { color: root.foreground; font.pixelSize: 12; font.family: Style.font.display; text: "← → item" }
-        Text {
-          color: root.categories[root.categoryIndex].color
-          font.pixelSize: 12; font.bold: true; font.family: Style.font.display
-          text: "⏎ apply"
+        Repeater {
+          model: root.hints
+          delegate: Text {
+            required property var modelData
+            text: modelData.text
+            color: modelData.color
+            font.bold: modelData.bold === true
+            font.pixelSize: Style.font.body
+            font.family: Style.fontFamily
+          }
         }
-        Text {
-          visible: root.audioActive()
-          color: root.foreground
-          font.pixelSize: 12; font.family: Style.font.display
-          text: "↑ ↓ resolution " + root.resolutionLabel
-        }
-        Text {
-          visible: root.audioActive()
-          color: root.foreground
-          font.pixelSize: 12; font.family: Style.font.display
-          text: "+ − limit " + root.fpsLabel + " · shift ×2"
-        }
-        Text {
-          color: root.fpsCounter ? root.categories[root.categoryIndex].color : Util.alpha(root.foreground, 0.45)
-          font.pixelSize: 12; font.family: Style.font.display
-          text: "F fps " + (root.fpsCounter ? "on" : "off")
-        }
-        Text {
-          color: (root.audioActive() || root.parallaxEnabled) ? root.foreground : Util.alpha(root.foreground, 0.4)
-          font.pixelSize: 12; font.family: Style.font.display
-          text: "live preview"
-        }
-        Text {
-          visible: root.amigaActive()
-          color: root.amigaLoop ? root.categories[root.categoryIndex].color : Util.alpha(root.foreground, 0.45)
-          font.pixelSize: 12; font.family: Style.font.display
-          text: "L loop " + (root.amigaLoop ? "on" : "off")
-        }
-        Text {
-          visible: root.amigaActive()
-          color: root.amigaMute ? Util.alpha(root.foreground, 0.45) : root.categories[root.categoryIndex].color
-          font.pixelSize: 12; font.family: Style.font.display
-          text: "M mute " + (root.amigaMute ? "on" : "off")
-        }
-        Text { color: root.foreground; font.pixelSize: 12; font.family: Style.font.display; text: "esc cancel" }
       }
+    }
+
+    // ----------------------------------------------------- delete a theme
+    ConfirmDialog {
+      id: deleteConfirm
+      anchors.fill: parent
+      opened: root.deleteConfirmOpen
+      z: 10
+      message: "Delete the theme “" + root.pendingDeleteName + "”?"
+      confirmText: "Delete"
+      background: root.dimColor
+      foreground: root.foreground
+      onCanceled: root.cancelDelete()
+      onConfirmed: root.confirmDelete()
     }
   }
 }

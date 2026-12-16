@@ -11,6 +11,7 @@
 #include <QMetaObject>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPen>
 #include <QPointer>
 #include <QPolygonF>
 #include <QProcess>
@@ -58,12 +59,16 @@ static QRgb parseColor(QStringView style) {
     return QColor::fromString(style).rgba();
 }
 
-namespace {
-
+// A member of CellPreview holds these, so they cannot have internal linkage.
+namespace ambientcells {
 struct CellVertex {
     float x, y, u, v;
     uchar r, g, b, a;
 };
+} // namespace ambientcells
+using ambientcells::CellVertex;
+
+namespace {
 
 const QSGGeometry::AttributeSet& cellAttributes() {
     static const QSGGeometry::Attribute attributes[] = {
@@ -89,16 +94,21 @@ public:
         const auto* theirs = static_cast<const CellMaterial*>(other);
         if (texture != theirs->texture)
             return std::less<QSGTexture*>{}(texture, theirs->texture) ? -1 : 1;
-        if (skewParams != theirs->skewParams) {
-            if (skewParams.x() != theirs->skewParams.x()) return skewParams.x() < theirs->skewParams.x() ? -1 : 1;
-            if (skewParams.y() != theirs->skewParams.y()) return skewParams.y() < theirs->skewParams.y() ? -1 : 1;
-            if (skewParams.z() != theirs->skewParams.z()) return skewParams.z() < theirs->skewParams.z() ? -1 : 1;
-            return skewParams.w() < theirs->skewParams.w() ? -1 : 1;
-        }
+        if (int order = compareVectors(skewParams, theirs->skewParams)) return order;
+        if (int order = compareVectors(borderColor, theirs->borderColor)) return order;
+        return compareVectors(borderParams, theirs->borderParams);
+    }
+    static int compareVectors(const QVector4D& a, const QVector4D& b) {
+        for (int i = 0; i < 4; ++i)
+            if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
         return 0;
     }
     QSGTexture* texture = nullptr;
     QVector4D skewParams;
+    // Premultiplied stroke color, and stroke width, AA half-width and the
+    // inverse slope of the slanted edges; a zero width draws no stroke.
+    QVector4D borderColor;
+    QVector4D borderParams;
 };
 
 class CellShader : public QSGMaterialShader {
@@ -122,14 +132,16 @@ public:
         }
         const auto* next = static_cast<const CellMaterial*>(newMaterial);
         const auto* prev = static_cast<const CellMaterial*>(oldMaterial);
-        if (!prev || next->skewParams != prev->skewParams) {
-            const float params[4] = {
-                next->skewParams.x(), next->skewParams.y(),
-                next->skewParams.z(), next->skewParams.w()
-            };
-            std::memcpy(buffer->data() + 80, params, 16);
+        // std140: skewParams at 80, borderColor at 96, borderParams at 112.
+        auto write = [&](int offset, const QVector4D& value, const QVector4D* old) {
+            if (old && *old == value) return;
+            const float params[4] = {value.x(), value.y(), value.z(), value.w()};
+            std::memcpy(buffer->data() + offset, params, 16);
             changed = true;
-        }
+        };
+        write(80, next->skewParams, prev ? &prev->skewParams : nullptr);
+        write(96, next->borderColor, prev ? &prev->borderColor : nullptr);
+        write(112, next->borderParams, prev ? &prev->borderParams : nullptr);
         return changed;
     }
     void updateSampledImage(RenderState& state, int binding, QSGTexture** texture, QSGMaterial* material, QSGMaterial*) override {
@@ -186,6 +198,10 @@ class CellPreview : public QQuickItem {
     Q_PROPERTY(QString cells READ cells WRITE setCells NOTIFY cellsChanged)
     Q_PROPERTY(QVariantMap metrics READ metrics WRITE setMetrics NOTIFY metricsChanged)
     Q_PROPERTY(qreal cellOpacity READ cellOpacity WRITE setCellOpacity NOTIFY cellOpacityChanged)
+    // A stroke inside the slice's outline, along its slanted sides too. Width 0
+    // (the default) draws none.
+    Q_PROPERTY(QColor borderColor READ borderColor WRITE setBorderColor NOTIFY borderColorChanged)
+    Q_PROPERTY(qreal borderWidth READ borderWidth WRITE setBorderWidth NOTIFY borderWidthChanged)
 
     // What a cell draws, worked out once when the frame arrives.
     enum Kind : quint8 { Glyph, Block, Bar, HalfBlock, Dot, Blank };
@@ -208,6 +224,8 @@ class CellPreview : public QQuickItem {
     static constexpr int MaxAtlasHeight = 4096;
 
     qreal m_skew = 0;
+    QColor m_borderColor = Qt::white;
+    qreal m_borderWidth = 0;
     double m_lineMs = 0;
     // The cells of the frame and the string that holds them: a daemon line is
     // kept whole, implicitly shared, so taking a frame copies nothing.
@@ -254,6 +272,21 @@ public:
     }
     QVariantMap metrics() const { return m_metrics; }
     qreal cellOpacity() const { return m_cellOpacity; }
+    QColor borderColor() const { return m_borderColor; }
+    void setBorderColor(const QColor& value) {
+        if (value == m_borderColor) return;
+        m_borderColor = value;
+        emit borderColorChanged();
+        update();
+    }
+    qreal borderWidth() const { return m_borderWidth; }
+    void setBorderWidth(qreal value) {
+        value = qMax<qreal>(0, value);
+        if (value == m_borderWidth) return;
+        m_borderWidth = value;
+        emit borderWidthChanged();
+        update();
+    }
 
     // A preview daemon line as it arrived, so the shell does not run a JSON
     // parser over every frame: only the cells string is taken out of it.
@@ -327,6 +360,8 @@ signals:
     void cellsChanged();
     void metricsChanged();
     void cellOpacityChanged();
+    void borderColorChanged();
+    void borderWidthChanged();
     void painted(double ms);
 
 protected:
@@ -747,7 +782,9 @@ private:
             *next++ = {right, bottom, u1, v1, r, g, b, uchar(a)};
         };
         const float solidU = 2.5f * u, solidV = 2.5f * v;
-        quad(QRect(QPoint(0, 0), device), solidU, solidV, solidU, solidV, Background, 255);
+        // A negative coordinate marks the background for cells.frag: the one
+        // quad that paints the border.
+        quad(QRect(QPoint(0, 0), device), -1.0f, -1.0f, -1.0f, -1.0f, Background, 255);
         place(dpr, [&](const Cell& cell, const QRect& target, Coverage* glyph, QPoint source) {
             if (!glyph) {
                 quad(target, solidU, solidV, solidU, solidV, cell.color, alpha);
@@ -788,9 +825,17 @@ private:
         const float slopeScale = h > 0.0f ? std::sqrt(1.0f + (k / h) * (k / h)) : 1.0f;
         const float aaHalf = float(0.5 / qMax<qreal>(1.0, dpr)) * slopeScale;
         const QVector4D skewParams(w, h, signedSkew, aaHalf);
+        const QColor border = m_borderColor.toRgb();
+        const float borderAlpha = float(border.alphaF());
+        const QVector4D borderColor(float(border.redF()) * borderAlpha, float(border.greenF()) * borderAlpha,
+                                    float(border.blueF()) * borderAlpha, borderAlpha);
+        const QVector4D borderParams(float(m_borderWidth), float(0.5 / qMax<qreal>(1.0, dpr)), 1.0f / slopeScale, 0.0f);
         auto* material = static_cast<CellMaterial*>(node->cells->material());
-        if (material->skewParams != skewParams) {
+        if (material->skewParams != skewParams || material->borderColor != borderColor
+            || material->borderParams != borderParams) {
             material->skewParams = skewParams;
+            material->borderColor = borderColor;
+            material->borderParams = borderParams;
             node->cells->markDirty(QSGNode::DirtyMaterial);
         }
         return node;
@@ -816,6 +861,34 @@ private:
         std::memset(static_cast<void*>(data + quads * 4), 0, (capacity - quads) * 4 * sizeof(CellVertex));
     }
 
+    // The slice's outline in item coordinates: a rectangle without skew.
+    QPolygonF outline() const {
+        const qreal k = qMin(std::abs(m_skew), width());
+        const qreal left = m_skew > 0 ? k : 0;
+        return QPolygonF{
+            QPointF(left, 0), QPointF(width()-k+left, 0),
+            QPointF(width()-left, height()), QPointF(k-left, height())
+        };
+    }
+
+    // The stroke cells.frag draws: borderWidth inside the outline. The pen is
+    // twice as wide, centred on the outline, and clipped to its inner half.
+    void paintBorder(QImage& image) const {
+        if (m_borderWidth <= 0 || !m_borderColor.isValid() || m_borderColor.alpha() == 0) return;
+        const QPolygonF shape = outline();
+        QPainter painter(&image);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        QPainterPath clip;
+        clip.addPolygon(shape);
+        clip.closeSubpath();
+        painter.setClipPath(clip);
+        QPen pen(m_borderColor, 2 * m_borderWidth);
+        pen.setJoinStyle(Qt::MiterJoin);
+        painter.setPen(pen);
+        painter.setBrush(Qt::NoBrush);
+        painter.drawPolygon(shape);
+    }
+
     // Transparent outside the slice's skewed edges; used only by CPU render/save.
     QImage skewMask(qreal dpr) const {
         if (m_skew == 0) return QImage();
@@ -827,12 +900,7 @@ private:
         painter.setRenderHint(QPainter::Antialiasing, true);
         painter.setPen(Qt::NoPen);
         painter.setBrush(Qt::white);
-        const qreal k = qMin(std::abs(m_skew), width());
-        const qreal left = m_skew > 0 ? k : 0;
-        painter.drawPolygon(QPolygonF{
-            QPointF(left, 0), QPointF(width()-k+left, 0),
-            QPointF(width()-left, height()), QPointF(k-left, height())
-        });
+        painter.drawPolygon(outline());
         painter.end();
         return mask;
     }
@@ -859,6 +927,7 @@ private:
         });
         const QImage mask = skewMask(dpr);
         image.setDevicePixelRatio(dpr);
+        paintBorder(image);
         if (!mask.isNull()) {
             QPainter painter(&image);
             painter.setCompositionMode(QPainter::CompositionMode_DestinationIn);

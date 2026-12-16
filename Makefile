@@ -88,8 +88,15 @@ QT_MODULES := Qt6Quick Qt6Qml Qt6Gui
 QT_LIBEXEC ?= /usr/lib/qt6
 HAVE_QT := $(shell pkg-config --exists $(QT_MODULES) 2>/dev/null && [ -x $(QT_LIBEXEC)/moc ] && [ -x $(QT_LIBEXEC)/rcc ] && [ -x $(QT_LIBEXEC)/bin/qsb ] && echo yes)
 PLUGIN_DIR = $(DESTDIR)$(PREFIX)/share/omarchy-ambient/plugin
+# The selector card shader ships compiled beside its source, so the plugin
+# installs without Qt's shader tools; with them, it is rebuilt when it changes.
+# Every GLSL variant from ES 100 (Intel crocus) up, plus HLSL and MSL.
+SHADER_DIR := $(SELECTOR)/live-preview/shaders
+MORPH_QSB := $(SHADER_DIR)/morphcard.frag.qsb
+QSB_TARGETS := --glsl "100 es,120,150,300 es" --hlsl 50 --msl 12
+HAVE_QSB := $(shell [ -x $(QT_LIBEXEC)/bin/qsb ] && echo yes)
 
-all: $(LAYER) $(DISMISS) $(SVG) $(GL) video vdirect native
+all: $(LAYER) $(DISMISS) $(SVG) $(GL) video vdirect native shaders
 
 $(BUILD):
 	mkdir -p $@
@@ -151,6 +158,16 @@ $(NATIVE): $(NATIVE_SRC)/cellpreview.cpp $(NATIVE_SRC)/cells.vert $(NATIVE_SRC)/
 	$(QT_LIBEXEC)/moc $(shell pkg-config --cflags $(QT_MODULES) 2>/dev/null) $(BUILD)/native-src/cellpreview.cpp -o $(BUILD)/native-src/cellpreview.moc
 	$(CXX) $(CXXFLAGS) -O2 -std=c++17 -fPIC -shared -I$(BUILD)/native-src $(BUILD)/native-src/cellpreview.cpp $(BUILD)/native-src/qrc_cells.cpp -o $@ $(LDFLAGS) $(shell pkg-config --cflags --libs $(QT_MODULES) 2>/dev/null)
 
+ifeq ($(HAVE_QSB),yes)
+shaders: $(MORPH_QSB)
+
+$(MORPH_QSB): $(SHADER_DIR)/morphcard.frag
+	$(QT_LIBEXEC)/bin/qsb $(QSB_TARGETS) -o $@ $<
+else
+shaders:
+	@echo "No Qt shader tools: installing the prebuilt $(MORPH_QSB)" >&2
+endif
+
 install: install-core install-selector
 
 install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) video vdirect
@@ -182,7 +199,7 @@ install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) video vdirect
 # The background selector: a command, the Omarchy shell plugin it opens, and
 # the posters of the scenes. omarchy-ambient selector enable links the plugin
 # for the user.
-install-selector: native | $(BUILD)
+install-selector: native shaders | $(BUILD)
 	install -Dm755 $(SELECTOR)/background_selector.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/background_selector.py
 	install -Dm755 $(SELECTOR)/run-preview.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/run-preview.py
 	install -Dm644 $(SELECTOR)/catalog.json $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/catalog.json
@@ -195,10 +212,21 @@ install-selector: native | $(BUILD)
 		'export OMARCHY_AMBIENT_BIN=$(PREFIX)/bin/omarchy-ambient' \
 		'export OMARCHY_AMBIENT_POSTERS=$(PREFIX)/share/omarchy-ambient/posters' \
 		'export OMARCHY_AMBIENT_SOURCES=$(PREFIX)/share/omarchy-ambient/sources' \
+		'if [[ -x $$OMARCHY_AMBIENT_BIN ]]; then' \
+		'  case $${1:-} in' \
+		'    --preview-web)   (( $$# == 4 || $$# == 5 )) && { shift; exec "$$OMARCHY_AMBIENT_BIN" preview "$$@"; } ;;' \
+		'    --preview-video) (( $$# == 4 || $$# == 5 )) && exec "$$OMARCHY_AMBIENT_BIN" preview video "$$3" "$$4" "$${5:-0}" "$$2" ;;' \
+		'    --restore)       (( $$# == 1 )) && exec "$$OMARCHY_AMBIENT_BIN" restore ;;' \
+		'  esac' \
+		'fi' \
 		'exec python3 $(PREFIX)/lib/omarchy-ambient/selector/background_selector.py "$$@"' >$(BUILD)/omarchy-ambient-select
 	install -Dm755 $(BUILD)/omarchy-ambient-select $(DESTDIR)$(PREFIX)/bin/omarchy-ambient-select
+	ln -sfn omarchy-ambient-select $(DESTDIR)$(PREFIX)/bin/omarchy-ambient-background-select
 	rm -rf $(PLUGIN_DIR) && mkdir -p $(PLUGIN_DIR)/v$(VERSION)/bin
+	# Every QML file and script: Service, BackgroundSwitcher, MorphCard,
+	# SelectorModel and PreviewGrid.
 	install -m644 $(SELECTOR)/live-preview/*.qml $(SELECTOR)/live-preview/*.js $(PLUGIN_DIR)/v$(VERSION)/
+	install -Dm644 $(MORPH_QSB) $(PLUGIN_DIR)/v$(VERSION)/shaders/morphcard.frag.qsb
 	install -m755 $(SELECTOR)/live-preview/bin/list.sh $(PLUGIN_DIR)/v$(VERSION)/bin/list.sh
 	printf '%s\n' '#!/bin/bash' 'exec $(PREFIX)/bin/omarchy-ambient-select "$$@"' >$(PLUGIN_DIR)/v$(VERSION)/bin/select
 	chmod 755 $(PLUGIN_DIR)/v$(VERSION)/bin/select
@@ -211,7 +239,7 @@ install-selector: native | $(BUILD)
 		$(SELECTOR)/live-preview/manifest.json >$(PLUGIN_DIR)/manifest.json
 
 uninstall:
-	rm -rf $(DESTDIR)$(PREFIX)/bin/omarchy-ambient $(DESTDIR)$(PREFIX)/bin/omarchy-ambient-select $(DESTDIR)$(PREFIX)/lib/omarchy-ambient $(DESTDIR)$(PREFIX)/share/omarchy-ambient
+	rm -rf $(DESTDIR)$(PREFIX)/bin/omarchy-ambient $(DESTDIR)$(PREFIX)/bin/omarchy-ambient-select $(DESTDIR)$(PREFIX)/bin/omarchy-ambient-background-select $(DESTDIR)$(PREFIX)/lib/omarchy-ambient $(DESTDIR)$(PREFIX)/share/omarchy-ambient
 
 test:
 	@for test in test/*-test.sh; do bash "$$test" || exit 1; done
@@ -219,4 +247,4 @@ test:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all video vdirect native install install-core install-selector uninstall test clean
+.PHONY: all video vdirect native shaders install install-core install-selector uninstall test clean

@@ -3,6 +3,10 @@
 #include <QGuiApplication>
 #include <QTemporaryDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <iostream>
 #include <stdexcept>
 #define AMBIENT_CELLS_TEST
@@ -131,10 +135,115 @@ struct CellPreviewTest {
         }
         std::cout << "SNAPSHOT_GATE " << compared << " CPU/save pairs exact; DPR, alpha, skew and fractional metrics OK\n";
     }
+    // The stroke inside the outline: on every edge, the slanted ones too,
+    // over the cells, and nowhere else.
+    static void border() {
+        const QVector<ExpectedCell> expected = {{0, 0, QStringLiteral("█"), qRgb(70, 230, 110)}, {1, 0, "A", qRgb(255, 70, 30)},
+            {0, 1, QStringLiteral("█"), qRgb(9, 17, 220)}, {1, 1, QStringLiteral("▌"), qRgb(240, 220, 20)}};
+        const QVariantMap metrics = {{"cw", 24.0}, {"ch", 24.0}, {"x", 0.0}, {"y", 0.0}, {"font", 18.0}};
+        CellPreview plain, framed;
+        require(framed.borderWidth() == 0 && framed.borderColor() == QColor(Qt::white), "border defaults to none, white");
+        int widthSignals = 0, colorSignals = 0;
+        QObject::connect(&framed, &CellPreview::borderWidthChanged, [&] { ++widthSignals; });
+        QObject::connect(&framed, &CellPreview::borderColorChanged, [&] { ++colorSignals; });
+        framed.setBorderWidth(-4);
+        require(framed.borderWidth() == 0 && widthSignals == 0, "negative border width clamps to none");
+        framed.setBorderWidth(3); framed.setBorderWidth(3);
+        framed.setBorderColor(QColor(255, 0, 0)); framed.setBorderColor(QColor(255, 0, 0));
+        require(widthSignals == 1 && colorSignals == 1, "border setters notify once per change");
+        for (CellPreview* view : {&plain, &framed}) {
+            view->setSize(QSizeF(96, 48));
+            view->setMetrics(metrics);
+            view->setFrameLine(frame("cells", cellsText(expected)));
+        }
+        auto red = [](QRgb p) { return qRed(p) >= 250 && qGreen(p) <= 5 && qBlue(p) <= 5 && qAlpha(p) == 255; };
+        int checked = 0;
+        for (qreal dpr : {1.0, 2.0}) for (qreal skew : {0.0, 12.0, -12.0}) {
+            plain.setSkew(skew); framed.setSkew(skew);
+            const QImage a = plain.render(dpr), b = framed.render(dpr);
+            require(!a.isNull() && a.size() == b.size(), "border snapshot size");
+            const int w = a.width(), h = a.height();
+            const qreal k = std::abs(skew) * dpr, bw = 3 * dpr;
+            const qreal slope = std::sqrt(1 + (k / h) * (k / h));
+            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                const qreal cy = y + 0.5, t = cy / h;
+                const qreal xL = skew > 0 ? k * (1 - t) : k * t;
+                const qreal xR = skew > 0 ? w - k * t : w - k * (1 - t);
+                const qreal edge = std::min(x + 0.5 - xL, xR - x - 0.5) / slope;
+                const qreal d = std::min(edge, std::min(cy, h - cy));
+                // A device pixel either side of the stroke's inner edge is anti-aliased.
+                if (d > bw + 1.5) require(a.pixel(x, y) == b.pixel(x, y), "border must not touch the inside");
+                else if (d > 1.5 && d < bw - 1.0) require(red(b.pixel(x, y)), "border must cover its width");
+                else continue;
+                ++checked;
+            }
+        }
+        // A zero width is exactly the image without a border.
+        framed.setBorderWidth(0);
+        framed.setSkew(12); plain.setSkew(12);
+        require(framed.render(1.5) == plain.render(1.5), "zero border width leaves the frame unchanged");
+        std::cout << "BORDER_GATE " << checked << " pixels; inner stroke on straight and slanted edges, inside untouched OK\n";
+    }
+    // The offsets updateUniformData writes must be the ones qsb gives cells.frag,
+    // and the checked-in morph card shader must carry every backend's variant.
+    static QJsonObject reflect(const QString& qsbFile) {
+        QProcess qsb;
+        qsb.start(QStringLiteral("/usr/lib/qt6/bin/qsb"), {QStringLiteral("-d"), qsbFile});
+        require(qsb.waitForFinished(30000) && qsb.exitCode() == 0, "qsb -d failed");
+        const QString dump = QString::fromUtf8(qsb.readAllStandardOutput());
+        const qsizetype from = dump.indexOf(QStringLiteral("Reflection info: {"));
+        const qsizetype to = dump.indexOf(QStringLiteral("\n}\n"), from);
+        require(from >= 0 && to > from, "qsb reflection missing");
+        const QJsonDocument json = QJsonDocument::fromJson(dump.sliced(from + 17, to + 2 - from - 17).toUtf8());
+        require(json.isObject(), "qsb reflection is not JSON");
+        QJsonObject result = json.object();
+        result.insert(QStringLiteral("dump"), dump);
+        return result;
+    }
+    static QHash<QString, int> offsets(const QJsonObject& reflection, int* size) {
+        const QJsonObject block = reflection.value(QStringLiteral("uniformBlocks")).toArray().first().toObject();
+        *size = block.value(QStringLiteral("size")).toInt();
+        QHash<QString, int> result;
+        for (const QJsonValue& member : block.value(QStringLiteral("members")).toArray())
+            result.insert(member[QStringLiteral("name")].toString(), member[QStringLiteral("offset")].toInt());
+        return result;
+    }
+    static void shaders() {
+        if (!QFileInfo(QStringLiteral("/usr/lib/qt6/bin/qsb")).isExecutable()) {
+            std::cout << "SHADER_GATE skipped: no qsb\n";
+            return;
+        }
+        const QString here = QFileInfo(QStringLiteral(__FILE__)).absolutePath();
+        QTemporaryDir work; require(work.isValid(), "shader temporary directory");
+        const QString compiled = work.filePath(QStringLiteral("cells.frag.qsb"));
+        QProcess qsb;
+        qsb.start(QStringLiteral("/usr/lib/qt6/bin/qsb"), {QStringLiteral("--glsl"), QStringLiteral("100 es,120,150"), QStringLiteral("-o"), compiled,
+                                                         here + QStringLiteral("/../live-preview/native/AmbientCells/cells.frag")});
+        require(qsb.waitForFinished(30000) && qsb.exitCode() == 0, "cells.frag does not compile");
+        require(qsb.readAllStandardError().trimmed().isEmpty(), "cells.frag compiles with warnings");
+        int size = 0;
+        const auto cells = offsets(reflect(compiled), &size);
+        require(cells.value("qt_Opacity", -1) == 64 && cells.value("skewParams", -1) == 80 && cells.value("borderColor", -1) == 96
+                    && cells.value("borderParams", -1) == 112 && size == 128, "cells.frag uniform layout differs from updateUniformData");
+        const QJsonObject morph = reflect(here + QStringLiteral("/../live-preview/shaders/morphcard.frag.qsb"));
+        const QString dump = morph.value(QStringLiteral("dump")).toString();
+        for (const char* variant : {"SPIR-V 100", "GLSL 100 es", "GLSL 120", "GLSL 150", "GLSL 300 es", "HLSL 50", "MSL 12"})
+            require(dump.contains(QLatin1String(variant)), "morphcard.frag.qsb lacks a shader variant");
+        require(!dump.contains(QLatin1String("GL_OES_standard_derivatives")), "morphcard.frag must not need derivatives");
+        const auto card = offsets(morph, &size);
+        for (const char* name : {"qt_Matrix", "qt_Opacity", "cardSize", "texSize", "heroTexSize", "skew", "radius", "borderWidth", "aa",
+                                 "borderColor", "dimColor", "bgColor", "heroMix", "hasTex", "qt_SubRect_src", "qt_SubRect_heroSrc"})
+            require(card.contains(QLatin1String(name)), "morphcard.frag lacks a uniform MorphCard.qml sets");
+        const QJsonArray samplers = morph.value(QStringLiteral("combinedImageSamplers")).toArray();
+        require(samplers.size() == 2 && samplers[0][QStringLiteral("binding")].toInt() == 1 && samplers[1][QStringLiteral("binding")].toInt() == 2,
+                "morphcard.frag samplers must be src at 1 and heroSrc at 2");
+        std::cout << "SHADER_GATE cells.frag layout matches updateUniformData; morphcard.frag.qsb has 7 variants, "
+                  << card.size() << " uniforms OK\n";
+    }
 };
 int main(int argc, char** argv) {
     QGuiApplication app(argc, argv);
-    try { CellPreviewTest::parser(); CellPreviewTest::snapshots(); }
+    try { CellPreviewTest::parser(); CellPreviewTest::snapshots(); CellPreviewTest::border(); CellPreviewTest::shaders(); }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return 0;
 }

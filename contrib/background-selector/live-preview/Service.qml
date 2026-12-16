@@ -6,17 +6,41 @@ Item {
  id: root
  readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, "")
  property bool pendingOpen: false
+ // What the pending open asks for: "" keeps the selector's own default.
+ property string pendingMode: ""
+ property bool pendingScreensaver: false
+
+ // All that stays in memory while the selector is unloaded: the two lists as
+ // text (a few KiB each) and where the last one stood, so the next open draws
+ // at once and only then asks the selector for anything newer. A list too
+ // long to be worth holding is read again from its snapshot on disk.
+ readonly property int cacheLimit: 65536
+ property string cachedBgTsv: ""
+ property string cachedThemeTsv: ""
+ property string cachedTab: ""
+ property string cachedChoice: ""
+
+ function keepCaches() {
+  var s = switcherLoader.item
+  if (!s) return
+  if (s.bgTsv && !s.pickingScreensaver) root.cachedBgTsv = s.bgTsv.length <= root.cacheLimit ? s.bgTsv : ""
+  if (s.themeTsv) root.cachedThemeTsv = s.themeTsv.length <= root.cacheLimit ? s.themeTsv : ""
+  if (!s.pickingScreensaver) {
+   if (s.currentTab) root.cachedTab = s.currentTab
+   if (s.originalPath) root.cachedChoice = s.originalPath
+  }
+ }
 
  // Keep the switcher unloaded while closed (99.9% of the session) so zero
- // PanelWindows, QtMultimedia pipelines, FolderListModel watches, or GPU
- // preview textures stay resident in Quickshell.
+ // PanelWindows, FolderListModel watches, or preview textures stay resident
+ // in Quickshell.
  Loader {
   id: switcherLoader
   active: false
   onLoaded: {
    if (root.pendingOpen) {
     root.pendingOpen = false
-    item.toggle()
+    item.toggleMode(root.pendingMode, root.pendingScreensaver)
    }
   }
  }
@@ -27,8 +51,10 @@ Item {
   function onOpenedChanged() {
    if (!switcherLoader.item) return
    if (switcherLoader.item.opened) unloadTimer.stop()
-   else unloadTimer.restart()
+   else { root.keepCaches(); unloadTimer.restart() }
   }
+  function onBgTsvChanged() { root.keepCaches() }
+  function onThemeTsvChanged() { root.keepCaches() }
  }
 
  Timer {
@@ -36,8 +62,10 @@ Item {
   interval: 400
   repeat: false
   onTriggered: {
-   if (switcherLoader.item && !switcherLoader.item.opened && !root.pendingOpen)
+   if (switcherLoader.item && !switcherLoader.item.opened && !root.pendingOpen) {
+    root.keepCaches()
     switcherLoader.active = false
+   }
   }
  }
 
@@ -47,32 +75,52 @@ Item {
  Process { id: restoreProc; command: [root.pluginDir + "/bin/select", "--restore"] }
  Timer { interval: 1500; running: true; repeat: false; onTriggered: restoreProc.running = true }
 
+ // mode is "backgrounds", "themes" or "" (whatever the selector opens on).
+ // Asked for the mode that is open, it closes; for the other, it switches.
+ function toggleSelector(mode, screensaver) {
+  unloadTimer.stop()
+  if (!switcherLoader.active) {
+   root.pendingOpen = true
+   root.pendingMode = mode
+   root.pendingScreensaver = screensaver
+   switcherLoader.setSource(Qt.resolvedUrl("BackgroundSwitcher.qml"), {
+    pluginDir: root.pluginDir,
+    ipcTarget: "avillagran.ambient-selector",
+    cachedBgTsv: root.cachedBgTsv,
+    cachedThemeTsv: root.cachedThemeTsv,
+    cachedTab: root.cachedTab,
+    cachedChoice: root.cachedChoice
+   })
+   switcherLoader.active = true
+   if (switcherLoader.status === Loader.Ready && switcherLoader.item && root.pendingOpen) {
+    root.pendingOpen = false
+    switcherLoader.item.toggleMode(mode, screensaver)
+   }
+  } else if (switcherLoader.status === Loader.Ready && switcherLoader.item) {
+   switcherLoader.item.toggleMode(mode, screensaver)
+  } else if (root.pendingOpen && root.pendingMode !== mode) {
+   root.pendingMode = mode
+   root.pendingScreensaver = screensaver
+  } else {
+   root.pendingOpen = !root.pendingOpen
+  }
+ }
+
  IpcHandler {
   target: "avillagran.ambient-selector"
-  function toggle(): void {
-   unloadTimer.stop()
-   if (!switcherLoader.active) {
-    root.pendingOpen = true
-    switcherLoader.setSource(Qt.resolvedUrl("BackgroundSwitcher.qml"), {
-     pluginDir: root.pluginDir,
-     ipcTarget: "avillagran.ambient-selector"
-    })
-    switcherLoader.active = true
-    if (switcherLoader.status === Loader.Ready && switcherLoader.item && root.pendingOpen) {
-     root.pendingOpen = false
-     switcherLoader.item.toggle()
-    }
-   } else if (switcherLoader.status === Loader.Ready && switcherLoader.item) {
-    switcherLoader.item.toggle()
-   } else {
-    root.pendingOpen = !root.pendingOpen
-   }
+  function toggle(): void { root.toggleSelector("", false) }
+  function toggleBackgrounds(): void { root.toggleSelector("backgrounds", false) }
+  function toggleThemes(): void { root.toggleSelector("themes", false) }
+  function toggleScreensaver(): void { root.toggleSelector("backgrounds", true) }
+  function toggleViewMode(): void {
+   var s = switcherLoader.item
+   if (s && s.opened) s.toggleViewMode()
   }
   function select(effect: string): void {
    var s = switcherLoader.item
    if (!s) return
    for (var i = 0; i < s.currentItems.length; i++) {
-    if (s.currentItems[i].path === effect) { s.selectedIndex = i; return }
+    if (s.currentItems[i].path === effect) { s.select(i); return }
    }
   }
   function savePreview(path: string): bool {
@@ -93,7 +141,8 @@ Item {
      opened: false, items: 0, selected: undefined, frames: 0,
      receivedFps: 0, paintFps: 0, previewLevel: 1, resolutionSteps: 0,
      fpsCounter: false, fpsLimit: 0, pickingScreensaver: false, previewCpu: -1,
-     nativePreview: false, previewPaintMs: 0, pixelGrid: {}, daemon: false, error: ""
+     nativePreview: false, previewPaintMs: 0, pixelGrid: {}, daemon: false, error: "",
+     selectorMode: "", viewMode: "", morph: 0, categoryIndex: 0, categories: []
     })
    }
    return JSON.stringify({
@@ -102,7 +151,9 @@ Item {
     previewLevel: s.previewLevel, resolutionSteps: s.resolutionSteps,
     fpsCounter: s.fpsCounter, fpsLimit: s.fpsLimit, pickingScreensaver: s.pickingScreensaver,
     previewCpu: s.previewCpu, nativePreview: !!(s.activePreviewCanvas && s.activePreviewCanvas.cellOpacity !== undefined),
-    previewPaintMs: s.previewPaintMs, pixelGrid: s.pixelGrid, daemon: s.fxDaemonUp, error: s.fxLastErr
+    previewPaintMs: s.previewPaintMs, pixelGrid: s.pixelGrid, daemon: s.fxDaemonUp, error: s.fxLastErr,
+    selectorMode: s.selectorMode, viewMode: s.viewMode, morph: s.morph, categoryIndex: s.categoryIndex,
+    categories: s.categories.map(function(category) { return { id: category.id, count: category.count } })
    })
   }
  }

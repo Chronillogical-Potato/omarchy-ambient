@@ -220,7 +220,11 @@ owe_handback() {
       kill -TERM "$intro_pid" 2>/dev/null || true
     fi
   fi
-  rm -f "$run/owe-replacing" "$run/owe-handoff" "$run/owe-stopped" "$run/bg-expect" "$run/hotswap-expect" "$run/bg-link-sig"
+  rm -f "$run/owe-replacing" "$run/owe-handoff" "$run/owe-stopped" "$run/bg-expect" "$run/hotswap-expect" "$run/bg-link-sig" "$run/intro-hold"
+  local owe_shim=${OMARCHY_AMBIENT_OWE_SHIM_PATH:-$HOME/.local/bin/owe}
+  if [[ -f $owe_shim ]] && grep -qF "# omarchy-ambient-owe-shim" "$owe_shim" 2>/dev/null; then
+    rm -f "$owe_shim"
+  fi
   [[ -e $marker || -e $dropin || -e $units/omarchy-ambient-bg.path || -e $units/omarchy-ambient-bg.service || -e $units/omarchy-ambient-restore.service || -e $login_intro_marker ]] || return 0
   systemctl --user disable --now omarchy-ambient-bg.path >/dev/null 2>&1 || true
   systemctl --user stop omarchy-ambient-bg.service omarchy-ambient-intro.service >/dev/null 2>&1 || true
@@ -427,6 +431,13 @@ if [[ -f $vdirect_renderer ]]; then
   [[ -z $absent ]] ||
     say "The zero-GL video engine lacks libraries here (${absent% }): videos play in omarchy-ambient-video until libva and ffmpeg are installed."
 fi
+gl_renderer=$HOME/.local/lib/omarchy-ambient/gl/omarchy-ambient-gl
+[[ ! -x /usr/bin/omarchy-ambient ]] || gl_renderer=/usr/lib/omarchy-ambient/gl/omarchy-ambient-gl
+if [[ -f $gl_renderer ]]; then
+  absent=$({ ldd "$gl_renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
+  [[ -z $absent ]] ||
+    say "The native GLES 3.0 renderer lacks libraries here (${absent% }): 3D scenes fall back to WebKitGTK until EGL/GLESv2 are installed."
+fi
 
 # Unlink first: a running scene keeps its old copy, and Linux refuses to overwrite it.
 for file in "$b"/selector/*; do
@@ -488,6 +499,13 @@ rm -f "$bindir/omarchy-ambient-select" "$bindir/omarchy-ambient-background-selec
 cat >"$bindir/omarchy-ambient-select" <<SCRIPT
 #!/bin/bash
 export OMARCHY_AMBIENT_BIN="$bindir/omarchy-ambient"
+if [[ -x \$OMARCHY_AMBIENT_BIN ]]; then
+  case \${1:-} in
+    --preview-web)   (( \$# == 4 || \$# == 5 )) && { shift; exec "\$OMARCHY_AMBIENT_BIN" preview "\$@"; } ;;
+    --preview-video) (( \$# == 4 || \$# == 5 )) && exec "\$OMARCHY_AMBIENT_BIN" preview video "\$3" "\$4" "\${5:-0}" "\$2" ;;
+    --restore)       (( \$# == 1 )) && exec "\$OMARCHY_AMBIENT_BIN" restore ;;
+  esac
+fi
 exec python3 "$selector/background_selector.py" "\$@"
 SCRIPT
 chmod +x "$bindir/omarchy-ambient-select"
@@ -526,6 +544,7 @@ fi
 if $first || [[ $("$bindir/omarchy-ambient" installed 2>/dev/null) == menu=yes* ]]; then
   "$bindir/omarchy-ambient" install >/dev/null 2>&1 || say "Could not add the menu rows: run omarchy-ambient install."
 fi
+"$bindir/omarchy-ambient-select" --warm-cache >/dev/null 2>&1 || true
 
 say ""
 say "Installed $(<"$b/VERSION")."

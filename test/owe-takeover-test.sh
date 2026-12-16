@@ -621,4 +621,35 @@ assert "remove hands OWE back" test ! -e "$marker" -a ! -e "$dropin" -a ! -e "$b
 assert "which runs again" owed_active
 assert "and is enabled" owed_enabled
 
+# ------------------------------------------------------------ 1:1 owe CLI parity & reversible shim
+shim=$HOME/.local/bin/owe
+"$AMBIENT" owe-takeover on
+assert "owe-takeover installs reversible ~/.local/bin/owe shim" test -x "$shim"
+assert "shim is tagged with omarchy-ambient-owe-shim" grep -qF "# omarchy-ambient-owe-shim" "$shim"
+assert "owe status via shim returns JSON with takeover=true" \
+  bash -c "'$shim' status | jq -e '.takeover == true and .active == false' >/dev/null"
+assert "omarchy-ambient status --json matches" \
+  bash -c "'$AMBIENT' status --json | jq -e '.takeover == true' >/dev/null"
+assert "owe config via shim returns JSON" \
+  bash -c "'$shim' config | jq -e '.takeover == true and .battery != \"\"' >/dev/null"
+assert "owe render-status via shim returns idle JSON" \
+  bash -c "'$shim' render-status | jq -e '.status == \"idle\"' >/dev/null"
+assert "owe warm & intro-prepare succeed cleanly" bash -c "'$shim' warm && '$shim' intro-prepare /nonexistent"
+assert "owe --version reports omarchy-ambient 1:1 compat" bash -c "'$shim' --version | grep -q 'owe-compat 1:1'"
+assert "owe current prints current background basename" bash -c "[[ \$('$shim' current) == *.png || \$('$shim' current) == *.mp4 || \$('$shim' current) == none ]]"
+assert "preview video exits 3 on <=2.5 GiB RAM (mini low-RAM gate)" \
+  bash -c "OMARCHY_AMBIENT_TEST_MEM_TOTAL_KB=1887436 '$AMBIENT' preview video eDP-1 0,0,768,475 28 '$theme/clip.mp4' >/dev/null 2>&1; [[ \$? -eq 3 ]]"
+"$AMBIENT" owe-takeover off
+assert "owe-takeover off removes reversible ~/.local/bin/owe shim" test ! -e "$shim"
+
+# User-owned ~/.local/bin/owe without tag is NEVER overwritten or removed
+mkdir -p "$(dirname "$shim")"
+printf '#!/bin/bash\necho user-owe\n' >"$shim"
+chmod 755 "$shim"
+"$AMBIENT" owe-takeover on
+assert "user-owned ~/.local/bin/owe is preserved on takeover" grep -qF "user-owe" "$shim"
+"$AMBIENT" owe-takeover off
+assert "user-owned ~/.local/bin/owe is preserved on restore" test -f "$shim"
+rm -f "$shim"
+
 finish_tests

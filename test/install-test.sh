@@ -59,7 +59,8 @@ assert_eq "the old name is an alias" "$(readlink "$HOME/.local/bin/omarchy-ambie
 assert_eq "it waits for the shell to know the plugin" "$(cat "$scratch/tries")" 3
 assert "no per-scene battery setting is written" test ! -e "$XDG_CONFIG_HOME/omarchy/ambient/demo.conf"
 assert "Super+Ctrl+Space is bound" grep -q 'o.bind("SUPER + CTRL + SPACE"' "$shortcut"
-assert "to the selector" grep -q 'omarchy-ambient-background-select" current' "$shortcut"
+assert "to the selector" grep -q 'avillagran.ambient-selector toggleBackgrounds' "$shortcut"
+assert "Super+Shift+Ctrl+Space is bound to themes" grep -q 'avillagran.ambient-selector toggleThemes' "$shortcut"
 assert_eq "hyprland.lua loads it once" "$(grep -c 'require("hypr.ambient-background-selector")' "$hyprland_lua")" 1
 assert_eq "after the user's own lines" "$(sed -n 2p "$hyprland_lua")" 'require("hypr.bindings")'
 
