@@ -1408,6 +1408,11 @@ class Scene:
             except OSError:
                 pass
             self._hypr_sock = None
+        if self.occluded or getattr(self, '_view_hidden', False):
+            if self._query_ambient_socket() is None:
+                self._apply_ambient_state({'cursor_over_window': False, 'occluded': False, 'visible': 100.0})
+            else:
+                self._query_ambient_json(connect_on_ok=True)
         return False
 
     def _schedule_ambient_query(self):
@@ -1503,6 +1508,13 @@ class Scene:
 
     def _on_occluded_hide_timeout(self):
         self._occluded_hide_timer = 0
+        # Drain any queued socket2 events (e.g. ambient>><out>,visible buffered
+        # before SIGCONT) so view.hide() never misfires on an already-visible desktop.
+        if self._hypr_sock is not None:
+            try:
+                self._on_hypr_event(self._hypr_sock.fileno(), GLib.IO_IN)
+            except OSError:
+                pass
         if self.occluded and not self.preview and not getattr(self, '_view_hidden', False):
             self._view_hidden = True
             if getattr(self, 'window', None) is not None and hasattr(self.window, 'set_app_paintable'):

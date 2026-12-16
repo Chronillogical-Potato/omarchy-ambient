@@ -207,13 +207,25 @@ unbind_shortcut() {
 # again; "enabled" enables it as well. No marker: owed is left as it is.
 owe_handback() {
   local marker=$HOME/.local/state/omarchy/ambient-replaced-owe units=$config/systemd/user prior= replaced=false
+  local login_intro_marker=$HOME/.local/state/omarchy/ambient-login-intro.session-id
   local dropin=$config/systemd/user/owed.service.d/50-omarchy-ambient.conf
   local run=${XDG_RUNTIME_DIR:-/run/user/$UID}/omarchy-ambient
-  rm -f "$run/owe-replacing" "$run/owe-handoff" "$run/owe-stopped" "$run/bg-expect"
-  [[ -e $marker || -e $dropin || -e $units/omarchy-ambient-bg.path || -e $units/omarchy-ambient-bg.service ]] || return 0
+  if [[ -f $run/intro.pid ]]; then
+    local intro_pid=
+    read -r intro_pid 2>/dev/null <"$run/intro.pid" || true
+    rm -f "$run/intro.pid"
+    if [[ $intro_pid == unit ]]; then
+      systemctl --user stop omarchy-ambient-intro.service >/dev/null 2>&1 || true
+    elif [[ $intro_pid =~ ^[0-9]+$ ]]; then
+      kill -TERM "$intro_pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$run/owe-replacing" "$run/owe-handoff" "$run/owe-stopped" "$run/bg-expect" "$run/hotswap-expect" "$run/bg-link-sig"
+  [[ -e $marker || -e $dropin || -e $units/omarchy-ambient-bg.path || -e $units/omarchy-ambient-bg.service || -e $units/omarchy-ambient-restore.service || -e $login_intro_marker ]] || return 0
   systemctl --user disable --now omarchy-ambient-bg.path >/dev/null 2>&1 || true
-  systemctl --user stop omarchy-ambient-bg.service >/dev/null 2>&1 || true
-  rm -f "$dropin" "$units/omarchy-ambient-bg.path" "$units/omarchy-ambient-bg.service"
+  systemctl --user stop omarchy-ambient-bg.service omarchy-ambient-intro.service >/dev/null 2>&1 || true
+  systemctl --user disable omarchy-ambient-restore.service >/dev/null 2>&1 || true
+  rm -f "$dropin" "$units/omarchy-ambient-bg.path" "$units/omarchy-ambient-bg.service" "$units/omarchy-ambient-restore.service" "$login_intro_marker"
   rmdir "${dropin%/*}" 2>/dev/null || true
   if [[ -f $marker ]]; then
     replaced=true

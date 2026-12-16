@@ -3769,6 +3769,7 @@ static const char* media_swap(App* app, const char* path, const char* play, bool
     om_vd_loop_init(&app->lclock);
     const char* err = media_open(app, NULL);
     if (!err) err = maybe_downscale(app);
+    if (!err && !app->hw_dev && !open_hw_device(app)) err = "no usable VAAPI render node";
     bool nv12_dmabuf_ok = fmt_advertised(app, DRMF_NV12) || (app->nv12_ext && app->yuv_create_immed);
     bool vpp_ok = fmt_advertised(app, DRMF_XRGB8888) && vpp_supported(app);
     if (!err) {

@@ -23,10 +23,11 @@ if command -v cc >/dev/null && [[ -f $ROOT/build/wlr-layer-shell-unstable-v1-cli
     "$ROOT/build/fractional-scale-v1.c" \
     "$ROOT/build/viewporter.c" \
     $(pkg-config --cflags --libs egl glesv2 wayland-client wayland-egl) \
-    -lm -Wl,--as-needed -o "$GL_BIN" >"$scratch/gl-cc.log" 2>&1
+    -lm -Wl,--as-needed -o "$scratch/omarchy-ambient-gl" >"$scratch/gl-cc.log" 2>&1
   cc_rc=$?
   [[ -s $scratch/gl-cc.log ]] && cat "$scratch/gl-cc.log" >&2
   assert "omarchy-ambient-gl compiles with 0 warnings and 0 errors" test $cc_rc -eq 0 -a ! -s "$scratch/gl-cc.log"
+  [[ -x $GL_BIN ]] || GL_BIN=$scratch/omarchy-ambient-gl
 fi
 
 assert "build/omarchy-ambient-gl binary is executable" test -x "$GL_BIN"

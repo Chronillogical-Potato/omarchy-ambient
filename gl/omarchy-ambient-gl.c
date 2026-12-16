@@ -303,10 +303,16 @@ typedef struct {
 } App;
 
 static volatile sig_atomic_t g_quit = 0;
+static volatile sig_atomic_t g_resumed = 0;
 
 static void on_signal(int sig) {
     (void)sig;
     g_quit = 1;
+}
+
+static void on_sigcont(int sig) {
+    (void)sig;
+    g_resumed = 1;
 }
 
 static double now_monotonic(void) {
@@ -1644,11 +1650,23 @@ static void hypr_drain_socket2(App* app) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             close(app->hypr_fd);
             app->hypr_fd = -1;
+            hypr_connect_socket2(app);
+            if (!hypr_refresh_ambient(app)) {
+                app->hypr_plugin_active = false;
+                app->occluded = false;
+                app->need_redraw = true;
+            }
             break;
         }
         if (n == 0) {
             close(app->hypr_fd);
             app->hypr_fd = -1;
+            hypr_connect_socket2(app);
+            if (!hypr_refresh_ambient(app)) {
+                app->hypr_plugin_active = false;
+                app->occluded = false;
+                app->need_redraw = true;
+            }
             break;
         }
         app->hypr_buf_len += (size_t)n;
@@ -3105,6 +3123,8 @@ int main(int argc, char** argv) {
     sa.sa_handler = on_signal;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    sa.sa_handler = on_sigcont;
+    sigaction(SIGCONT, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     probe_power_supplies(app.power_supplies_path, &app.has_charger, &app.on_battery);
@@ -3244,6 +3264,17 @@ int main(int argc, char** argv) {
     bool gov_was_active = false;
 
     while (!g_quit && !app.closed) {
+        if (g_resumed) {
+            g_resumed = 0;
+            if (!app.is_preview && !app.is_screensaver && app.hypr_sock_path[0]) {
+                if (app.hypr_fd < 0) hypr_connect_socket2(&app);
+                if (!hypr_refresh_ambient(&app)) {
+                    app.hypr_plugin_active = false;
+                    app.occluded = false;
+                    app.need_redraw = true;
+                }
+            }
+        }
         double now = now_monotonic();
 
         if (app.has_charger && (now - app.last_battery_check) >= 5.0) {

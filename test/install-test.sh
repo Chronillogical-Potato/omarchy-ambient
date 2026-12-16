@@ -249,7 +249,8 @@ assert "and says where" grep -qF "Saved demo in $saved/demo.2" <<<"$output"
 marker=$HOME/.local/state/omarchy/ambient-replaced-owe
 dropin=$XDG_CONFIG_HOME/systemd/user/owed.service.d/50-omarchy-ambient.conf
 bg_path=$XDG_CONFIG_HOME/systemd/user/omarchy-ambient-bg.path
-handed_back() { [[ ! -e $marker && ! -e $dropin && ! -e $bg_path ]] && owed_active && owed_enabled; }
+restore_svc=$XDG_CONFIG_HOME/systemd/user/omarchy-ambient-restore.service
+handed_back() { [[ ! -e $marker && ! -e $dropin && ! -e $bg_path && ! -e $restore_svc ]] && owed_active && owed_enabled; }
 # Taking over needs a video engine that runs; the bundle here may have none.
 stub video-engine 'exit 0'
 export OMARCHY_AMBIENT_VIDEO_BIN=$scratch/stubs/video-engine

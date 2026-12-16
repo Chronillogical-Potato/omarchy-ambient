@@ -1672,9 +1672,10 @@ set_background_media() {
     wait "$intro_pid" 2>/dev/null || true
     local cur_intro=
     read -r cur_intro 2>/dev/null <"$INTRO_PID_FILE" || true
-    [[ $cur_intro == "$intro_pid" ]] && rm -f "$INTRO_PID_FILE"
-    # If another switch preempted this intro, do not start its stale loop.
-    [[ -n $cur_intro && $cur_intro != "$intro_pid" ]] && return 0
+    # If another switch or owe_restore stopped/preempted this intro (removing
+    # or replacing intro.pid), do not start its stale loop.
+    [[ $cur_intro == "$intro_pid" ]] || return 0
+    rm -f "$INTRO_PID_FILE"
     $want_loop || return 0
   fi
 
@@ -1964,7 +1965,7 @@ owe_restore() {
   local prior= changed=false
   # An intro still playing (its own unit, or a child) would draw over owed.
   stop_active_intro
-  rm -f "$OWE_REPLACING" "$BG_EXPECT_FILE" "$HOTSWAP_EXPECT_FILE"
+  rm -f "$OWE_REPLACING" "$BG_EXPECT_FILE" "$HOTSWAP_EXPECT_FILE" "$BG_LINK_SIG"
   if [[ -e $BG_WATCH_PATH || -e $BG_WATCH_SERVICE || -e $BG_RESTORE_SERVICE ]]; then
     systemctl --user disable --now "${BG_WATCH_PATH##*/}" >/dev/null 2>&1
     systemctl --user stop "${BG_WATCH_SERVICE##*/}" >/dev/null 2>&1

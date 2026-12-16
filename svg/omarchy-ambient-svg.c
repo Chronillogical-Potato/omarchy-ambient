@@ -3275,6 +3275,7 @@ int main(int argc, char** argv) {
         upload_still_from_memfd(&app, still_memfd);
         close(still_memfd);
     }
+    if (!app.still_tex && !app.egl_has_alpha) app.fading_in = false;
 #ifdef __GLIBC__
     malloc_trim(0);
 #endif
