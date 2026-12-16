@@ -65,6 +65,8 @@ BLOCKLIST_CONF=$CONFIG_DIR/blocklist
 ALWAYS_ANIMATE_FILE=$RUN_DIR/always-animate
 # Control Unix socket exposed by omarchy-ambient-video for snapshots & fades.
 VIDEO_SOCK=$RUN_DIR/video.sock
+# PID of an in-flight one-shot theme intro, so a newer switch preempts it cleanly.
+INTRO_PID_FILE=$RUN_DIR/intro.pid
 # While Ambient is enabled it replaces OWE (owed.service) for good: the marker
 # holds what owed was before (enabled or active), a drop-in keeps systemd from
 # starting owed while the marker exists, and a path unit routes video
@@ -76,6 +78,7 @@ OWE_TAKEOVER_MARKER=$STATE_DIR/ambient-replaced-owe
 OWE_DROPIN=$SYSTEMD_USER_DIR/$OWE_SERVICE.d/50-omarchy-ambient.conf
 BG_WATCH_PATH=$SYSTEMD_USER_DIR/omarchy-ambient-bg.path
 BG_WATCH_SERVICE=$SYSTEMD_USER_DIR/omarchy-ambient-bg.service
+BG_RESTORE_SERVICE=$SYSTEMD_USER_DIR/omarchy-ambient-restore.service
 # The background link Ambient is about to write itself (under a theme loop or
 # intro), so _on-bg-change lets that one write go by. Read once, then gone.
 BG_EXPECT_FILE=$RUN_DIR/bg-expect
@@ -298,22 +301,28 @@ capture_outgoing_still() {
 }
 
 find_theme_intro() {
-  local still=$1 dir base stem intro
+  local still=$1 dir base stem ext intro
   [[ ! -f $STATE_DIR/toggles/background-intros-off ]] || return 1
   dir=${still%/*}
   base=${still##*/}
   stem=${base%.*}
-  intro=$dir/intros/$stem.mp4
-  [[ -r $intro ]] && echo "$intro"
+  for ext in mp4 m4v mov webm mkv avi; do
+    intro=$dir/intros/$stem.$ext
+    [[ -r $intro ]] && { echo "$intro"; return 0; }
+  done
+  return 1
 }
 
 find_theme_loop() {
-  local still=$1 dir base stem loop
+  local still=$1 dir base stem ext loop
   dir=${still%/*}
   base=${still##*/}
   stem=${base%.*}
-  loop=$dir/loops/$stem.mp4
-  [[ -r $loop ]] && echo "$loop"
+  for ext in mp4 m4v mov webm mkv avi; do
+    loop=$dir/loops/$stem.$ext
+    [[ -r $loop ]] && { echo "$loop"; return 0; }
+  done
+  return 1
 }
 
 hypr_animations_enabled() {
@@ -641,6 +650,8 @@ if [[ -n ${OMARCHY_AMBIENT_HYPRLAND_PLUGIN:-} ]]; then
   HYPRLAND_PLUGIN=$OMARCHY_AMBIENT_HYPRLAND_PLUGIN
 elif [[ -r /usr/lib/omarchy-hyprland-ambient/ambient.so ]]; then
   HYPRLAND_PLUGIN=/usr/lib/omarchy-hyprland-ambient/ambient.so
+elif [[ -r /usr/local/lib/omarchy-hyprland-ambient/ambient.so ]]; then
+  HYPRLAND_PLUGIN=/usr/local/lib/omarchy-hyprland-ambient/ambient.so
 else
   HYPRLAND_PLUGIN=${XDG_DATA_HOME:-$HOME/.local/share}/../lib/omarchy-hyprland-ambient/ambient.so
   [[ -r $HYPRLAND_PLUGIN ]] || HYPRLAND_PLUGIN=$HOME/.local/lib/omarchy-hyprland-ambient/ambient.so
@@ -1003,8 +1014,8 @@ evaluate() {
     done
   fi
 
-  [[ $pause == stop || $placement == screensaver ]] || return
   [[ $placement == screensaver ]] || power_note
+  [[ $pause == stop || $placement == screensaver ]] || return
   if [[ ${compositor:-false} == true ]] && ((SECONDS - last_ambient_sync >= ambient_resync)); then
     sync_ambient_state || true
   fi
@@ -1238,7 +1249,9 @@ supervise() {
           ;;
         sleep\>\>false)
           sleeping=false
+          evaluate
           [[ $id == video ]] && video_ipc '{"cmd":"resume"}' >/dev/null 2>&1 || true
+          continue
           ;;
         screensaver\>\>screensaver | tick) ;;
         *)
@@ -1306,9 +1319,16 @@ unit_self_command() {
   fi
 }
 
+stop_active_intro() {
+  local pid
+  read -r pid 2>/dev/null <"$INTRO_PID_FILE" || return 0
+  rm -f "$INTRO_PID_FILE"
+  [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null || true
+}
+
 start_unit() {
-  local id=$1 choice=$2 from_still= rc=0
-  from_still=$(capture_outgoing_still 2>/dev/null || true)
+  local id=$1 choice=$2 from_still=${3:-} rc=0
+  [[ -n $from_still ]] || from_still=$(capture_outgoing_still 2>/dev/null || true)
   # A supervisor that stopped owed for its session leaves it stopped for this one.
   if systemctl --user -q is-active "$UNIT" 2>/dev/null; then
     mkdir -p "$RUN_DIR"
@@ -1347,9 +1367,10 @@ theme_bg_set() {
 # Sets a video, GIF, theme loop, theme intro, or still wallpaper with smooth
 # video <-> background <-> ambient crossfades.
 set_background_media() {
-  local target=$1 vbin prev intro loop
+  local target=$1 vbin prev intro loop bat_mode
   [[ -r $target ]] || fail "Background file not found: $target"
   target=$(realpath "$target" 2>/dev/null || echo "$target")
+  stop_active_intro
   vbin=$(video_play_bin 2>/dev/null || true)
   # The engine vdirect execs for a file it cannot play.
   local mpv_bin
@@ -1358,6 +1379,7 @@ set_background_media() {
 
   if is_video_path "$target"; then
     if [[ -x $vbin ]]; then
+      load_hyprland_plugin >/dev/null 2>&1 || true
       save_background video "$target"
       start_unit video "$target"
       return 0
@@ -1372,13 +1394,16 @@ set_background_media() {
   prev=$(capture_outgoing_still 2>/dev/null || true)
   intro=$(find_theme_intro "$target" 2>/dev/null || true)
   loop=$(find_theme_loop "$target" 2>/dev/null || true)
+  bat_mode=$(battery_choice 2>/dev/null || echo 20fps)
   local want_loop=false
-  if [[ -n $loop && -x $vbin ]] && ! on_battery && hypr_animations_enabled; then
+  if [[ -n $loop && -x $vbin ]] && hypr_animations_enabled &&
+     { ! on_battery || [[ $bat_mode == full || $bat_mode == 20fps ]]; }; then
     want_loop=true
   fi
 
   if [[ -n $intro && -x $vbin ]]; then
     # One-shot intro clip fading from outgoing frame into the new still (0 MiB after EOF).
+    load_hyprland_plugin >/dev/null 2>&1 || true
     $want_loop || clear_background
     local intro_args=(--once --mute)
     if ! $want_loop; then
@@ -1388,17 +1413,25 @@ set_background_media() {
     [[ -n $prev && -r $prev ]] && intro_args+=(--from-still "$prev" --fade-ms 250)
     "$vbin" "${intro_args[@]}" "$intro" </dev/null >/dev/null 2>&1 &
     local intro_pid=$!
+    mkdir -p "$RUN_DIR"
+    printf '%s\n' "$intro_pid" >"$INTRO_PID_FILE"
     sleep 0.15
     systemctl --user stop "$UNIT" 2>/dev/null || true
     theme_bg_set "$target" >/dev/null 2>&1 || true
     wait "$intro_pid" 2>/dev/null || true
+    local cur_intro=
+    read -r cur_intro 2>/dev/null <"$INTRO_PID_FILE" || true
+    [[ $cur_intro == "$intro_pid" ]] && rm -f "$INTRO_PID_FILE"
+    # If another switch preempted this intro, do not start its stale loop.
+    [[ -n $cur_intro && $cur_intro != "$intro_pid" ]] && return 0
     $want_loop || return 0
   fi
 
   if $want_loop; then
+    load_hyprland_plugin >/dev/null 2>&1 || true
     theme_bg_set "$target" >/dev/null 2>&1 || true
     save_background video "$loop"
-    start_unit video "$loop"
+    start_unit video "$loop" "$prev"
     return 0
   fi
 
@@ -1531,6 +1564,30 @@ ExecStart=$exec
 EOF
 }
 
+bg_restore_service_content() {
+  local exec
+  if exec=$(unit_safe_self); then
+    exec="$exec restore"
+  else
+    exec="/bin/sh -c 'exec omarchy-ambient restore'"
+  fi
+  cat <<EOF
+[Unit]
+Description=omarchy-ambient: restore saved live background on login
+After=graphical-session.target
+PartOf=graphical-session.target
+# Managed by omarchy-ambient; removed automatically on disable/uninstall.
+
+[Service]
+Type=oneshot
+ExecCondition=$(owe_present_condition)
+ExecStart=$exec
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+}
+
 # A runnable video engine: without one, video backgrounds are OWE's alone.
 video_engine_present() {
   video_bin >/dev/null 2>&1 || video_direct_bin >/dev/null 2>&1
@@ -1570,8 +1627,10 @@ owe_takeover() {
   write_if_changed "$OWE_DROPIN" "$(owe_dropin_content)" && changed=true
   write_if_changed "$BG_WATCH_PATH" "$(bg_watch_path_content)" && changed=true
   write_if_changed "$BG_WATCH_SERVICE" "$(bg_watch_service_content)" && changed=true
+  write_if_changed "$BG_RESTORE_SERVICE" "$(bg_restore_service_content)" && changed=true
   $changed && systemctl --user daemon-reload >/dev/null 2>&1
   systemctl --user enable --now "${BG_WATCH_PATH##*/}" >/dev/null 2>&1
+  systemctl --user enable "${BG_RESTORE_SERVICE##*/}" >/dev/null 2>&1
   if owe_is_active; then
     systemctl --user stop "$OWE_SERVICE" >/dev/null 2>&1
   fi
@@ -1586,10 +1645,11 @@ owe_takeover() {
 owe_restore() {
   local prior= changed=false
   rm -f "$OWE_REPLACING" "$BG_EXPECT_FILE"
-  if [[ -e $BG_WATCH_PATH || -e $BG_WATCH_SERVICE ]]; then
+  if [[ -e $BG_WATCH_PATH || -e $BG_WATCH_SERVICE || -e $BG_RESTORE_SERVICE ]]; then
     systemctl --user disable --now "${BG_WATCH_PATH##*/}" >/dev/null 2>&1
     systemctl --user stop "${BG_WATCH_SERVICE##*/}" >/dev/null 2>&1
-    rm -f "$BG_WATCH_PATH" "$BG_WATCH_SERVICE"
+    systemctl --user disable "${BG_RESTORE_SERVICE##*/}" >/dev/null 2>&1
+    rm -f "$BG_WATCH_PATH" "$BG_WATCH_SERVICE" "$BG_RESTORE_SERVICE"
     changed=true
   fi
   if [[ -e $OWE_DROPIN ]]; then
@@ -2246,7 +2306,7 @@ selector_disable() {
   return 0
 }
 
-usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background <file> | stop | restore | enable | disable | owe-takeover [on|off|status] | status [--verbose] | run <source> [choice] | always-animate [on|off|status] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
+usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background <file> | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | status [--verbose] | run <source> [choice] | always-animate [on|off|status] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
 
 case $1 in
   list)
@@ -2275,10 +2335,25 @@ case $1 in
     supervise "$2" "$choice"
     ;;
   stop)
+    stop_active_intro
     clear_background
     # A plain stop is no hand-over: the supervisor starts owed again.
     rm -f "$OWE_REPLACING" "$BG_LINK_SIG"
     systemctl --user stop "$UNIT" 2>/dev/null
+    ;;
+  pause)
+    if [[ -S $VIDEO_SOCK ]]; then
+      video_ipc '{"cmd":"pause"}' >/dev/null 2>&1 || fail "could not pause video background"
+    elif systemctl --user -q is-active "$UNIT"; then
+      systemctl --user kill -s STOP "$UNIT" 2>/dev/null || true
+    fi
+    ;;
+  resume)
+    if [[ -S $VIDEO_SOCK ]]; then
+      video_ipc '{"cmd":"resume"}' >/dev/null 2>&1 || fail "could not resume video background"
+    elif systemctl --user -q is-active "$UNIT"; then
+      systemctl --user kill -s CONT "$UNIT" 2>/dev/null || true
+    fi
     ;;
   status)
     if [[ ${2:-} == --verbose ]]; then

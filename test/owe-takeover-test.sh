@@ -407,12 +407,14 @@ assert "until Ambient hands it back" owed_active
 stub omarchy 'exit 1'
 export OMARCHY_PATH=$scratch/no-omarchy
 owed_systemd both
+restore_svc=$XDG_CONFIG_HOME/systemd/user/omarchy-ambient-restore.service
 "$AMBIENT" install >"$scratch/out" 2>&1
-assert "install replaces OWE" test -f "$marker" -a -f "$dropin" -a -f "$bg_path"
+assert "install replaces OWE" test -f "$marker" -a -f "$dropin" -a -f "$bg_path" -a -f "$restore_svc"
+assert "restore service restores saved background on graphical-session" grep -q "ExecStart=.* restore" "$restore_svc"
 assert "and says so" grep -q '^owe: replaced by omarchy-ambient' "$scratch/out"
 assert_eq "installed still prints only the menu and idle state" "$("$AMBIENT" installed)" "menu=yes idle=no"
 "$AMBIENT" remove >/dev/null 2>&1
-assert "remove hands OWE back" test ! -e "$marker" -a ! -e "$dropin" -a ! -e "$bg_path"
+assert "remove hands OWE back" test ! -e "$marker" -a ! -e "$dropin" -a ! -e "$bg_path" -a ! -e "$restore_svc"
 assert "which runs again" owed_active
 assert "and is enabled" owed_enabled
 
