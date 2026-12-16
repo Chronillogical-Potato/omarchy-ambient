@@ -195,7 +195,7 @@ static inline int om_vd_slim_pool_size(bool is_h264, int level_idc, int coded_w,
 
 // ------------------------------------------------------------------ Decode pool by codec
 
-enum { OM_VD_CODEC_OTHER = 0, OM_VD_CODEC_H264 = 1, OM_VD_CODEC_HEVC = 2, OM_VD_CODEC_VP9 = 3 };
+enum { OM_VD_CODEC_OTHER = 0, OM_VD_CODEC_H264 = 1, OM_VD_CODEC_HEVC = 2, OM_VD_CODEC_VP9 = 3, OM_VD_CODEC_AV1 = 4 };
 
 // MaxDpbSize of HEVC A.4.2 for a general_level_idc (30 x the level) and a
 // picture of w x h luma samples.
@@ -255,6 +255,7 @@ static inline int om_vd_pool_size(int codec, int level_idc, int refs, int reorde
             break;
         }
         case OM_VD_CODEC_VP9: dpb = 8; break;  // VP9 keeps eight reference slots
+        case OM_VD_CODEC_AV1: dpb = 8; break;  // AV1: NUM_REF_FRAMES is eight as well
         default: return 0;
     }
     if (dpb <= 0) return 0;
@@ -324,6 +325,202 @@ static inline bool om_vd_should_downscale(bool low_ram, bool allow_4k, bool once
     int64_t num = once ? 5 : 3;
     if (vid_px * 2 <= out_px * num) return false;
     return om_vd_downscale_size(vid_w, vid_h, out_w, out_h, dst_w, dst_h);
+}
+
+// Size of the VideoProc (BGRX) surfaces: the cover-preserving size of the
+// largest output when that is smaller than the video, else the video's own.
+// VideoProc then scales in the same pass that converts, for free, and a 4K
+// clip on a 1080p output keeps three 1080p BGRX surfaces (~24 MiB) instead
+// of three 4K ones (~95 MiB).
+static inline void om_vd_vpp_target_size(int vid_w, int vid_h, int out_w, int out_h, int* dst_w, int* dst_h) {
+    int tw = vid_w, th = vid_h;
+    int sw = 0, sh = 0;
+    if (om_vd_downscale_size(vid_w, vid_h, out_w, out_h, &sw, &sh)) {
+        tw = sw;
+        th = sh;
+    }
+    if (dst_w) *dst_w = tw;
+    if (dst_h) *dst_h = th;
+}
+
+// The visible picture of a decoded hardware frame. libavcodec applies only
+// the right/bottom crop to hwaccel frames (width/height shrink), and leaves
+// crop_left/crop_top for the caller: the visible size is what remains past
+// that origin.
+static inline OmVdRect om_vd_visible_rect(int width, int height, size_t crop_left, size_t crop_top) {
+    double l = (double)crop_left, t = (double)crop_top;
+    double w = (double)width - l, h = (double)height - t;
+    if (w < 1.0 || h < 1.0) return (OmVdRect){ 0, 0, (double)width, (double)height };
+    return (OmVdRect){ l, t, w, h };
+}
+
+// ------------------------------------------------------------------ DRM formats and modifiers
+
+#define OM_VD_FOURCC(a, b, c, d) \
+    ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+#define DRMF_NV12 OM_VD_FOURCC('N', 'V', '1', '2')
+#define DRMF_P010 OM_VD_FOURCC('P', '0', '1', '0')
+#define DRMF_XRGB8888 OM_VD_FOURCC('X', 'R', '2', '4')
+#define DRMF_ARGB8888 OM_VD_FOURCC('A', 'R', '2', '4')
+#define DRMF_R8 OM_VD_FOURCC('R', '8', ' ', ' ')
+#define DRMF_GR88 OM_VD_FOURCC('G', 'R', '8', '8')
+#define DRMF_RG88 OM_VD_FOURCC('R', 'G', '8', '8')
+#define DRMF_R16 OM_VD_FOURCC('R', '1', '6', ' ')
+#define DRMF_GR1616 OM_VD_FOURCC('G', 'R', '3', '2')
+#define DRMF_RG1616 OM_VD_FOURCC('R', 'G', '3', '2')
+// VA fourccs and i965's mislabelled BGRX export (BX24/BA24 for [B,G,R,X] memory).
+#define OM_VD_VA_BGRX OM_VD_FOURCC('B', 'G', 'R', 'X')
+#define OM_VD_VA_BGRA OM_VD_FOURCC('B', 'G', 'R', 'A')
+#define DRMF_BGRX8888 OM_VD_FOURCC('B', 'X', '2', '4')
+#define DRMF_BGRA8888 OM_VD_FOURCC('B', 'A', '2', '4')
+#define DRM_MOD_INVALID 0x00ffffffffffffffULL
+#define DRM_MOD_LINEAR 0ULL
+
+// The format of a one-layer (composed) export, as a wl_buffer takes it: VA
+// names mapped to DRM ones, an unnamed layer taken as what the caller created
+// (fallback, 0 for no guess), and alpha dropped (a video never blends with
+// what is under it). 0: not usable.
+static inline uint32_t om_vd_single_layer_fmt(uint32_t fmt, uint32_t fallback) {
+    if (fmt == OM_VD_VA_BGRX || fmt == OM_VD_VA_BGRA) fmt = DRMF_XRGB8888;
+    else if (fallback == DRMF_XRGB8888 && (fmt == DRMF_BGRX8888 || fmt == DRMF_BGRA8888)) fmt = DRMF_XRGB8888;
+    else if (fmt == 0) fmt = fallback;
+    if (fmt == DRMF_ARGB8888) fmt = DRMF_XRGB8888;
+    return fmt;
+}
+
+// The format two separate layers (luma + interleaved chroma) make together:
+// R8 + GR88 is NV12, R16 + GR1616 is P010 (10-bit HEVC/VP9/AV1). 0: none.
+static inline uint32_t om_vd_two_layer_fmt(uint32_t luma, uint32_t chroma) {
+    if (luma == DRMF_R8 && (chroma == DRMF_GR88 || chroma == DRMF_RG88)) return DRMF_NV12;
+    if (luma == DRMF_R16 && (chroma == DRMF_GR1616 || chroma == DRMF_RG1616)) return DRMF_P010;
+    return 0;
+}
+
+typedef struct {
+    uint32_t fmt;
+    uint64_t mod;
+} OmVdFmod;
+
+// The exact (format, modifier) pair is in the compositor's linux-dmabuf list.
+static inline bool om_vd_fmod_listed(const OmVdFmod* list, int n, uint32_t fmt, uint64_t mod) {
+    for (int i = 0; i < n; i++)
+        if (list[i].fmt == fmt && list[i].mod == mod) return true;
+    return false;
+}
+
+static inline bool om_vd_fmt_listed(const OmVdFmod* list, int n, uint32_t fmt) {
+    for (int i = 0; i < n; i++)
+        if (list[i].fmt == fmt) return true;
+    return false;
+}
+
+// The modifiers worth a create() round trip for a surface exported with
+// surface_mod: that one only when the compositor lists it for the format and
+// has not refused it, then the implicit one (DRM_FORMAT_MOD_INVALID). Returns
+// how many it put in tries[2].
+static inline int om_vd_mod_tries(const OmVdFmod* list, int n, uint32_t fmt, uint64_t surface_mod,
+                                  bool surface_refused, uint64_t tries[2]) {
+    int k = 0;
+    if (surface_mod != DRM_MOD_INVALID && !surface_refused && om_vd_fmod_listed(list, n, fmt, surface_mod))
+        tries[k++] = surface_mod;
+    tries[k++] = DRM_MOD_INVALID;
+    return k;
+}
+
+// A wl_buffer created without a round trip (create_immed): only for YUV the
+// Hyprland plugin samples and promises to import immediately. NV12 always;
+// P010 only when the compositor lists it or the plugin says it samples it,
+// because a create_immed it cannot import is a fatal protocol error.
+static inline bool om_vd_yuv_immed_ok(uint32_t fmt, bool nv12_ext, bool yuv_create_immed, bool p010_ok) {
+    if (!nv12_ext || !yuv_create_immed) return false;
+    return fmt == DRMF_NV12 || (fmt == DRMF_P010 && p010_ok);
+}
+
+// ------------------------------------------------------------------ VideoProc ring and retire ring
+
+// The free VideoProc slot used longest ago: not busy, not the buffer on
+// screen (is_current), oldest `since` (a never-used slot, since 0, first).
+// -1 when every slot is taken.
+static inline int om_vd_lru_free_slot(const bool* busy, const double* since, const bool* is_current, int n) {
+    int best = -1;
+    for (int i = 0; i < n; i++) {
+        if (busy[i] || (is_current && is_current[i])) continue;
+        if (best < 0 || since[i] < since[best]) best = i;
+    }
+    return best;
+}
+
+// Frames the compositor released but whose surfaces its GPU may still be
+// sampling: each stays for two more releases (FIFO), so two releases in one
+// dispatch both keep their one-frame grace. Push returns the frame that ages
+// out (to give back to the decoder) or NULL.
+#define OM_VD_RETIRE_SLOTS 2
+
+typedef struct {
+    void* f[OM_VD_RETIRE_SLOTS];
+    int n;
+} OmVdRetire;
+
+static inline void* om_vd_retire_push(OmVdRetire* r, void* frame) {
+    void* out = NULL;
+    if (!frame) return NULL;
+    if (r->n == OM_VD_RETIRE_SLOTS) {
+        out = r->f[0];
+        for (int i = 1; i < OM_VD_RETIRE_SLOTS; i++) r->f[i - 1] = r->f[i];
+        r->n--;
+    }
+    r->f[r->n++] = frame;
+    return out;
+}
+
+// Takes the oldest frame out (NULL when empty): for draining the ring.
+static inline void* om_vd_retire_pop(OmVdRetire* r) {
+    if (r->n <= 0) return NULL;
+    void* out = r->f[0];
+    for (int i = 1; i < r->n; i++) r->f[i - 1] = r->f[i];
+    r->f[--r->n] = NULL;
+    return out;
+}
+
+// ------------------------------------------------------------------ Inputs, fallback and policy
+
+// A GIF by its signature (GIF87a / GIF89a): played from a cached H.264 copy.
+static inline bool om_vd_is_gif_magic(const unsigned char* buf, size_t n) {
+    return n >= 6 && memcmp(buf, "GIF8", 4) == 0 && (buf[4] == '7' || buf[4] == '9') && buf[5] == 'a';
+}
+
+// The arguments omarchy-ambient-video gets: ours minus the options only this
+// engine knows, with the positional video at video_idx replaced by `replace`
+// (a cached display-sized or GIF-transcoded copy) when given. out has room
+// for argc + 1 entries; returns how many it filled before its NULL.
+static inline int om_vd_fallback_argv(int argc, char* const* argv, int video_idx, const char* replace, char* bin,
+                                      char** out) {
+    int n = 0;
+    out[n++] = bin;
+    for (int i = 1; i < argc; i++) {
+        const char* a = argv[i];
+        if (strcmp(a, "--backend") == 0) {
+            i++;
+            continue;
+        }
+        if (strcmp(a, "--no-fallback") == 0 || strcmp(a, "--loop") == 0 || strcmp(a, "--low-ram") == 0) continue;
+        out[n++] = (i == video_idx && replace && *replace) ? (char*)replace : argv[i];
+    }
+    out[n] = NULL;
+    return n;
+}
+
+// Loops of a container this small are replayed from demuxed packets kept in
+// memory after the first pass: no seek and no read per loop.
+#define OM_VD_PKT_CACHE_MAX (8u * 1024u * 1024u)
+
+static inline bool om_vd_pkt_cache_eligible(bool loop, int64_t file_size) {
+    return loop && file_size > 0 && file_size <= (int64_t)OM_VD_PKT_CACHE_MAX;
+}
+
+// One more packet of `add` bytes still fits the budget.
+static inline bool om_vd_pkt_cache_fits(size_t used, size_t add, size_t cap) {
+    return add <= cap && used <= cap - add;
 }
 
 // ------------------------------------------------------------------ wl_buffer cache
@@ -424,6 +621,13 @@ static inline int om_vd_choose_path(int req, bool nv12_ext, bool compositor_nv12
             if (vpp_ok) return OM_VD_PATH_VPP;
             return OM_VD_PATH_NONE;
     }
+}
+
+// Hyprland's NV12 sampling assumes BT.709 limited range (BT.601 below 720p):
+// a full-range or BT.2020 clip goes through VideoProc when it can, which
+// converts with the clip's own range and matrix. Only for --backend auto.
+static inline bool om_vd_prefer_vpp_for_color(int req, bool full_range, bool bt2020, bool vpp_ok) {
+    return req == OM_VD_REQ_AUTO && vpp_ok && (full_range || bt2020);
 }
 
 static inline const char* om_vd_path_name(int path) {

@@ -295,7 +295,10 @@ int main(void) {
     assert(om_vd_pool_size(OM_VD_CODEC_HEVC, 150, 4, 2, 1920, 1080, 4) == 11); // ...or what the stream holds
     assert(om_vd_pool_size(OM_VD_CODEC_VP9, 0, 0, 0, 1920, 1080, 4) == 13);    // VP9: eight reference slots
     assert(om_vd_pool_size(OM_VD_CODEC_VP9, 0, 0, 0, 1920, 1080, 1) == 10);
-    assert(om_vd_pool_size(OM_VD_CODEC_OTHER, 41, 4, 0, 1920, 1080, 4) == 0);  // AV1: library default
+    assert(om_vd_pool_size(OM_VD_CODEC_OTHER, 41, 4, 0, 1920, 1080, 4) == 0);  // unknown codec: library default
+    assert(om_vd_pool_size(OM_VD_CODEC_AV1, 0, 0, 0, 1920, 1080, 4) == 13);    // AV1: eight reference slots
+    assert(om_vd_pool_size(OM_VD_CODEC_AV1, 0, 0, 0, 3840, 2160, 1) == 10);
+    assert(om_vd_pool_size(OM_VD_CODEC_AV1, 0, 0, 0, 0, 0, 4) == 0);
     assert(om_vd_pool_size(OM_VD_CODEC_H264, 0, 0, 0, 1920, 1088, 4) == 0);    // nothing known
     assert(om_vd_pool_size(OM_VD_CODEC_H264, 41, 4, 0, 0, 0, 4) == 0);         // size not known yet
 
@@ -364,6 +367,132 @@ int main(void) {
     assert(!om_vd_caps_flag("no_nv12_ext=1", "nv12_ext"));
     assert(!om_vd_caps_flag("unknown request", "nv12_ext"));
     assert(!om_vd_caps_flag(NULL, "nv12_ext"));
+    assert(om_vd_caps_flag("nv12_ext=1 p010_ext=1", "p010_ext") && !om_vd_caps_flag("nv12_ext=1", "p010_ext"));
+
+    // VideoProc ring at the largest output's cover size: 4K on 1080p converts
+    // (and scales) into 1080p surfaces; a video smaller than the output keeps its size.
+    om_vd_vpp_target_size(3840, 2160, 1920, 1080, &dw, &dh);
+    assert(dw == 1920 && dh == 1080);
+    om_vd_vpp_target_size(3840, 2720, 1920, 1080, &dw, &dh);
+    assert(dw == 1920 && dh == 1360);  // cover: the wider axis keeps 1:1
+    om_vd_vpp_target_size(1280, 720, 1920, 1080, &dw, &dh);
+    assert(dw == 1280 && dh == 720);
+    om_vd_vpp_target_size(1920, 1080, 1920, 1080, &dw, &dh);
+    assert(dw == 1920 && dh == 1080);
+    om_vd_vpp_target_size(3840, 2160, 0, 0, &dw, &dh);  // outputs not known yet: the video's own
+    assert(dw == 3840 && dh == 2160);
+
+    // Visible rectangle of a hwaccel frame: only right/bottom crops are applied by libavcodec.
+    OmVdRect vr = om_vd_visible_rect(1920, 1080, 0, 0);
+    assert(near(vr.x, 0) && near(vr.y, 0) && near(vr.w, 1920) && near(vr.h, 1080));
+    vr = om_vd_visible_rect(1920, 1088, 0, 8);
+    assert(near(vr.y, 8) && near(vr.w, 1920) && near(vr.h, 1080));
+    vr = om_vd_visible_rect(1928, 1080, 8, 0);
+    assert(near(vr.x, 8) && near(vr.w, 1920));
+    vr = om_vd_visible_rect(16, 16, 32, 0);  // a nonsensical crop: the whole frame
+    assert(near(vr.x, 0) && near(vr.w, 16));
+
+    // Export layouts: composed and separate NV12, P010 (10-bit), BGRX by VA name.
+    assert(om_vd_two_layer_fmt(DRMF_R8, DRMF_GR88) == DRMF_NV12);
+    assert(om_vd_two_layer_fmt(DRMF_R8, DRMF_RG88) == DRMF_NV12);
+    assert(om_vd_two_layer_fmt(DRMF_R16, DRMF_GR1616) == DRMF_P010);
+    assert(om_vd_two_layer_fmt(DRMF_R16, DRMF_RG1616) == DRMF_P010);
+    assert(om_vd_two_layer_fmt(DRMF_R8, DRMF_GR1616) == 0);
+    assert(om_vd_two_layer_fmt(DRMF_R16, DRMF_GR88) == 0);
+    assert(om_vd_single_layer_fmt(DRMF_P010, 0) == DRMF_P010);
+    assert(om_vd_single_layer_fmt(DRMF_NV12, 0) == DRMF_NV12);
+    assert(om_vd_single_layer_fmt(OM_VD_VA_BGRX, 0) == DRMF_XRGB8888);
+    assert(om_vd_single_layer_fmt(OM_VD_VA_BGRA, 0) == DRMF_XRGB8888);
+    assert(om_vd_single_layer_fmt(DRMF_BGRX8888, DRMF_XRGB8888) == DRMF_XRGB8888);
+    assert(om_vd_single_layer_fmt(DRMF_BGRA8888, DRMF_XRGB8888) == DRMF_XRGB8888);
+    assert(om_vd_single_layer_fmt(DRMF_BGRX8888, 0) == DRMF_BGRX8888);
+    assert(om_vd_single_layer_fmt(DRMF_ARGB8888, 0) == DRMF_XRGB8888);
+    assert(om_vd_single_layer_fmt(0, DRMF_XRGB8888) == DRMF_XRGB8888);
+    assert(om_vd_single_layer_fmt(0, 0) == 0);
+    assert(DRMF_P010 == 0x30313050u && DRMF_R16 == 0x20363152u && DRMF_GR1616 == 0x32335247u);
+
+    // Modifiers: a surface's own only when the compositor lists that exact pair.
+    const uint64_t y_tiled = 0x0100000000000002ULL;  // I915_FORMAT_MOD_Y_TILED
+    OmVdFmod fm[] = { { DRMF_XRGB8888, DRM_MOD_LINEAR }, { DRMF_XRGB8888, DRM_MOD_INVALID },
+                      { DRMF_NV12, y_tiled }, { DRMF_P010, DRM_MOD_LINEAR } };
+    int nfm = (int)(sizeof(fm) / sizeof(fm[0]));
+    assert(om_vd_fmod_listed(fm, nfm, DRMF_NV12, y_tiled));
+    assert(!om_vd_fmod_listed(fm, nfm, DRMF_XRGB8888, y_tiled));  // Gen7 i965 BGRX: Y-tiled not listed
+    assert(om_vd_fmt_listed(fm, nfm, DRMF_XRGB8888) && !om_vd_fmt_listed(fm, nfm, DRMF_R8));
+    uint64_t tries[2];
+    assert(om_vd_mod_tries(fm, nfm, DRMF_XRGB8888, y_tiled, false, tries) == 1 && tries[0] == DRM_MOD_INVALID);
+    assert(om_vd_mod_tries(fm, nfm, DRMF_XRGB8888, DRM_MOD_LINEAR, false, tries) == 2 &&
+           tries[0] == DRM_MOD_LINEAR && tries[1] == DRM_MOD_INVALID);
+    assert(om_vd_mod_tries(fm, nfm, DRMF_XRGB8888, DRM_MOD_LINEAR, true, tries) == 1);  // refused once: not again
+    assert(om_vd_mod_tries(fm, nfm, DRMF_NV12, y_tiled, false, tries) == 2 && tries[0] == y_tiled);
+    assert(om_vd_mod_tries(fm, nfm, DRMF_NV12, DRM_MOD_INVALID, false, tries) == 1);
+
+    // create_immed: NV12 with the plugin; P010 only when it is known to import.
+    assert(om_vd_yuv_immed_ok(DRMF_NV12, true, true, false));
+    assert(om_vd_yuv_immed_ok(DRMF_P010, true, true, true));
+    assert(!om_vd_yuv_immed_ok(DRMF_P010, true, true, false));
+    assert(!om_vd_yuv_immed_ok(DRMF_NV12, false, true, true) && !om_vd_yuv_immed_ok(DRMF_NV12, true, false, true));
+    assert(!om_vd_yuv_immed_ok(DRMF_XRGB8888, true, true, true));
+
+    // VideoProc slots: the free one used longest ago, never the one on screen.
+    bool busy[3] = { false, false, false }, curr[3] = { false, false, false };
+    double since[3] = { 0, 0, 0 };
+    assert(om_vd_lru_free_slot(busy, since, curr, 3) == 0);
+    since[0] = 5.0; since[1] = 3.0; since[2] = 4.0;
+    assert(om_vd_lru_free_slot(busy, since, curr, 3) == 1);
+    curr[1] = true;
+    assert(om_vd_lru_free_slot(busy, since, curr, 3) == 2);
+    busy[2] = true;
+    assert(om_vd_lru_free_slot(busy, since, curr, 3) == 0);
+    busy[0] = true;
+    assert(om_vd_lru_free_slot(busy, since, curr, 3) == -1);
+    assert(om_vd_lru_free_slot(busy, since, NULL, 3) == 1);
+
+    // Retire ring: two releases in one dispatch both keep their grace.
+    OmVdRetire rr = { { NULL, NULL }, 0 };
+    int r1 = 1, r2 = 2, r3 = 3;
+    assert(om_vd_retire_push(&rr, &r1) == NULL && rr.n == 1);
+    assert(om_vd_retire_push(&rr, &r2) == NULL && rr.n == 2);
+    assert(om_vd_retire_push(&rr, &r3) == &r1 && rr.n == 2);  // the oldest ages out, FIFO
+    assert(om_vd_retire_push(&rr, NULL) == NULL && rr.n == 2);
+    assert(om_vd_retire_pop(&rr) == &r2 && om_vd_retire_pop(&rr) == &r3 && om_vd_retire_pop(&rr) == NULL && rr.n == 0);
+
+    // GIFs by signature.
+    assert(om_vd_is_gif_magic((const unsigned char*)"GIF89a....", 10));
+    assert(om_vd_is_gif_magic((const unsigned char*)"GIF87a", 6));
+    assert(!om_vd_is_gif_magic((const unsigned char*)"GIF88a", 6));
+    assert(!om_vd_is_gif_magic((const unsigned char*)"GIF8", 4));
+    assert(!om_vd_is_gif_magic((const unsigned char*)"\x00\x00\x00\x18" "ftypmp42", 12));
+
+    // Fallback arguments: vdirect-only options go, a cached copy replaces the video.
+    char* av[] = { "vdirect", "--output", "DP-1", "--backend", "vpp", "--loop", "--low-ram", "--mute",
+                   "/v/4k.mp4", "--no-fallback", NULL };
+    char* outv[12];
+    int nout = om_vd_fallback_argv(10, av, 8, "/c/scale.mp4", "video", outv);
+    assert(nout == 5 && !strcmp(outv[0], "video") && !strcmp(outv[1], "--output") && !strcmp(outv[2], "DP-1") &&
+           !strcmp(outv[3], "--mute") && !strcmp(outv[4], "/c/scale.mp4") && outv[5] == NULL);
+    nout = om_vd_fallback_argv(10, av, 8, NULL, "video", outv);
+    assert(nout == 5 && !strcmp(outv[4], "/v/4k.mp4"));
+    nout = om_vd_fallback_argv(10, av, 8, "", "video", outv);
+    assert(nout == 5 && !strcmp(outv[4], "/v/4k.mp4"));
+
+    // In-memory loop packets: small looping files only, capped at 8 MiB.
+    assert(om_vd_pkt_cache_eligible(true, 2 * 1024 * 1024));
+    assert(om_vd_pkt_cache_eligible(true, OM_VD_PKT_CACHE_MAX));
+    assert(!om_vd_pkt_cache_eligible(true, OM_VD_PKT_CACHE_MAX + 1));
+    assert(!om_vd_pkt_cache_eligible(false, 1024));  // --once never loops
+    assert(!om_vd_pkt_cache_eligible(true, -1) && !om_vd_pkt_cache_eligible(true, 0));
+    assert(om_vd_pkt_cache_fits(0, 1000, OM_VD_PKT_CACHE_MAX));
+    assert(om_vd_pkt_cache_fits(OM_VD_PKT_CACHE_MAX - 1000, 1000, OM_VD_PKT_CACHE_MAX));
+    assert(!om_vd_pkt_cache_fits(OM_VD_PKT_CACHE_MAX - 999, 1000, OM_VD_PKT_CACHE_MAX));
+    assert(!om_vd_pkt_cache_fits(0, OM_VD_PKT_CACHE_MAX + 1, OM_VD_PKT_CACHE_MAX));
+
+    // Color routing: NV12 for ordinary narrow clips, VideoProc for full range / BT.2020.
+    assert(!om_vd_prefer_vpp_for_color(OM_VD_REQ_AUTO, false, false, true));
+    assert(om_vd_prefer_vpp_for_color(OM_VD_REQ_AUTO, true, false, true));
+    assert(om_vd_prefer_vpp_for_color(OM_VD_REQ_AUTO, false, true, true));
+    assert(!om_vd_prefer_vpp_for_color(OM_VD_REQ_AUTO, true, true, false));  // no VideoProc: NV12 anyway
+    assert(!om_vd_prefer_vpp_for_color(OM_VD_REQ_NV12, true, true, true));   // an explicit --backend wins
     return 0;
 }
 EOF
@@ -371,6 +500,57 @@ assert "vdirect_util.h compiles cleanly with -Wall -Wextra -Werror" \
   cc -O2 -std=gnu11 -Wall -Wextra -Werror -I"$ROOT/video" "$scratch/test_vdirect_util.c" -o "$scratch/test_vdirect_util" -lm
 assert "vdirect cover-crop/viewport, loop clock, divisors, pool sizing, buffer cache and path choice" \
   "$scratch/test_vdirect_util"
+
+# The transcodes run under the engine's signalfd: SIGTERM during a cold 4K or
+# GIF transcode kills ffmpeg at once. A timerfd stands in for the signal (a
+# descriptor that turns readable), and sleep for ffmpeg.
+cat >"$scratch/test_transcode_stop.c" <<'EOF'
+#define _GNU_SOURCE  // as in the engines that include it: pipe2, mkstemps
+#include "transcode.h"
+#include <assert.h>
+#include <sys/timerfd.h>
+
+static int64_t ms_since(const struct timespec* t0) { return om_transcode_elapsed_ms(t0); }
+
+int main(void) {
+    char log[256];
+    bool stopped = true;
+    char* ok_argv[] = { "true", NULL };
+    assert(om_spawn_run_timeout_ex("true", ok_argv, 5000, -1, log, sizeof(log), &stopped) && !stopped);
+    assert(om_spawn_run_timeout("true", ok_argv, 5000, log, sizeof(log)));  // the old wrapper
+
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    assert(tfd >= 0);
+    assert(!om_transcode_stop_pending(tfd) && !om_transcode_stop_pending(-1));
+    struct itimerspec its = { .it_value = { .tv_sec = 0, .tv_nsec = 100 * 1000000L } };
+    assert(timerfd_settime(tfd, 0, &its, NULL) == 0);
+    char* slow_argv[] = { "sleep", "5", NULL };
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    stopped = false;
+    bool ok = om_spawn_run_timeout_ex("sleep", slow_argv, 60000, tfd, log, sizeof(log), &stopped);
+    int64_t took = ms_since(&t0);
+    assert(!ok && stopped);
+    assert(took >= 90 && took < 1000);  // stopped within a poll, not after the child's 5 s
+    assert(om_transcode_stop_pending(tfd));  // nothing consumed: the caller's loop still sees it
+
+    // Already pending before the spawn: no child at all.
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    stopped = false;
+    assert(!om_spawn_run_timeout_ex("sleep", slow_argv, 60000, tfd, log, sizeof(log), &stopped) && stopped);
+    assert(ms_since(&t0) < 100);
+
+    // A timeout is not a stop.
+    char* mid_argv[] = { "sleep", "2", NULL };
+    stopped = true;
+    assert(!om_spawn_run_timeout_ex("sleep", mid_argv, 150, -1, log, sizeof(log), &stopped) && !stopped);
+    return 0;
+}
+EOF
+assert "transcode.h compiles cleanly with -Wall -Wextra -Werror" \
+  cc -O2 -std=gnu11 -Wall -Wextra -Werror -I"$ROOT/video" "$scratch/test_transcode_stop.c" -o "$scratch/test_transcode_stop"
+assert "a transcode stops at once when its stop descriptor turns readable (SIGTERM), not after ffmpeg ends" \
+  "$scratch/test_transcode_stop"
 
 VDIRECT_BIN=$ROOT/build/omarchy-ambient-vdirect
 if [[ -x $VDIRECT_BIN ]]; then
@@ -414,7 +594,7 @@ EOF
 
     : >"$scratch/fallback.log"
     vdirect --output DP-1 --layer bottom --mute --loop --low-ram --backend vpp --fps 30 --socket "$scratch/vd.sock" "$scratch/vd.gif"
-    assert_eq "a GIF (no VAAPI decoder) hands over with vdirect-only options removed" \
+    assert_eq "a GIF hands over untranscoded when there is no display, vdirect-only options removed" \
       "$(cat "$scratch/fallback.log")" "--output DP-1 --layer bottom --mute --fps 30 --socket $scratch/vd.sock $scratch/vd.gif"
 
     : >"$scratch/fallback.log"

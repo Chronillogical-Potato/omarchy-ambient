@@ -239,12 +239,32 @@ static inline int64_t om_transcode_elapsed_ms(const struct timespec* start) {
            (int64_t)(now.tv_nsec - start->tv_nsec) / 1000000;
 }
 
-static inline bool om_spawn_run_timeout(const char* prog,
-                                        char* const argv[],
-                                        int timeout_ms,
-                                        char* err_buf,
-                                        size_t err_sz) {
+// True when stop_fd (a signalfd, or any descriptor that turns readable to
+// ask for a stop) has something to read. Nothing is consumed: the caller's
+// own loop still reads the signal afterwards.
+static inline bool om_transcode_stop_pending(int stop_fd) {
+    if (stop_fd < 0) return false;
+    struct pollfd pfd = { .fd = stop_fd, .events = POLLIN };
+    return poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR));
+}
+
+// Runs prog with its output collected into err_buf, for at most timeout_ms
+// (0: no limit). With stop_fd >= 0 the wait also watches that descriptor:
+// the moment it turns readable (SIGTERM/SIGINT through a signalfd) the child
+// is killed and the call returns false at once, with *stopped set.
+static inline bool om_spawn_run_timeout_ex(const char* prog,
+                                           char* const argv[],
+                                           int timeout_ms,
+                                           int stop_fd,
+                                           char* err_buf,
+                                           size_t err_sz,
+                                           bool* stopped) {
+    if (stopped) *stopped = false;
     if (err_buf && err_sz > 0) err_buf[0] = '\0';
+    if (om_transcode_stop_pending(stop_fd)) {
+        if (stopped) *stopped = true;
+        return false;
+    }
     int pipefd[2] = { -1, -1 };
     if (pipe2(pipefd, O_CLOEXEC) != 0) return false;
 
@@ -281,10 +301,16 @@ static inline bool om_spawn_run_timeout(const char* prog,
     bool exited = false;
     int status = -1;
 
+    bool stop_seen = false;
     while (!exited) {
-        struct pollfd pfd = { .fd = eof ? -1 : pipefd[0], .events = POLLIN };
-        int pr = poll(&pfd, 1, 20);
-        if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+        struct pollfd pfd[2] = { { .fd = eof ? -1 : pipefd[0], .events = POLLIN },
+                                 { .fd = stop_fd, .events = POLLIN } };
+        int pr = poll(pfd, stop_fd >= 0 ? 2 : 1, 20);
+        if (pr > 0 && stop_fd >= 0 && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            stop_seen = true;
+            break;
+        }
+        if (pr > 0 && (pfd[0].revents & (POLLIN | POLLHUP))) {
             char buf[2048];
             ssize_t n;
             while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
@@ -316,6 +342,7 @@ static inline bool om_spawn_run_timeout(const char* prog,
         kill(pid, SIGKILL);
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         close(pipefd[0]);
+        if (stopped) *stopped = stop_seen;
         return false;
     }
 
@@ -332,6 +359,14 @@ static inline bool om_spawn_run_timeout(const char* prog,
     }
     close(pipefd[0]);
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static inline bool om_spawn_run_timeout(const char* prog,
+                                        char* const argv[],
+                                        int timeout_ms,
+                                        char* err_buf,
+                                        size_t err_sz) {
+    return om_spawn_run_timeout_ex(prog, argv, timeout_ms, -1, err_buf, err_sz, NULL);
 }
 
 static inline bool om_resolve_canonical_input(const char* input_path,
@@ -411,13 +446,18 @@ static inline bool om_transcode_poster_cache_path(const char* media_path,
 //   - fps=20, crf=20, +faststart, -an, yuv420p even dimensions
 //   - FNV-1a key on path + size + mtime_ns + params
 //   - Atomic .part-XXXXXX.mp4 rename + 512 MiB mtime-LRU eviction
-static inline bool om_transcode_prepare_gif_ex(const char* gif_path,
-                                               int fps,
-                                               int crf,
-                                               int max_w,
-                                               int max_h,
-                                               char* out_mp4,
-                                               size_t out_sz) {
+//   - stop_fd (>= 0): a readable descriptor kills ffmpeg at once, the .part
+//     file goes, and the call returns false with *stopped set
+static inline bool om_transcode_prepare_gif_stop(const char* gif_path,
+                                                 int fps,
+                                                 int crf,
+                                                 int max_w,
+                                                 int max_h,
+                                                 int stop_fd,
+                                                 bool* stopped,
+                                                 char* out_mp4,
+                                                 size_t out_sz) {
+    if (stopped) *stopped = false;
     char cached[PATH_MAX];
     if (!om_transcode_gif_cache_path(gif_path, fps, crf, max_w, max_h, cached, sizeof(cached))) {
         return false;
@@ -473,7 +513,13 @@ static inline bool om_transcode_prepare_gif_ex(const char* gif_path,
     argv[ai]   = NULL;
 
     char err_log[2048];
-    bool ok = om_spawn_run_timeout("ffmpeg", argv, 300000, err_log, sizeof(err_log));
+    bool halted = false;
+    bool ok = om_spawn_run_timeout_ex("ffmpeg", argv, 300000, stop_fd, err_log, sizeof(err_log), &halted);
+    if (halted) {
+        unlink(tmp);
+        if (stopped) *stopped = true;
+        return false;
+    }
     if (!ok || !om_file_is_ready(tmp) || rename(tmp, cached) != 0) {
         if (err_log[0]) {
             fprintf(stderr, "omarchy-ambient-video: gif transcode failed (%s): %s\n",
@@ -487,11 +533,28 @@ static inline bool om_transcode_prepare_gif_ex(const char* gif_path,
     return snprintf(out_mp4, out_sz, "%s", cached) < (int)out_sz;
 }
 
-static inline bool om_transcode_prepare_gif(const char* gif_path, char* out_mp4, size_t out_sz) {
+static inline bool om_transcode_prepare_gif_ex(const char* gif_path,
+                                               int fps,
+                                               int crf,
+                                               int max_w,
+                                               int max_h,
+                                               char* out_mp4,
+                                               size_t out_sz) {
+    return om_transcode_prepare_gif_stop(gif_path, fps, crf, max_w, max_h, -1, NULL, out_mp4, out_sz);
+}
+
+// The GIF's cached MP4 with the same key as omarchy-ambient-video's, so both
+// engines share one copy; interruptible through stop_fd (-1: not).
+static inline bool om_transcode_prepare_gif_interruptible(const char* gif_path, int stop_fd, bool* stopped,
+                                                          char* out_mp4, size_t out_sz) {
     int max_w = 2560, max_h = 1440;
     om_transcode_gif_target_dims(&max_w, &max_h);
-    return om_transcode_prepare_gif_ex(gif_path, OM_TRANSCODE_GIF_FPS, OM_TRANSCODE_GIF_CRF,
-                                       max_w, max_h, out_mp4, out_sz);
+    return om_transcode_prepare_gif_stop(gif_path, OM_TRANSCODE_GIF_FPS, OM_TRANSCODE_GIF_CRF, max_w, max_h,
+                                         stop_fd, stopped, out_mp4, out_sz);
+}
+
+static inline bool om_transcode_prepare_gif(const char* gif_path, char* out_mp4, size_t out_sz) {
+    return om_transcode_prepare_gif_interruptible(gif_path, -1, NULL, out_mp4, out_sz);
 }
 
 // Cached 1st-frame PNG poster extractor for videos and GIFs.
@@ -618,13 +681,18 @@ static inline bool om_transcode_downscale_cache_path(const char* media_path,
 // 4K) loops/intros on a 1080p display: -bf 0 -refs 2 -level 41 keeps the VAAPI
 // decode pool tiny (~6 surfaces, ~9 MiB PSS instead of 20 surfaces / ~105 MiB
 // PSS + 360 MiB GEM Shmem). Tries hardware VAAPI encode first when a render
-// node is supplied, then falls back to software libx264 superfast.
-static inline bool om_transcode_prepare_downscale(const char* media_path,
-                                                  int target_w,
-                                                  int target_h,
-                                                  const char* vaapi_device,
-                                                  char* out_mp4,
-                                                  size_t out_sz) {
+// node is supplied, then falls back to software libx264 superfast. With
+// stop_fd >= 0, a readable descriptor kills the running ffmpeg at once, skips
+// the software retry, removes the .part file and returns false with *stopped.
+static inline bool om_transcode_prepare_downscale_stop(const char* media_path,
+                                                       int target_w,
+                                                       int target_h,
+                                                       const char* vaapi_device,
+                                                       int stop_fd,
+                                                       bool* stopped,
+                                                       char* out_mp4,
+                                                       size_t out_sz) {
+    if (stopped) *stopped = false;
     char cached[PATH_MAX];
     if (!om_transcode_downscale_cache_path(media_path, target_w, target_h, cached, sizeof(cached))) {
         return false;
@@ -676,8 +744,14 @@ static inline bool om_transcode_prepare_downscale(const char* media_path,
         argv[ai++] = "+faststart";
         argv[ai++] = tmp;
         argv[ai]   = NULL;
-        ok = om_spawn_run_timeout("ffmpeg", argv, 60000, err_log, sizeof(err_log)) && om_file_is_ready(tmp);
+        bool halted = false;
+        ok = om_spawn_run_timeout_ex("ffmpeg", argv, 60000, stop_fd, err_log, sizeof(err_log), &halted) &&
+             om_file_is_ready(tmp);
         if (!ok) unlink(tmp);
+        if (halted) {
+            if (stopped) *stopped = true;
+            return false;
+        }
     }
 
     if (!ok) {
@@ -719,7 +793,10 @@ static inline bool om_transcode_prepare_downscale(const char* media_path,
         argv[ai++] = "+faststart";
         argv[ai++] = tmp;
         argv[ai]   = NULL;
-        ok = om_spawn_run_timeout("ffmpeg", argv, 120000, err_log, sizeof(err_log)) && om_file_is_ready(tmp);
+        bool halted = false;
+        ok = om_spawn_run_timeout_ex("ffmpeg", argv, 120000, stop_fd, err_log, sizeof(err_log), &halted) &&
+             om_file_is_ready(tmp);
+        if (halted && stopped) *stopped = true;
     }
 
     if (!ok || rename(tmp, cached) != 0) {
@@ -728,6 +805,16 @@ static inline bool om_transcode_prepare_downscale(const char* media_path,
     }
     om_transcode_prune_cache(cached, media_path);
     return snprintf(out_mp4, out_sz, "%s", cached) < (int)out_sz;
+}
+
+static inline bool om_transcode_prepare_downscale(const char* media_path,
+                                                  int target_w,
+                                                  int target_h,
+                                                  const char* vaapi_device,
+                                                  char* out_mp4,
+                                                  size_t out_sz) {
+    return om_transcode_prepare_downscale_stop(media_path, target_w, target_h, vaapi_device, -1, NULL, out_mp4,
+                                               out_sz);
 }
 
 #endif // OMARCHY_AMBIENT_TRANSCODE_H

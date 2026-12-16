@@ -2166,9 +2166,31 @@ static void async_still_reap_if_done(App* app) {
 
 // ------------------------------------------------------------------ libmpv Setup & Seamless EDL
 
+// Apple silicon under Asahi Linux: Mesa's renderer reads "Apple M2 Pro
+// (G14S B1)" (AGX, the asahi kernel driver).
+static bool apple_gl(const char* vendor, const char* renderer) {
+    return (vendor && (strstr(vendor, "Apple") || strstr(vendor, "Asahi"))) ||
+           (renderer && (strstr(renderer, "Apple") || strstr(renderer, "AGX") || strstr(renderer, "Asahi") ||
+                         strstr(renderer, "asahi")));
+}
+
+// The VAAPI driver an Apple GPU decodes through, by preference: asahi (libva
+// loads it by the kernel driver's name on its own), aurora, then
+// libva-v4l2-request for the stateless V4L2 decoder. NULL: none installed.
+static const char* apple_va_driver(void) {
+    static const char* const names[] = { "asahi", "aurora", "v4l2_request" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char path[96];
+        snprintf(path, sizeof(path), "/usr/lib/dri/%s_drv_video.so", names[i]);
+        if (access(path, R_OK) == 0) return names[i];
+    }
+    return NULL;
+}
+
 static bool vaapi_interop_only(const char* vendor, const char* renderer) {
     return (vendor && (strstr(vendor, "Intel") || strstr(vendor, "AMD"))) ||
-           (renderer && (strstr(renderer, "AMD") || strstr(renderer, "radeonsi") || strstr(renderer, "Intel")));
+           (renderer && (strstr(renderer, "AMD") || strstr(renderer, "radeonsi") || strstr(renderer, "Intel"))) ||
+           (apple_gl(vendor, renderer) && apple_va_driver() != NULL);
 }
 
 static bool cuda_interop_only(const char* vendor) {
@@ -2311,6 +2333,13 @@ static bool init_mpv_engine(App* app) {
     const char* va_drv = getenv("LIBVA_DRIVER_NAME");
     if (vaapi_interop_only(vendor, renderer) && va_drv && strcmp(va_drv, "nvidia") == 0) {
         unsetenv("LIBVA_DRIVER_NAME");
+        va_drv = NULL;
+    }
+    // Apple silicon: libva looks for asahi_drv_video.so by the kernel
+    // driver's name; any other installed driver has to be named.
+    if (apple_gl(vendor, renderer) && (!va_drv || !*va_drv)) {
+        const char* drv = apple_va_driver();
+        if (drv && strcmp(drv, "asahi") != 0) setenv("LIBVA_DRIVER_NAME", drv, 1);
     }
 
     if (pipe2(app->mpv_wakeup_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {

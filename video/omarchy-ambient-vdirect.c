@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -70,15 +71,7 @@
 #define PROG "omarchy-ambient-vdirect"
 #define EXIT_FALLBACK 75
 
-#define OM_FOURCC(a, b, c, d) \
-    ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
-#define DRMF_NV12 OM_FOURCC('N', 'V', '1', '2')
-#define DRMF_XRGB8888 OM_FOURCC('X', 'R', '2', '4')
-#define DRMF_ARGB8888 OM_FOURCC('A', 'R', '2', '4')
-#define DRMF_R8 OM_FOURCC('R', '8', ' ', ' ')
-#define DRMF_GR88 OM_FOURCC('G', 'R', '8', '8')
-#define DRMF_RG88 OM_FOURCC('R', 'G', '8', '8')
-#define DRM_MOD_INVALID 0x00ffffffffffffffULL
+// DRMF_* fourccs and DRM_MOD_* modifiers: vdirect_util.h.
 
 #define MAX_FMODS 512
 #define MAX_VALIDATED 8
@@ -163,7 +156,9 @@ struct App {
     int argc;
     char** argv;
     char video_path[PATH_MAX];
-    char play_path[PATH_MAX];
+    int video_arg;            // argv index of the video (the one a fallback may swap for play_path)
+    char play_path[PATH_MAX];  // a cached display-sized or GIF-transcoded copy actually played
+    bool is_gif;
     char output_filter[64];
     char ns[128];
     uint32_t layer;
@@ -190,11 +185,11 @@ struct App {
     struct zwp_linux_dmabuf_v1* dmabuf;
     struct wp_alpha_modifier_v1* alpha_mgr;
     struct wp_single_pixel_buffer_manager_v1* spb_mgr;
-    struct { uint32_t fmt; uint64_t mod; } fmods[MAX_FMODS];
+    OmVdFmod fmods[MAX_FMODS];
     int n_fmods;
-    struct { uint32_t fmt; uint64_t mod; } validated[MAX_VALIDATED];
+    OmVdFmod validated[MAX_VALIDATED];
     int n_validated;
-    struct { uint32_t fmt; uint64_t mod; } refused[MAX_VALIDATED];
+    OmVdFmod refused[MAX_VALIDATED];
     int n_refused;
     Output* outputs;
     bool surfaces_enabled;
@@ -222,6 +217,15 @@ struct App {
     int pool_size;
     bool slim_pool_used, slim_pool_failed;
     int decode_errors;
+    // Demuxed packets of a small looping file, replayed from memory after
+    // the first pass (OM_VD_PKT_CACHE_MAX at most).
+    AVPacket** pc;
+    int pc_n, pc_cap, pc_pos;
+    size_t pc_bytes;
+    bool pc_eligible;   // this file may be cached at all
+    bool pc_recording;  // this pass started at the first packet and is being kept
+    bool pc_complete;   // a whole pass is in memory: loops replay it
+    bool pc_replaying;  // packets come from memory in this pass
 
     OmVdLoopClock lclock;
     double clock_base;
@@ -232,7 +236,7 @@ struct App {
     double pending_pts, pending_raw, pending_dur;
     AVFrame* frame_pool[FRAME_POOL];   // unreferenced AVFrames to reuse
     int n_frame_pool;
-    AVFrame* retiring_frame;           // 1-frame grace hold after wl_buffer.release
+    OmVdRetire retiring;               // grace holds after wl_buffer.release (two releases deep)
     AVFrame* last_frame;
     double last_pts, last_raw;
     double skip_until_raw;
@@ -248,7 +252,9 @@ struct App {
     bool vpp_busy[VPP_RING];
     double vpp_since[VPP_RING];
     bool vpp_ready;
+    bool vpp_linear;  // the tiled BGRX surfaces did not import: LINEAR ones from now on
     int vpp_w, vpp_h;
+    char diag[256];   // why the last presentation step failed (sync, convert, export, import)
     struct wl_buffer* current_buf;
     int current_buf_w, current_buf_h;
     OmVdRect current_content;
@@ -286,6 +292,7 @@ struct App {
     size_t hypr_len;
     bool nv12_ext;
     bool yuv_create_immed;
+    bool p010_ext;  // the plugin samples P010 as well
     bool hypr_plugin;
     bool hypr_ambient_events;  // the plugin sends ambient>> itself
     double hypr_retry_at;
@@ -318,6 +325,17 @@ static bool parse_int(const char* s, int* out) {
     long v = strtol(s, &end, 10);
     if (errno || !end || *end || v < INT_MIN || v > INT_MAX) return false;
     *out = (int)v;
+    return true;
+}
+
+// A path copied whole or not at all (an empty string): never truncated.
+static bool copy_path(char* dst, size_t dst_sz, const char* src) {
+    size_t n = strnlen(src, dst_sz);
+    if (n >= dst_sz) {
+        dst[0] = '\0';
+        return false;
+    }
+    memmove(dst, src, n + 1);
     return true;
 }
 
@@ -528,7 +546,9 @@ static bool find_fallback_bin(char* out, size_t out_sz) {
 }
 
 // Execs omarchy-ambient-video with the original arguments minus the options
-// only this engine knows. Never returns.
+// only this engine knows. A cached copy this engine already made (a
+// display-sized downscale, a GIF's H.264 transcode) is what it gets to play,
+// so it never decodes raw 4K or transcodes again. Never returns.
 static void fallback_exec(App* app, const char* why) {
     fprintf(stderr, PROG ": %s; handing over to omarchy-ambient-video\n", why);
     if (app->no_fallback) exit(EXIT_FALLBACK);
@@ -543,15 +563,8 @@ static void fallback_exec(App* app, const char* why) {
     if (app->ipc_bound && app->socket_path[0]) unlink(app->socket_path);
     char** argv = calloc((size_t)app->argc + 1, sizeof(char*));
     if (!argv) exit(EXIT_FALLBACK);
-    int n = 0;
-    argv[n++] = bin;
-    for (int i = 1; i < app->argc; i++) {
-        const char* a = app->argv[i];
-        if (strcmp(a, "--backend") == 0) { i++; continue; }
-        if (strcmp(a, "--no-fallback") == 0 || strcmp(a, "--loop") == 0 || strcmp(a, "--low-ram") == 0) continue;
-        argv[n++] = app->argv[i];
-    }
-    argv[n] = NULL;
+    const char* swap = app->play_path[0] && om_file_is_ready(app->play_path) ? app->play_path : NULL;
+    om_vd_fallback_argv(app->argc, app->argv, app->video_arg, swap, bin, argv);
     fflush(NULL);
     execv(bin, argv);
     fprintf(stderr, PROG ": exec %s failed: %s\n", bin, strerror(errno));
@@ -610,6 +623,7 @@ static void hypr_query_caps(App* app) {
     if (hypr_query(app->hypr_sock, "ambient caps", buf, sizeof(buf))) {
         app->nv12_ext = om_vd_caps_flag(buf, "nv12_ext");
         app->yuv_create_immed = strstr(buf, "yuv_import=create_immed") != NULL;
+        app->p010_ext = om_vd_caps_flag(buf, "p010_ext") || om_vd_caps_flag(buf, "p010");
         if (!strstr(buf, "unknown request")) app->hypr_plugin = true;
     }
 }
@@ -825,15 +839,11 @@ static void buffer_release(void* data, struct wl_buffer* buf);
 static const struct wl_buffer_listener buffer_listener = { .release = buffer_release };
 
 static bool fmod_advertised(App* app, uint32_t fmt, uint64_t mod) {
-    for (int i = 0; i < app->n_fmods; i++)
-        if (app->fmods[i].fmt == fmt && app->fmods[i].mod == mod) return true;
-    return false;
+    return om_vd_fmod_listed(app->fmods, app->n_fmods, fmt, mod);
 }
 
 static bool fmt_advertised(App* app, uint32_t fmt) {
-    for (int i = 0; i < app->n_fmods; i++)
-        if (app->fmods[i].fmt == fmt) return true;
-    return false;
+    return om_vd_fmt_listed(app->fmods, app->n_fmods, fmt);
 }
 
 typedef struct {
@@ -886,16 +896,16 @@ typedef struct {
     uint32_t offset[4], pitch[4];
 } PlaneLayout;
 
-// Flattens an export into one wl_buffer's planes: a composed NV12/BGRX layer,
-// or separate R8 + GR88 layers put back together as NV12. Some drivers (i965)
-// name a VideoProc surface by its VA fourcc, or not at all: fallback_fmt is
-// what the caller created it as (0: no guess).
+// Flattens an export into one wl_buffer's planes: a composed NV12/P010/BGRX
+// layer, or separate luma + chroma layers put back together (R8 + GR88 as
+// NV12, R16 + GR1616 as P010). Some drivers (i965) name a VideoProc surface
+// by its VA fourcc, or not at all: fallback_fmt is what the caller created it
+// as (0: no guess).
 static bool desc_layout(const VADRMPRIMESurfaceDescriptor* d, PlaneLayout* pl, uint32_t fallback_fmt) {
     memset(pl, 0, sizeof(*pl));
+    uint32_t pair = d->num_layers == 2 ? om_vd_two_layer_fmt(d->layers[0].drm_format, d->layers[1].drm_format) : 0;
     if (d->num_layers == 1) {
-        pl->fmt = d->layers[0].drm_format;
-        if (pl->fmt == VA_FOURCC_BGRX || pl->fmt == VA_FOURCC_BGRA) pl->fmt = DRMF_XRGB8888;
-        else if (pl->fmt == 0) pl->fmt = fallback_fmt;
+        pl->fmt = om_vd_single_layer_fmt(d->layers[0].drm_format, fallback_fmt);
         if (pl->fmt == 0) return false;
         pl->n = (int)d->layers[0].num_planes;
         if (pl->n < 1 || pl->n > 4) return false;
@@ -904,9 +914,8 @@ static bool desc_layout(const VADRMPRIMESurfaceDescriptor* d, PlaneLayout* pl, u
             pl->offset[i] = d->layers[0].offset[i];
             pl->pitch[i] = d->layers[0].pitch[i];
         }
-    } else if (d->num_layers == 2 && d->layers[0].drm_format == DRMF_R8 &&
-               (d->layers[1].drm_format == DRMF_GR88 || d->layers[1].drm_format == DRMF_RG88)) {
-        pl->fmt = DRMF_NV12;
+    } else if (pair != 0) {
+        pl->fmt = pair;
         pl->n = 2;
         for (int i = 0; i < 2; i++) {
             pl->obj[i] = (int)d->layers[i].object_index[0];
@@ -916,7 +925,6 @@ static bool desc_layout(const VADRMPRIMESurfaceDescriptor* d, PlaneLayout* pl, u
     } else {
         return false;
     }
-    if (pl->fmt == DRMF_ARGB8888) pl->fmt = DRMF_XRGB8888;  // never blend a video with what is under it
     for (int i = 0; i < pl->n; i++)
         if (pl->obj[i] < 0 || pl->obj[i] >= (int)d->num_objects) return false;
     return true;
@@ -971,20 +979,36 @@ static struct wl_buffer* create_checked(App* app, const VADRMPRIMESurfaceDescrip
     return r.buf;
 }
 
+static const char* fourcc_str(uint32_t f, char out[5]);
+
 // A wl_buffer over an exported surface. A format/modifier pair that already
 // imported is created at once (create_immed); otherwise the surface's real
-// modifier is tried first with a round trip, then the implicit one
+// modifier is tried first with a round trip, but only when the compositor
+// lists that exact (format, modifier) pair, then the implicit one
 // (DRM_FORMAT_MOD_INVALID: i965's Y-tiled BGRX on Gen7 under a compositor
 // that lists XRGB8888 without that modifier still imports through GEM
 // tiling). A pair the compositor refused is remembered and not tried again.
+// A failure leaves its reason (format, modifier, pitch, display error) in
+// app->diag.
 static struct wl_buffer* desc_to_buffer(App* app, VADRMPRIMESurfaceDescriptor* d, int w, int h, uint32_t fallback_fmt,
                                         uint32_t* out_fmt, uint64_t* out_mod) {
     PlaneLayout pl;
-    if (!app->dmabuf || !desc_layout(d, &pl, fallback_fmt)) return NULL;
+    if (!app->dmabuf) {
+        snprintf(app->diag, sizeof(app->diag), "import: no linux-dmabuf");
+        return NULL;
+    }
+    if (!desc_layout(d, &pl, fallback_fmt)) {
+        char f0[5], f1[5];
+        snprintf(app->diag, sizeof(app->diag), "import: unusable export layout (%u layers, %s/%s)", d->num_layers,
+                 fourcc_str(d->num_layers > 0 ? d->layers[0].drm_format : 0, f0),
+                 fourcc_str(d->num_layers > 1 ? d->layers[1].drm_format : 0, f1));
+        return NULL;
+    }
     uint64_t surface_mod = d->objects[pl.obj[0]].drm_format_modifier;
     uint64_t mod = DRM_MOD_INVALID;
     bool immed = false;
-    if (pl.fmt == DRMF_NV12 && app->nv12_ext && app->yuv_create_immed) {
+    bool p010_ok = app->p010_ext || fmt_advertised(app, DRMF_P010);
+    if (om_vd_yuv_immed_ok(pl.fmt, app->nv12_ext, app->yuv_create_immed, p010_ok)) {
         immed = true;
         mod = surface_mod;
     } else if (validated(app, pl.fmt, surface_mod)) {
@@ -1001,16 +1025,25 @@ static struct wl_buffer* desc_to_buffer(App* app, VADRMPRIMESurfaceDescriptor* d
         zwp_linux_buffer_params_v1_destroy(params);
     } else if (fmt_advertised(app, pl.fmt)) {
         uint64_t tries[2];
-        int n = 0;
-        if (surface_mod != DRM_MOD_INVALID && !refused(app, pl.fmt, surface_mod)) tries[n++] = surface_mod;
-        tries[n++] = DRM_MOD_INVALID;
+        int n = om_vd_mod_tries(app->fmods, app->n_fmods, pl.fmt, surface_mod, refused(app, pl.fmt, surface_mod),
+                                tries);
         for (int i = 0; i < n && !buf; i++) {
             buf = create_checked(app, d, &pl, tries[i], w, h);
             if (buf) mod = tries[i];
             else remember_refused(app, pl.fmt, tries[i]);
         }
     }
-    if (buf) wl_buffer_add_listener(buf, &buffer_listener, app);
+    if (buf) {
+        wl_buffer_add_listener(buf, &buffer_listener, app);
+    } else {
+        char fc[5];
+        snprintf(app->diag, sizeof(app->diag),
+                 "import: %s refused fourcc=%s modifier=0x%016" PRIx64 "%s pitch=%u size=%dx%d planes=%d wl_error=%d",
+                 immed ? "create_immed" : fmt_advertised(app, pl.fmt) ? "the compositor" : "unlisted format",
+                 fourcc_str(pl.fmt, fc), surface_mod,
+                 fmod_advertised(app, pl.fmt, surface_mod) ? " (listed)" : " (not listed)", pl.pitch[0], w, h, pl.n,
+                 app->dpy ? wl_display_get_error(app->dpy) : 0);
+    }
     if (out_fmt) *out_fmt = pl.fmt;
     if (out_mod) *out_mod = mod;
     return buf;
@@ -1538,13 +1571,14 @@ static void buffer_release(void* data, struct wl_buffer* buf) {
         if (!buffer_still_shown(app, buf)) {
             // Compositors (Hyprland) send wl_buffer.release on CPU commit
             // before the GPU 3D ring finishes sampling the outgoing NV12
-            // surface. Retain one retired frame so the VAAPI decoder (e.g.
-            // Intel i965 VDBOX) never overwrites a surface still in flight.
+            // surface. Retired frames stay two releases deep, so the VAAPI
+            // decoder (e.g. Intel i965 VDBOX) never overwrites a surface
+            // still in flight, even when two releases arrive in one dispatch.
             if (e->frame) {
                 AVFrame* f = e->frame;
                 e->frame = NULL;
-                frame_put(app, &app->retiring_frame);
-                app->retiring_frame = f;
+                AVFrame* old = om_vd_retire_push(&app->retiring, f);
+                frame_put(app, &old);
             }
             e->busy = false;
             if (!app->pending || app->stalled) app->tick_wanted = true;  // backpressure may have cleared
@@ -1570,6 +1604,7 @@ static int pool_codec(enum AVCodecID id) {
     return id == AV_CODEC_ID_H264 ? OM_VD_CODEC_H264
            : id == AV_CODEC_ID_HEVC ? OM_VD_CODEC_HEVC
            : id == AV_CODEC_ID_VP9 ? OM_VD_CODEC_VP9
+           : id == AV_CODEC_ID_AV1 ? OM_VD_CODEC_AV1
            : OM_VD_CODEC_OTHER;
 }
 
@@ -1636,7 +1671,7 @@ static void prefer_i965_for(const char* node) {
     if (om_vd_intel_prefers_i965(vendor, device)) setenv("LIBVA_DRIVER_NAME", "i965", 0);
 }
 
-static bool open_hw_device(App* app) {
+static bool open_hw_device_once(App* app) {
     const char* forced = getenv("OMARCHY_AMBIENT_VAAPI_DEVICE");
     char node[64];
     for (int i = forced && *forced ? -1 : 0; i < 8; i++) {
@@ -1651,9 +1686,11 @@ static bool open_hw_device(App* app) {
             AVHWDeviceContext* dc = (AVHWDeviceContext*)app->hw_dev->data;
             VADisplay va = ((AVVAAPIDeviceContext*)dc->hwctx)->display;
             const char* vend = va ? vaQueryVendorString(va) : NULL;
-            if (vend && app->backend_req == OM_VD_REQ_AUTO && !getenv("OMARCHY_AMBIENT_ALLOW_NVIDIA_VAAPI") &&
+            // nvidia-vaapi-driver is fragile (it has wedged NVRM and frozen the
+            // compositor): never used, whatever --backend asks, unless the
+            // user opts in. libmpv's nvdec plays these machines instead.
+            if (vend && !getenv("OMARCHY_AMBIENT_ALLOW_NVIDIA_VAAPI") &&
                 (strstr(vend, "NVIDIA") || strstr(vend, "nvidia") || strstr(vend, "NVDEC"))) {
-                // nvidia-vaapi-driver is fragile (can wedge NVRM); stay on libmpv nvdec by default.
                 av_buffer_unref(&app->hw_dev);
                 if (i < 0) return false;
                 continue;
@@ -1665,6 +1702,40 @@ static bool open_hw_device(App* app) {
         if (i < 0) return false;
     }
     return false;
+}
+
+// Every render node, then once more through libva-v4l2-request (stateless
+// V4L2 decoders such as Apple's on Asahi, Rockchip's or Allwinner's, whose
+// DRM driver has no VAAPI driver of its own) when it is installed and nobody
+// chose a driver.
+static bool open_hw_device(App* app) {
+    if (open_hw_device_once(app)) return true;
+    const char* set = getenv("LIBVA_DRIVER_NAME");
+    if ((set && *set) || access("/usr/lib/dri/v4l2_request_drv_video.so", R_OK) != 0) return false;
+    setenv("LIBVA_DRIVER_NAME", "v4l2_request", 1);
+    if (open_hw_device_once(app)) return true;
+    unsetenv("LIBVA_DRIVER_NAME");  // the fallback engine picks its own
+    return false;
+}
+
+// Whether the driver can encode H.264 at all: a decode-only driver (i965 on
+// some parts, v4l2_request, Asahi) would only fail an h264_vaapi transcode
+// after forking ffmpeg for it.
+static bool va_can_encode_h264(App* app) {
+    if (!app->va) return false;
+    int max = vaMaxNumEntrypoints(app->va);
+    if (max <= 0) return false;
+    VAEntrypoint* eps = calloc((size_t)max, sizeof(*eps));
+    if (!eps) return false;
+    static const VAProfile profiles[] = { VAProfileH264High, VAProfileH264Main, VAProfileH264ConstrainedBaseline };
+    bool ok = false;
+    for (size_t p = 0; p < sizeof(profiles) / sizeof(profiles[0]) && !ok; p++) {
+        int n = 0;
+        if (vaQueryConfigEntrypoints(app->va, profiles[p], eps, &n) != VA_STATUS_SUCCESS) continue;
+        for (int i = 0; i < n; i++) ok |= eps[i] == VAEntrypointEncSlice || eps[i] == VAEntrypointEncSliceLP;
+    }
+    free(eps);
+    return ok;
 }
 
 static bool codec_supported(enum AVCodecID id) {
@@ -1713,12 +1784,86 @@ static const char* media_open(App* app, bool* has_audio) {
     if (app->vid_fps <= 0 || app->vid_fps > 240) app->vid_fps = 30.0;
     app->start_time = st->start_time != AV_NOPTS_VALUE ? (double)st->start_time * av_q2d(st->time_base) : 0.0;
     app->duration = app->fmt->duration > 0 ? (double)app->fmt->duration / AV_TIME_BASE : 0.0;
+    app->pc_eligible = om_vd_pkt_cache_eligible(app->loop, app->fmt->pb ? avio_size(app->fmt->pb) : -1);
     return NULL;
+}
+
+// A GIF by its first bytes: the slim FFmpeg has no GIF demuxer, and VAAPI no
+// GIF decoder, so it plays from a cached H.264 transcode instead.
+static bool path_is_gif(const char* path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    unsigned char head[6];
+    ssize_t n = read(fd, head, sizeof(head));
+    close(fd);
+    return n == (ssize_t)sizeof(head) && om_vd_is_gif_magic(head, sizeof(head));
+}
+
+// ------------------------------------------------------------------ Packet cache
+
+static void pc_free(App* app) {
+    for (int i = 0; i < app->pc_n; i++) av_packet_free(&app->pc[i]);
+    free(app->pc);
+    app->pc = NULL;
+    app->pc_n = app->pc_cap = app->pc_pos = 0;
+    app->pc_bytes = 0;
+    app->pc_recording = app->pc_complete = app->pc_replaying = false;
+}
+
+// Gives up on the cache for this file (over budget, out of memory, a read
+// error mid-pass): loops seek and read the file as before.
+static void pc_abandon(App* app) {
+    pc_free(app);
+    app->pc_eligible = false;
+}
+
+// Keeps a copy of a demuxed video packet of the pass being recorded. A copy,
+// not a reference: a Matroska lace's packet would otherwise pin the whole
+// block it came from, past what the budget counts.
+static void pc_keep(App* app, const AVPacket* pkt) {
+    if (!app->pc_recording) return;
+    size_t add = (size_t)pkt->size + AV_INPUT_BUFFER_PADDING_SIZE + sizeof(AVPacket) + sizeof(AVPacket*) + 64;
+    for (int i = 0; i < pkt->side_data_elems; i++) add += pkt->side_data[i].size + sizeof(AVPacketSideData);
+    if (!om_vd_pkt_cache_fits(app->pc_bytes, add, OM_VD_PKT_CACHE_MAX)) {
+        pc_abandon(app);
+        return;
+    }
+    if (app->pc_n == app->pc_cap) {
+        int cap = app->pc_cap ? app->pc_cap * 2 : 256;
+        AVPacket** grown = realloc(app->pc, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            pc_abandon(app);
+            return;
+        }
+        app->pc = grown;
+        app->pc_cap = cap;
+    }
+    AVPacket* c = av_packet_alloc();
+    if (!c || av_new_packet(c, pkt->size) < 0 || av_packet_copy_props(c, pkt) < 0) {
+        av_packet_free(&c);
+        pc_abandon(app);
+        return;
+    }
+    if (pkt->size > 0) memcpy(c->data, pkt->data, (size_t)pkt->size);
+    app->pc[app->pc_n++] = c;
+    app->pc_bytes += add;
+}
+
+// Starts keeping the packets of the pass that begins now (at the file's
+// first packet).
+static void pc_start(App* app) {
+    pc_free(app);
+    app->pc_recording = app->pc_eligible;
+}
+
+static void retire_drain(App* app) {
+    for (AVFrame* f = om_vd_retire_pop(&app->retiring); f; f = om_vd_retire_pop(&app->retiring)) frame_put(app, &f);
 }
 
 static void decoder_close(App* app) {
     frame_put(app, &app->pending);
-    frame_put(app, &app->retiring_frame);
+    retire_drain(app);
+    pc_free(app);
     frame_put(app, &app->last_frame);
     for (int i = 0; i < app->cache.count; i++) entry_drop_frame(&app->cache.e[i], app);
     if (app->dec) avcodec_free_context(&app->dec);
@@ -1750,9 +1895,12 @@ static const char* decoder_open(App* app, double seek_raw) {
     app->demux_eof = false;
     app->draining = false;
     app->skip_until_raw = -1;
+    pc_free(app);
     if (seek_raw > 0) {
         int64_t ts = (int64_t)(seek_raw / av_q2d(app->tb));
         if (av_seek_frame(app->fmt, app->vs, ts, AVSEEK_FLAG_BACKWARD) >= 0) app->skip_until_raw = seek_raw;
+    } else {
+        pc_start(app);  // the first pass starts at the first packet: keep it for the loops
     }
     app->unloaded = false;
     return NULL;
@@ -1761,7 +1909,9 @@ static const char* decoder_open(App* app, double seek_raw) {
 // The next decoded frame (1), the end of a --once file (0), or an error (<0).
 // At the end of the demuxer with looping on, the decoder is drained, then the
 // demuxer seeks back to the first packet and the decoder is flushed: no
-// re-open, no packet cache, and the presentation clock keeps running.
+// re-open, and the presentation clock keeps running. A small file whose
+// whole pass was kept in memory (pc_*) replays from there instead: no seek
+// and no read per loop.
 static int decode_next(App* app, AVFrame** out, double* raw, double* dur) {
     AVFrame* f = frame_get(app);  // a pooled struct: no allocation per frame
     if (!f) return AVERROR(ENOMEM);
@@ -1782,9 +1932,19 @@ static int decode_next(App* app, AVFrame** out, double* raw, double* dur) {
                 return wraps > 1 ? AVERROR_INVALIDDATA : 0;
             }
             om_vd_loop_wrap(&app->lclock);
-            int64_t ts = (int64_t)(app->start_time / av_q2d(app->tb));
-            if (av_seek_frame(app->fmt, app->vs, ts, AVSEEK_FLAG_BACKWARD) < 0)
-                av_seek_frame(app->fmt, -1, 0, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_BYTE);
+            if (app->pc_recording && app->pc_n > 0) {
+                app->pc_recording = false;  // a whole pass is in memory now
+                app->pc_complete = true;
+            }
+            if (app->pc_complete) {
+                app->pc_pos = 0;
+                app->pc_replaying = true;
+            } else {
+                int64_t ts = (int64_t)(app->start_time / av_q2d(app->tb));
+                if (av_seek_frame(app->fmt, app->vs, ts, AVSEEK_FLAG_BACKWARD) < 0)
+                    av_seek_frame(app->fmt, -1, 0, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_BYTE);
+                if (app->pc_eligible) pc_start(app);
+            }
             avcodec_flush_buffers(app->dec);
             app->demux_eof = false;
             app->draining = false;
@@ -1803,18 +1963,32 @@ static int decode_next(App* app, AVFrame** out, double* raw, double* dur) {
             app->draining = true;
             continue;
         }
-        r = av_read_frame(app->fmt, app->pkt);
-        if (r == AVERROR_EOF || (r < 0 && app->fmt->pb && avio_feof(app->fmt->pb))) {
-            app->demux_eof = true;
-            continue;
-        }
-        if (r < 0) {
-            frame_put(app, &f);
-            return r;
-        }
-        if (app->pkt->stream_index != app->vs) {
-            av_packet_unref(app->pkt);
-            continue;
+        if (app->pc_replaying) {
+            if (app->pc_pos >= app->pc_n) {
+                app->demux_eof = true;
+                continue;
+            }
+            r = av_packet_ref(app->pkt, app->pc[app->pc_pos++]);
+            if (r < 0) {
+                frame_put(app, &f);
+                return r;
+            }
+        } else {
+            r = av_read_frame(app->fmt, app->pkt);
+            if (r == AVERROR_EOF || (r < 0 && app->fmt->pb && avio_feof(app->fmt->pb))) {
+                app->demux_eof = true;
+                continue;
+            }
+            if (r < 0) {
+                if (app->pc_recording) pc_abandon(app);  // this pass would be missing packets
+                frame_put(app, &f);
+                return r;
+            }
+            if (app->pkt->stream_index != app->vs) {
+                av_packet_unref(app->pkt);
+                continue;
+            }
+            pc_keep(app, app->pkt);
         }
         r = avcodec_send_packet(app->dec, app->pkt);
         av_packet_unref(app->pkt);
@@ -1838,6 +2012,7 @@ static void vpp_destroy(App* app, bool keep_latched) {
         else wl_buffer_destroy(app->vpp_buf[i]);
         app->vpp_buf[i] = NULL;
         app->vpp_busy[i] = false;
+        app->vpp_since[i] = 0;
     }
     if (app->va && app->vpp_ready) {
         vaDestroyContext(app->va, app->vpp_ctx);
@@ -1861,39 +2036,58 @@ static bool vpp_supported(App* app) {
     return ok;
 }
 
-// A VideoProc surface exported and wrapped as a wl_buffer, once.
-static bool vpp_wrap(App* app, int slot) {
-    if (app->vpp_buf[slot]) return true;
+enum { WRAP_OK, WRAP_EXPORT, WRAP_IMPORT };
+
+// A VideoProc surface exported and wrapped as a wl_buffer, once. Tells an
+// export the driver refused (i965 on Gen7 exports a surface only once it was
+// rendered to) from an import the compositor refused (a tiled modifier it
+// does not take), which LINEAR surfaces fix.
+static int vpp_wrap(App* app, int slot) {
+    if (app->vpp_buf[slot]) return WRAP_OK;
     VADRMPRIMESurfaceDescriptor d;
-    if (!export_surface(app, app->vpp_surf[slot], &d, NULL)) return false;
+    if (!export_surface(app, app->vpp_surf[slot], &d, NULL)) {
+        snprintf(app->diag, sizeof(app->diag), "export: vaExportSurfaceHandle refused VideoProc surface %d (%s)", slot,
+                 app->vpp_linear ? "linear" : "tiled");
+        return WRAP_EXPORT;
+    }
     app->vpp_buf[slot] = desc_to_buffer(app, &d, app->vpp_w, app->vpp_h, DRMF_XRGB8888, NULL, NULL);
     close_desc(&d);
-    return app->vpp_buf[slot] != NULL;
+    return app->vpp_buf[slot] ? WRAP_OK : WRAP_IMPORT;
 }
 
-// Three BGRX surfaces at the video's size, each exported and wrapped once.
-// A surface some drivers (i965 on Gen7) export only after it was rendered to
-// is wrapped after its first conversion instead (present_frame); init fails
-// only when none of them would ever do.
-static bool vpp_init(App* app, bool wrap_buffers) {
-    if (app->vpp_ready) return true;
-    if (!vpp_supported(app)) return false;
-    int w = app->vid_w, h = app->vid_h;
+// VPP_RING BGRX surfaces and the VideoProc context that renders into them,
+// tiled as the driver likes (VA memory: what iHD/radeonsi tile and export
+// best), or LINEAR: an external-buffer descriptor without
+// VA_SURFACE_EXTBUF_DESC_ENABLE_TILING makes i965 set user_disable_tiling
+// (and radeonsi PIPE_BIND_LINEAR), so the export carries
+// DRM_FORMAT_MOD_LINEAR, which every compositor imports.
+static bool vpp_create_surfaces(App* app, bool linear) {
+    int w = app->vpp_w, h = app->vpp_h;
     if (vaCreateConfig(app->va, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &app->vpp_cfg) != VA_STATUS_SUCCESS)
         return false;
-    // Driver-allocated (VA) memory: what i965 can tile, export and import.
-    VASurfaceAttrib attrs[2] = {
+    VASurfaceAttribExternalBuffers ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.pixel_format = VA_FOURCC_BGRX;
+    ext.width = (uint32_t)w;
+    ext.height = (uint32_t)h;
+    ext.num_planes = 1;
+    ext.flags = 0;  // no VA_SURFACE_EXTBUF_DESC_ENABLE_TILING: linear
+    VASurfaceAttrib attrs[3] = {
         { .type = VASurfaceAttribPixelFormat,
           .flags = VA_SURFACE_ATTRIB_SETTABLE,
           .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_FOURCC_BGRX } } },
         { .type = VASurfaceAttribMemoryType,
           .flags = VA_SURFACE_ATTRIB_SETTABLE,
           .value = { .type = VAGenericValueTypeInteger, .value = { .i = VA_SURFACE_ATTRIB_MEM_TYPE_VA } } },
+        { .type = VASurfaceAttribExternalBufferDescriptor,
+          .flags = VA_SURFACE_ATTRIB_SETTABLE,
+          .value = { .type = VAGenericValueTypePointer, .value = { .p = &ext } } },
     };
-    if (vaCreateSurfaces(app->va, VA_RT_FORMAT_RGB32, (unsigned)w, (unsigned)h, app->vpp_surf, VPP_RING, attrs, 2) !=
-            VA_STATUS_SUCCESS &&
-        vaCreateSurfaces(app->va, VA_RT_FORMAT_RGB32, (unsigned)w, (unsigned)h, app->vpp_surf, VPP_RING, attrs, 1) !=
-            VA_STATUS_SUCCESS) {
+    VAStatus st = vaCreateSurfaces(app->va, VA_RT_FORMAT_RGB32, (unsigned)w, (unsigned)h, app->vpp_surf, VPP_RING,
+                                   attrs, linear ? 3 : 2);
+    if (st != VA_STATUS_SUCCESS && !linear)
+        st = vaCreateSurfaces(app->va, VA_RT_FORMAT_RGB32, (unsigned)w, (unsigned)h, app->vpp_surf, VPP_RING, attrs, 1);
+    if (st != VA_STATUS_SUCCESS) {
         vaDestroyConfig(app->va, app->vpp_cfg);
         return false;
     }
@@ -1904,11 +2098,51 @@ static bool vpp_init(App* app, bool wrap_buffers) {
         return false;
     }
     app->vpp_ready = true;
-    app->vpp_w = w;
-    app->vpp_h = h;
+    return true;
+}
+
+// The tiled surfaces did not import: the same ring again, LINEAR. Buffers on
+// screen stay until the compositor lets them go.
+static bool vpp_relinear(App* app) {
+    if (app->vpp_linear) return false;
+    fprintf(stderr, PROG ": %s; recreating the VideoProc surfaces LINEAR\n", app->diag[0] ? app->diag : "import failed");
+    for (int i = 0; i < VPP_RING; i++)
+        if (app->vpp_buf[i] && app->vpp_buf[i] == app->current_buf) app->current_buf = NULL;  // an orphan from now on
+    vpp_destroy(app, true);
+    app->vpp_linear = true;
+    if (!vpp_create_surfaces(app, true)) {
+        snprintf(app->diag, sizeof(app->diag), "convert: LINEAR VideoProc surfaces could not be created");
+        return false;
+    }
+    return true;
+}
+
+// Three BGRX surfaces at the largest output's cover-preserving size (the
+// video's own when that is smaller): VideoProc scales in the conversion pass.
+// Tiled first; LINEAR when the compositor takes no tiled one. A surface some
+// drivers (i965 on Gen7) export only after it was rendered to is wrapped
+// after its first conversion instead (present_frame); init fails only when
+// none of them would ever do.
+static bool vpp_init(App* app, bool wrap_buffers) {
+    if (app->vpp_ready) return true;
+    if (!vpp_supported(app)) return false;
+    int ow = 0, oh = 0;
+    largest_output_px(app, &ow, &oh);
+    om_vd_vpp_target_size(app->vid_w, app->vid_h, ow, oh, &app->vpp_w, &app->vpp_h);
+    if (!vpp_create_surfaces(app, app->vpp_linear)) {
+        if (app->vpp_linear || !vpp_create_surfaces(app, true)) return false;
+        app->vpp_linear = true;
+    }
     if (!wrap_buffers) return true;
     for (int i = 0; i < VPP_RING; i++) {
-        if (!vpp_wrap(app, i) && !fmt_advertised(app, DRMF_XRGB8888)) {
+        int r = vpp_wrap(app, i);
+        if (r == WRAP_IMPORT && !app->vpp_linear) {
+            if (!vpp_relinear(app)) return false;
+            i = -1;  // wrap the LINEAR ring from its first slot
+            continue;
+        }
+        if (r != WRAP_OK && !fmt_advertised(app, DRMF_XRGB8888)) {
+            fprintf(stderr, PROG ": VideoProc: %s\n", app->diag);
             vpp_destroy(app, false);
             return false;
         }
@@ -1918,35 +2152,59 @@ static bool vpp_init(App* app, bool wrap_buffers) {
 
 static bool vpp_convert(App* app, const AVFrame* f, int slot) {
     VASurfaceID src = (VASurfaceID)(uintptr_t)f->data[3];
-    VARectangle in = { (int16_t)f->crop_left, (int16_t)f->crop_top, (uint16_t)f->width, (uint16_t)f->height };
+    OmVdRect vis = om_vd_visible_rect(f->width, f->height, f->crop_left, f->crop_top);
+    VARectangle in = { (int16_t)vis.x, (int16_t)vis.y, (uint16_t)vis.w, (uint16_t)vis.h };
     VARectangle outr = { 0, 0, (uint16_t)app->vpp_w, (uint16_t)app->vpp_h };
+    bool bt2020 = f->colorspace == AVCOL_SPC_BT2020_NCL || f->colorspace == AVCOL_SPC_BT2020_CL;
     bool bt709 = f->colorspace == AVCOL_SPC_BT709 ||
-                 (f->colorspace != AVCOL_SPC_BT470BG && f->colorspace != AVCOL_SPC_SMPTE170M && f->height >= 720);
+                 (f->colorspace != AVCOL_SPC_BT470BG && f->colorspace != AVCOL_SPC_SMPTE170M && !bt2020 &&
+                  vis.h >= 720);
+    // A display-sized ring is a real downscale: the driver's high-quality
+    // scaler (i965 AVS, iHD SFC) instead of a bilinear one that aliases.
+    bool scaled = app->vpp_w < (int)vis.w || app->vpp_h < (int)vis.h;
     VAProcPipelineParameterBuffer p;
     memset(&p, 0, sizeof(p));
     p.surface = src;
     p.surface_region = &in;
     p.output_region = &outr;
     p.output_background_color = 0xff000000;
-    p.surface_color_standard = bt709 ? VAProcColorStandardBT709 : VAProcColorStandardBT601;
+    p.surface_color_standard = bt2020 ? VAProcColorStandardBT2020
+                               : bt709 ? VAProcColorStandardBT709
+                                       : VAProcColorStandardBT601;
     p.output_color_standard = VAProcColorStandardBT709;
-    p.filter_flags = VA_FRAME_PICTURE | VA_FILTER_SCALING_DEFAULT | ((bt709 ? VA_SRC_BT709 : VA_SRC_BT601) & VA_SRC_COLOR_MASK);
+    p.filter_flags = VA_FRAME_PICTURE | (scaled ? VA_FILTER_SCALING_HQ : VA_FILTER_SCALING_DEFAULT) |
+                     ((bt709 || bt2020 ? VA_SRC_BT709 : VA_SRC_BT601) & VA_SRC_COLOR_MASK);
     p.input_color_properties.color_range = f->color_range == AVCOL_RANGE_JPEG ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
     p.output_color_properties.color_range = VA_SOURCE_RANGE_FULL;
     VABufferID buf;
-    if (vaCreateBuffer(app->va, app->vpp_ctx, VAProcPipelineParameterBufferType, sizeof(p), 1, &p, &buf) != VA_STATUS_SUCCESS)
+    if (vaCreateBuffer(app->va, app->vpp_ctx, VAProcPipelineParameterBufferType, sizeof(p), 1, &p, &buf) != VA_STATUS_SUCCESS) {
+        snprintf(app->diag, sizeof(app->diag), "convert: vaCreateBuffer(pipeline) failed");
         return false;
-    bool ok = vaBeginPicture(app->va, app->vpp_ctx, app->vpp_surf[slot]) == VA_STATUS_SUCCESS &&
-              vaRenderPicture(app->va, app->vpp_ctx, &buf, 1) == VA_STATUS_SUCCESS &&
-              vaEndPicture(app->va, app->vpp_ctx) == VA_STATUS_SUCCESS;
+    }
+    VAStatus st = vaBeginPicture(app->va, app->vpp_ctx, app->vpp_surf[slot]);
+    if (st == VA_STATUS_SUCCESS) st = vaRenderPicture(app->va, app->vpp_ctx, &buf, 1);
+    if (st == VA_STATUS_SUCCESS) st = vaEndPicture(app->va, app->vpp_ctx);
     vaDestroyBuffer(app->va, buf);
-    return ok && vaSyncSurface(app->va, app->vpp_surf[slot]) == VA_STATUS_SUCCESS;
+    if (st != VA_STATUS_SUCCESS) {
+        enum AVPixelFormat sw = f->hw_frames_ctx ? ((AVHWFramesContext*)f->hw_frames_ctx->data)->sw_format
+                                                 : (enum AVPixelFormat)f->format;
+        const char* swn = av_get_pix_fmt_name(sw);
+        snprintf(app->diag, sizeof(app->diag), "convert: VideoProc %s %dx%d -> BGRX %dx%d failed: %s",
+                 swn ? swn : "?", (int)vis.w, (int)vis.h, app->vpp_w, app->vpp_h, vaErrorStr(st));
+        return false;
+    }
+    st = vaSyncSurface(app->va, app->vpp_surf[slot]);
+    if (st != VA_STATUS_SUCCESS) {
+        snprintf(app->diag, sizeof(app->diag), "sync: VideoProc output: %s", vaErrorStr(st));
+        return false;
+    }
+    return true;
 }
 
 // ------------------------------------------------------------------ Presentation
 
 static void destroy_video_buffers(App* app, bool keep_latched) {
-    frame_put(app, &app->retiring_frame);
+    retire_drain(app);
     for (int i = 0; i < app->cache.count; i++) {
         OmVdCacheEntry* e = &app->cache.e[i];
         if (!e->used) continue;
@@ -1994,16 +2252,28 @@ static void start_fade(App* app, int kind, int ms);
 // Shows a decoded frame. Takes the frame when it returns > 0.
 static int present_frame(App* app, AVFrame* f) {
     VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
-    if (vaSyncSurface(app->va, sid) != VA_STATUS_SUCCESS) return -1;
-    OmVdRect content = { (double)f->crop_left, (double)f->crop_top, (double)f->width, (double)f->height };
+    VAStatus sst = vaSyncSurface(app->va, sid);
+    if (sst != VA_STATUS_SUCCESS) {
+        snprintf(app->diag, sizeof(app->diag), "sync: decoded surface %u: %s", (unsigned)sid, vaErrorStr(sst));
+        return -1;
+    }
+    OmVdRect content = om_vd_visible_rect(f->width, f->height, f->crop_left, f->crop_top);
     int n;
     if (app->path == OM_VD_PATH_VPP) {
-        int slot = -1;
-        for (int i = 0; i < VPP_RING && slot < 0; i++)
-            if (!app->vpp_busy[i] && (!app->vpp_buf[i] || app->vpp_buf[i] != app->current_buf)) slot = i;
+        // The free slot used longest ago: a slot the compositor released a
+        // moment ago may still be read by its GPU.
+        bool cur[VPP_RING];
+        for (int i = 0; i < VPP_RING; i++) cur[i] = app->vpp_buf[i] && app->vpp_buf[i] == app->current_buf;
+        int slot = om_vd_lru_free_slot(app->vpp_busy, app->vpp_since, cur, VPP_RING);
         if (slot < 0) return 0;
         if (!vpp_convert(app, f, slot)) return -1;
-        if (!vpp_wrap(app, slot)) return -1;  // rendered once now: exportable on every driver
+        int wr = vpp_wrap(app, slot);  // rendered once now: exportable on every driver
+        if (wr == WRAP_IMPORT && vpp_relinear(app)) {
+            slot = 0;  // a new ring: every slot is free
+            if (!vpp_convert(app, f, slot)) return -1;
+            wr = vpp_wrap(app, slot);
+        }
+        if (wr != WRAP_OK) return -1;
         n = present_buffer(app, app->vpp_buf[slot], app->vpp_w, app->vpp_h,
                            (OmVdRect){ 0, 0, app->vpp_w, app->vpp_h });
         if (n <= 0) return n;
@@ -2016,7 +2286,11 @@ static int present_frame(App* app, AVFrame* f) {
         if (!e) {
             // First sight of this pool surface: export it once, wrap it once.
             VADRMPRIMESurfaceDescriptor d;
-            if (!export_surface(app, sid, &d, NULL)) return -1;
+            if (!export_surface(app, sid, &d, NULL)) {
+                snprintf(app->diag, sizeof(app->diag), "export: vaExportSurfaceHandle refused decoded surface %u",
+                         (unsigned)sid);
+                return -1;
+            }
             struct wl_buffer* buf = desc_to_buffer(app, &d, (int)d.width, (int)d.height, 0, NULL, NULL);
             if ((int)d.width > app->coded_w) app->coded_w = (int)d.width;
             if ((int)d.height > app->coded_h) app->coded_h = (int)d.height;
@@ -2267,7 +2541,7 @@ static void resume_from_still(App* app) {
 // ------------------------------------------------------------------ Video clock
 
 static int held_frames(const App* app) {
-    return om_vd_cache_held(&app->cache) + (app->pending ? 1 : 0) + (app->retiring_frame ? 1 : 0);
+    return om_vd_cache_held(&app->cache) + (app->pending ? 1 : 0) + app->retiring.n;
 }
 
 static void handle_eof(App* app) {
@@ -2353,7 +2627,10 @@ static void video_tick(App* app) {
                 app->path = OM_VD_PATH_VPP;  // NV12 import refused: BGRX instead
                 continue;
             }
-            fail_or_fallback(app, "the compositor did not import the decoded surface");
+            char why[352];
+            snprintf(why, sizeof(why), "the decoded surface could not be shown (%.255s)",
+                     app->diag[0] ? app->diag : "unknown");
+            fail_or_fallback(app, why);
             frame_put(app, &app->pending);
             return;
         }
@@ -2890,11 +3167,23 @@ static void app_cleanup(App* app) {
     wl_display_disconnect(app->dpy);
 }
 
+// A transcode was cut short by SIGTERM/SIGINT: nothing is on screen yet, so
+// the wallpaper simply stops.
+static void exit_interrupted(App* app) {
+    fprintf(stderr, PROG ": stopped while preparing the video\n");
+    app_cleanup(app);
+    fflush(NULL);
+    _exit(0);
+}
+
 int main(int argc, char** argv) {
     // One process, one decode thread: two malloc arenas are plenty, freed
     // memory goes back to the kernel early, and large blocks (still
     // decodes, packets) are mmapped so they never pin the heap.
     mallopt(M_ARENA_MAX, 2);
+    // Frame, fade and housekeeping timers may fire up to 1 ms late: the
+    // kernel batches the wakeups with others (a 60 Hz frame is 16.7 ms).
+    prctl(PR_SET_TIMERSLACK, 1000000UL, 0, 0, 0);
     mallopt(M_TRIM_THRESHOLD, 64 * 1024);
     mallopt(M_MMAP_THRESHOLD, 128 * 1024);
     static App appst;
@@ -2994,6 +3283,7 @@ int main(int argc, char** argv) {
             return 2;
         } else if (!app->video_path[0]) {
             snprintf(app->video_path, sizeof(app->video_path), "%s", a);
+            app->video_arg = i;
         } else {
             fprintf(stderr, PROG ": unexpected argument %s\n", a);
             return 2;
@@ -3010,20 +3300,28 @@ int main(int argc, char** argv) {
     }
     if (app->to_still[0] && !app->once) app->to_still[0] = '\0';  // only an ending has a last frame
     // A small machine (2 GiB Mac mini) runs as with --low-ram on its own.
-    // +1 extra surface covers the 1-frame wl_buffer.release retire grace hold.
+    // +OM_VD_RETIRE_SLOTS extra surfaces cover the wl_buffer.release retire
+    // grace holds (two releases deep), so they never eat the slack the
+    // compositor's late releases need.
     if (!app->low_ram && om_vd_low_ram(mem_total_mib(), LOW_RAM_MIB)) app->low_ram = true;
-    app->extra_surfaces = app->low_ram ? 4 : 5;
+    app->extra_surfaces = (app->low_ram ? 3 : 4) + OM_VD_RETIRE_SLOTS;
     av_log_set_level(getenv("OMARCHY_AMBIENT_VDIRECT_DEBUG") ? AV_LOG_VERBOSE : AV_LOG_FATAL);
 
     if (probe) return run_probe(app);
 
     // Everything that decides between this engine and the other happens
     // before a surface exists, so a hand-over never flashes. The container
-    // opened here is the one the decoder reads: it is opened once.
+    // opened here is the one the decoder reads: it is opened once. A GIF is
+    // opened only once its H.264 copy exists (below, once a compositor that
+    // can show it is known to be there).
     bool has_audio = false;
-    const char* err = media_open(app, &has_audio);
-    if (err) fallback_exec(app, err);
-    if (has_audio && !app->muted) fallback_exec(app, "the video has sound and --mute was not given");
+    const char* err = NULL;
+    app->is_gif = path_is_gif(app->video_path);
+    if (!app->is_gif) {
+        err = media_open(app, &has_audio);
+        if (err) fallback_exec(app, err);
+        if (has_audio && !app->muted) fallback_exec(app, "the video has sound and --mute was not given");
+    }
 
     signal(SIGPIPE, SIG_IGN);
     sigset_t mask;
@@ -3032,6 +3330,8 @@ int main(int argc, char** argv) {
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGHUP);
     sigprocmask(SIG_BLOCK, &mask, NULL);
+    // Also the stop signal of the transcodes below: SIGTERM during a cold 4K
+    // or GIF transcode kills ffmpeg at once.
     app->sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
 
     app->dpy = wl_display_connect(NULL);
@@ -3048,6 +3348,22 @@ int main(int argc, char** argv) {
 
     hypr_paths(app);
     hypr_query_caps(app);
+    // A GIF plays from the same cached H.264 copy omarchy-ambient-video makes
+    // (shared cache key): zero GL, no libmpv.
+    if (app->is_gif) {
+        char cached[PATH_MAX];
+        bool stopped = false;
+        if (!om_transcode_prepare_gif_interruptible(app->video_path, app->sfd, &stopped, cached, sizeof(cached))) {
+            if (stopped) exit_interrupted(app);
+            fallback_exec(app, "the GIF could not be transcoded");
+        }
+        snprintf(app->play_path, sizeof(app->play_path), "%s", cached);
+        err = media_open(app, NULL);
+        if (err) {
+            app->play_path[0] = '\0';  // the other engine starts from the GIF itself
+            fallback_exec(app, err);
+        }
+    }
     // On low-RAM machines (<= 2.5 GiB), decoding raw 4K (3840x2720, pool=20)
     // onto a 1080p display consumes ~450-890 MiB of RAM/Shmem/Swap and starves
     // the system. Prepare/reuse a display-sized H.264 copy in the LRU cache
@@ -3058,24 +3374,35 @@ int main(int argc, char** argv) {
         bool want = om_vd_should_downscale(app->low_ram, app->allow_4k, app->once,
                                            app->vid_w, app->vid_h, ow, oh, &tw, &th);
         char cached[PATH_MAX];
+        // The source: the GIF's transcode when there is one, else the file.
+        char src[PATH_MAX];
+        copy_path(src, sizeof(src), app->play_path[0] ? app->play_path : app->video_path);
         if (!want && app->low_ram && !app->allow_4k && app->once &&
             om_vd_downscale_size(app->vid_w, app->vid_h, ow, oh, &tw, &th) &&
-            om_transcode_downscale_cache_path(app->video_path, tw, th, cached, sizeof(cached)) &&
+            om_transcode_downscale_cache_path(src, tw, th, cached, sizeof(cached)) &&
             om_file_is_ready(cached)) {
             want = true;  // already cached for this intro: free 0 ms hit
         }
         if (want) {
-            const char* va_hint = open_hw_device(app) ? app->va_node : NULL;
-            if (om_transcode_prepare_downscale(app->video_path, tw, th, va_hint, cached, sizeof(cached))) {
+            // h264_vaapi only where the driver encodes H.264: a decode-only
+            // one would fail it after an ffmpeg fork, before libx264 runs.
+            const char* va_hint = open_hw_device(app) && va_can_encode_h264(app) ? app->va_node : NULL;
+            bool stopped = false;
+            if (om_transcode_prepare_downscale_stop(src, tw, th, va_hint, app->sfd, &stopped, cached,
+                                                    sizeof(cached))) {
                 avformat_close_input(&app->fmt);
+                char prev[PATH_MAX];
+                copy_path(prev, sizeof(prev), app->play_path);
                 snprintf(app->play_path, sizeof(app->play_path), "%s", cached);
                 const char* reopen_err = media_open(app, NULL);
                 if (!reopen_err) {
                     app->downscaled = true;
                 } else {
-                    app->play_path[0] = '\0';
+                    copy_path(app->play_path, sizeof(app->play_path), prev);
                     if (media_open(app, NULL) != NULL) fallback_exec(app, reopen_err);
                 }
+            } else if (stopped) {
+                exit_interrupted(app);
             }
         }
     }
@@ -3092,7 +3419,10 @@ int main(int argc, char** argv) {
                            : "neither NV12 sampling (nv12_ext) nor VAAPI VideoProc is available");
     }
     if (app->path == OM_VD_PATH_VPP && !vpp_init(app, true)) {
-        fallback_exec(app, "VideoProc BGRX surfaces could not be exported");
+        char why[352];
+        snprintf(why, sizeof(why), "VideoProc BGRX surfaces could not be shown (%.255s)",
+                 app->diag[0] ? app->diag : "no surfaces");
+        fallback_exec(app, why);
     }
     // Decode and import frame 1 now: a refusal still hands over cleanly.
     {
@@ -3108,6 +3438,13 @@ int main(int argc, char** argv) {
         if (r != 1) fallback_exec(app, "VAAPI could not decode the first frame");
         VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
         vaSyncSurface(app->va, sid);
+        // Hyprland samples NV12 as BT.709 limited range (BT.601 below 720p):
+        // a full-range or BT.2020 clip converts in VideoProc with its own.
+        if (app->path == OM_VD_PATH_NV12 &&
+            om_vd_prefer_vpp_for_color(app->backend_req, f->color_range == AVCOL_RANGE_JPEG,
+                                       f->colorspace == AVCOL_SPC_BT2020_NCL, vpp_ok) &&
+            vpp_init(app, true))
+            app->path = OM_VD_PATH_VPP;
         if (app->path == OM_VD_PATH_NV12) {
             VADRMPRIMESurfaceDescriptor d;
             struct wl_buffer* buf = NULL;
@@ -3117,9 +3454,16 @@ int main(int argc, char** argv) {
                 app->coded_h = (int)d.height;
                 close_desc(&d);
             }
-            if (buf) om_vd_cache_add(&app->cache, sid, buf);
-            else if (app->backend_req == OM_VD_REQ_AUTO && vpp_ok && vpp_init(app, true)) app->path = OM_VD_PATH_VPP;
-            else fallback_exec(app, "the compositor did not import the NV12 surface");
+            if (buf) {
+                om_vd_cache_add(&app->cache, sid, buf);
+            } else if (app->backend_req == OM_VD_REQ_AUTO && vpp_ok && vpp_init(app, true)) {
+                fprintf(stderr, PROG ": %s; converting with VideoProc instead\n", app->diag);
+                app->path = OM_VD_PATH_VPP;
+            } else {
+                char why[352];
+                snprintf(why, sizeof(why), "the compositor did not import the decoded surface (%.255s)", app->diag);
+                fallback_exec(app, why);
+            }
         }
         app->pending = f;
         app->pending_raw = raw;
