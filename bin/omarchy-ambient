@@ -1280,7 +1280,7 @@ save_background() {
 }
 
 clear_background() {
-  rm -f "$BACKGROUND_CONF" "$BG_LINK_SIG"
+  rm -f "$BACKGROUND_CONF"
 }
 
 # An ordinary background ends the live one, and its saved choice with it.
@@ -1556,6 +1556,17 @@ owe_takeover() {
     echo "$prior" >"$OWE_TAKEOVER_MARKER"
     changed=true
   fi
+  # Record the current background symlink signature so unrelated state-dir
+  # writes (e.g. next-theme during a theme switch) never replay the old theme.
+  if [[ -e $STATE_DIR/current/background ]]; then
+    local cur_t cur_s
+    cur_t=$(realpath "$STATE_DIR/current/background" 2>/dev/null || true)
+    cur_s=$(stat -c '%i:%y' "$STATE_DIR/current/background" 2>/dev/null || echo 0)
+    if [[ -n $cur_t ]]; then
+      mkdir -p "$RUN_DIR"
+      printf '%s\n' "$cur_t|$cur_s" >"$BG_LINK_SIG"
+    fi
+  fi
   write_if_changed "$OWE_DROPIN" "$(owe_dropin_content)" && changed=true
   write_if_changed "$BG_WATCH_PATH" "$(bg_watch_path_content)" && changed=true
   write_if_changed "$BG_WATCH_SERVICE" "$(bg_watch_service_content)" && changed=true
@@ -1671,11 +1682,26 @@ owe_after_unit_stop() {
 BG_LINK_SIG=$RUN_DIR/bg-link-sig
 
 on_background_change() {
-  local cur=$STATE_DIR/current/background target sig last_sig= handled_sig= rounds=0
-  [[ -f $OWE_TAKEOVER_MARKER && -e $cur ]] || return 0
+  local cur=$STATE_DIR/current/background lock=${XDG_RUNTIME_DIR:-/tmp}/omarchy-theme-set.lock
+  local target sig last_sig= handled_sig= rounds=0
+  [[ -f $OWE_TAKEOVER_MARKER ]] || return 0
   [[ -f $BG_LINK_SIG ]] && read -r last_sig 2>/dev/null <"$BG_LINK_SIG"
-  while target=$(realpath "$cur" 2>/dev/null) && ((rounds++ < 4)); do
+  while ((rounds++ < 4)); do
+    # Wait for omarchy-theme-set's critical section (next-theme -> theme ->
+    # background swap) to finish before reading the symlink, then release the
+    # shared lock before invoking handle_background_link (which may call
+    # omarchy-theme-bg-set).
+    if [[ -e $lock ]]; then
+      exec 7<"$lock"
+      flock -s -w 5 7 2>/dev/null || true
+    fi
+    if [[ ! -e $cur ]]; then
+      exec 7>&- 2>/dev/null || true
+      break
+    fi
+    target=$(realpath "$cur" 2>/dev/null) || { exec 7>&- 2>/dev/null || true; break; }
     sig="$target|$(stat -c '%i:%y' "$cur" 2>/dev/null || echo 0)"
+    exec 7>&- 2>/dev/null || true
     [[ $sig == "$handled_sig" || $sig == "$last_sig" ]] && break
     mkdir -p "$RUN_DIR"
     printf '%s\n' "$sig" >"$BG_LINK_SIG"
@@ -2251,7 +2277,7 @@ case $1 in
   stop)
     clear_background
     # A plain stop is no hand-over: the supervisor starts owed again.
-    rm -f "$OWE_REPLACING"
+    rm -f "$OWE_REPLACING" "$BG_LINK_SIG"
     systemctl --user stop "$UNIT" 2>/dev/null
     ;;
   status)
