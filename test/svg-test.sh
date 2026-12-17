@@ -74,7 +74,7 @@ assert "kyoto-nocturne parses as valid XML with exact 7 layers and 7 gradients" 
 assert_eq "kyoto-nocturne checks ok natively even without WebKitGTK" "$(WEB_READY=1 "$AMBIENT" check "$kyoto" 2>&1)" "kyoto-nocturne: ok"
 
 # ------------------------------------------------------------ 1 ms classification
-eval "$(sed -n '/^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^scene_engine() {/,/^}/p' "$AMBIENT")"
+eval "$(sed -n '/^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page() {/,/^}/p; /^page_source() {/,/^}/p; /^dir_shader() {/,/^}/p; /^scene_shader() {/,/^}/p; /^shader_ready() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^scene_engine() {/,/^}/p' "$AMBIENT")"
 CONFIG_DIR=$XDG_CONFIG_HOME/omarchy/ambient
 
 make_svg_scene() {

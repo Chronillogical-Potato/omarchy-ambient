@@ -19,7 +19,7 @@ assert_eq "sources are listed by order, then name, with their icon" "$("$AMBIENT
 make_source "$user" stars $'name=My Stars' 'exit 0'
 assert_eq "a user's source replaces a bundled one of the same name" "$("$AMBIENT" list | grep stars | cut -f1)" "My Stars"
 
-eval "$(sed -n '/^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^scene_engine() {/,/^}/p; /^web_ready() {/,/^}/p; /^missing_needs() {/,/^}/p; /^source_dir() {/,/^}/p' "$AMBIENT")"
+eval "$(sed -n '/^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page() {/,/^}/p; /^page_source() {/,/^}/p; /^dir_shader() {/,/^}/p; /^scene_shader() {/,/^}/p; /^shader_ready() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^scene_engine() {/,/^}/p; /^web_ready() {/,/^}/p; /^missing_needs() {/,/^}/p; /^source_dir() {/,/^}/p' "$AMBIENT")"
 CONFIG_DIR=$XDG_CONFIG_HOME/omarchy/ambient
 SOURCE_PATH=$OMARCHY_AMBIENT_PATH
 

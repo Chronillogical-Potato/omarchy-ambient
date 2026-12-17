@@ -279,15 +279,40 @@ def source_roots():
     return [CONFIG / 'sources', PARALLAX_DIR, WEB_DIR, *SOURCE_DIRS]
 
 
-# As omarchy-ambient finds sources: a directory with a source.conf, or an HTML
-# or SVG scene without one, a directory with an index.html/scene.svg or a loose
-# <id>.html/<id>.svg.
+SHADER_EXTS = ('.frag', '.glsl')
+LOOSE_EXTS = ('.html', '.svg') + SHADER_EXTS
+
+
+def dir_shader(sfiles):
+    """The fragment shader a scene's directory is drawn from, by its file names:
+    shader.frag or shader.glsl, or the only *.frag or *.glsl of a directory
+    without a page (beside a page, any other shader is the page's own)."""
+    for name in ('shader.frag', 'shader.glsl'):
+        if name in sfiles:
+            return name
+    if any(n.endswith(('.html', '.svg')) and not n.startswith('.') for n in sfiles):
+        return None
+    found = [n for n in sfiles if n.endswith(SHADER_EXTS) and not n.startswith('.')]
+    return found[0] if len(found) == 1 else None
+
+
+def _scene_files(sfiles):
+    return 'index.html' in sfiles or 'scene.svg' in sfiles or dir_shader(sfiles) is not None
+
+
+def _loose_files(source, rfiles):
+    return any(f'{source}{ext}' in rfiles for ext in LOOSE_EXTS)
+
+
+# As omarchy-ambient finds sources: a directory with a source.conf, or a scene
+# without one: a directory with an index.html, a scene.svg or a fragment
+# shader, or a loose <id>.html, <id>.svg, <id>.frag or <id>.glsl.
 def plain_scene(directory):
     sfiles, _, sexists = _dir_listing(directory)
     return (
         'source.conf' not in sfiles
         and 'run' not in sexists
-        and ('index.html' in sfiles or 'scene.svg' in sfiles)
+        and _scene_files(sfiles)
     )
 
 
@@ -296,7 +321,7 @@ def loose_scene(source, root):
     return (
         root.name != source
         and source not in rexists
-        and (f'{source}.html' in rfiles or f'{source}.svg' in rfiles)
+        and _loose_files(source, rfiles)
     )
 
 
@@ -313,14 +338,14 @@ def locate(source):
             sub = root / source
             sfiles, _, sexists = _dir_listing(sub)
             if 'source.conf' in sfiles or (
-                'run' not in sexists and ('index.html' in sfiles or 'scene.svg' in sfiles)
+                'run' not in sexists and _scene_files(sfiles)
             ):
                 found = (sub, False)
                 break
         if (
             root.name != source
             and source not in rexists
-            and (f'{source}.html' in rfiles or f'{source}.svg' in rfiles)
+            and _loose_files(source, rfiles)
         ):
             found = (root, True)
             break
@@ -354,19 +379,24 @@ def scene_settings(source, user=True):
         directory, loose = where
         dfiles, _, dexists = _dir_listing(directory)
         base = {}
+        plain = False
         if loose:
-            page = f'{source}.html' if f'{source}.html' in dfiles else f'{source}.svg'
-        elif 'source.conf' not in dfiles and 'run' not in dexists and ('index.html' in dfiles or 'scene.svg' in dfiles):
-            page = 'index.html' if 'index.html' in dfiles else 'scene.svg'
+            page = next((f'{source}{ext}' for ext in ('.html', '.svg') if f'{source}{ext}' in dfiles), None)
+            plain = True
+        elif 'source.conf' not in dfiles and 'run' not in dexists and _scene_files(dfiles):
+            page = next((n for n in ('index.html', 'scene.svg') if n in dfiles), None)
+            plain = True
         else:
             page = None
-        if page:
+        if plain:
+            # A shader alone has no page: it is named for its id.
             base = {
-                'page': page,
-                'name': page_title(directory / page) or source,
+                'name': (page_title(directory / page) if page else '') or source,
                 'fps': '30',
                 'placements': 'background screensaver',
             }
+            if page:
+                base['page'] = page
         if not loose and 'source.conf' in dfiles:
             base.update(conf_lines(directory / 'source.conf'))
         if _SCAN_CTX is not None:
@@ -380,7 +410,8 @@ def scene_settings(source, user=True):
 def resolved_scene_page(source, directory, loose, conf=None):
     dfiles = _dir_listing(directory)[0]
     if loose:
-        return f'{source}.html' if f'{source}.html' in dfiles else f'{source}.svg'
+        # A loose shader has no page: <id>.html, which is not there, stands for none.
+        return f'{source}.svg' if f'{source}.html' not in dfiles and f'{source}.svg' in dfiles else f'{source}.html'
     if conf is None:
         conf = scene_settings(source)
     page = conf.get('page')
@@ -393,15 +424,16 @@ def resolved_scene_page(source, directory, loose, conf=None):
     return 'index.html'
 
 
-def is_web(source):
-    """An HTML or SVG scene, as omarchy-ambient tells one: a page and no run."""
+def has_page(source):
+    """A scene with a page of its own: index.html, scene.svg, a loose <id>.html
+    or <id>.svg, another named by page=, or a url=."""
     where = locate(source)
     if where is None:
         return False
     directory, loose = where
-    if loose:
-        return True
     dfiles, _, dexists = _dir_listing(directory)
+    if loose:
+        return f'{source}.html' in dfiles or f'{source}.svg' in dfiles
     if 'run' in dexists:
         return False
     conf = scene_settings(source)
@@ -411,6 +443,53 @@ def is_web(source):
     if page:
         return page in dfiles if '/' not in page else (directory / page).is_file()
     return 'index.html' in dfiles or 'scene.svg' in dfiles
+
+
+def scene_shader(source):
+    """The scene's fragment shader, as omarchy-ambient finds it: a loose
+    <id>.frag or <id>.glsl, or its directory's (dir_shader); None without one."""
+    where = locate(source)
+    if where is None:
+        return None
+    directory, loose = where
+    dfiles, _, dexists = _dir_listing(directory)
+    if loose:
+        name = next((f'{source}{ext}' for ext in SHADER_EXTS if f'{source}{ext}' in dfiles), None)
+    elif 'run' in dexists:
+        name = None
+    else:
+        name = dir_shader(dfiles)
+    return directory / name if name else None
+
+
+def is_web(source):
+    """An HTML, SVG or shader scene, as omarchy-ambient tells one: a page or a
+    fragment shader, and no run."""
+    return has_page(source) or scene_shader(source) is not None
+
+
+def _have_gl_bin():
+    if _SCAN_CTX is not None:
+        if 'gl_bin' not in _SCAN_CTX:
+            _SCAN_CTX['gl_bin'] = gl_bin()
+        return _SCAN_CTX['gl_bin'] is not None
+    return gl_bin() is not None
+
+
+def is_shader_scene(source):
+    """True when omarchy-ambient-gl --shader draws the scene, as far as can be
+    told without running it: it has a fragment shader, the renderer is here,
+    and its page (if any) was not asked for with engine=web. `omarchy-ambient
+    preview` runs the renderer's own --check, and falls back to the page."""
+    if scene_shader(source) is None:
+        return False
+    if has_page(source):
+        conf = scene_settings(source)
+        if conf.get('url') or conf.get('engine', '').lower() in ('web', 'webkitgtk'):
+            return False
+        if os.environ.get('OMARCHY_AMBIENT_FORCE_WEB', '0') == '1':
+            return False
+    return _have_gl_bin()
 
 
 def gl_bin():
@@ -474,7 +553,7 @@ def is_gl_scene(source):
     if 'run' in dexists:
         return False
     conf = scene_settings(source)
-    if conf.get('engine', '').lower() == 'web' or conf.get('url'):
+    if conf.get('engine', '').lower() in ('web', 'webkitgtk') or conf.get('url'):
         return False
     page = resolved_scene_page(source, directory, False, conf)
     has_page = (page in dfiles) if '/' not in page else (directory / page).is_file()
@@ -482,11 +561,7 @@ def is_gl_scene(source):
         return False
     if not _matches_bundled_gl_source(source, directory):
         return False
-    if _SCAN_CTX is not None:
-        if 'gl_bin' not in _SCAN_CTX:
-            _SCAN_CTX['gl_bin'] = gl_bin()
-        return _SCAN_CTX['gl_bin'] is not None
-    return gl_bin() is not None
+    return _have_gl_bin()
 
 
 def svg_is_web(svg_path):
@@ -511,7 +586,7 @@ def is_parallax_scene(source):
     if conf.get('url'):
         return False
     engine = conf.get('engine', '').lower()
-    if engine == 'web':
+    if engine in ('web', 'webkitgtk'):
         return False
     page = resolved_scene_page(source, directory, loose, conf)
     if not page.lower().endswith('.svg'):
@@ -537,14 +612,14 @@ def source_ids():
                 sub = root / name
                 sfiles, _, sexists = _dir_listing(sub)
                 if 'source.conf' in sfiles or (
-                    'run' not in sexists and ('index.html' in sfiles or 'scene.svg' in sfiles)
+                    'run' not in sexists and _scene_files(sfiles)
                 ):
                     source = name
                 else:
                     continue
             else:
                 dot = name.rfind('.')
-                if dot <= 0 or name[dot:] not in ('.html', '.svg'):
+                if dot <= 0 or name[dot:] not in LOOSE_EXTS:
                     continue
                 stem = name[:dot]
                 if root.name != stem and stem not in rexists:
@@ -908,6 +983,12 @@ def _partition_custom_scenes(catalog):
             item = _scene_item(source, 'parallax', conf)
             item['category'] = 'parallax'
             parallax.append(item)
+        elif is_shader_scene(source):
+            # A fragment shader, drawn by omarchy-ambient-gl --shader: filed
+            # with the web scenes, previewed as fast as the other native ones.
+            item = _scene_item(source, 'gl', conf)
+            item['category'] = 'web'
+            web_items.append(item)
         else:
             item = _scene_item(source, 'web', conf)
             item['category'] = 'web'
@@ -2200,7 +2281,9 @@ def main(args):
         return
 
     if len(args) in (4, 5) and args[0] == '--preview-web':
-        # The carousel's live preview of an HTML scene: <id> <output> <x,y,w,h> [skew].
+        # The carousel's live preview of an HTML, SVG or shader scene:
+        # <id> <output> <x,y,w,h> [skew]. omarchy-ambient picks what draws it:
+        # for a fragment shader, omarchy-ambient-gl --shader <file> --preview.
         os.execvp(AMBIENT, [AMBIENT, 'preview', *args[1:]])
         return
 

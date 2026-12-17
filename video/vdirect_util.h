@@ -575,7 +575,7 @@ static inline int om_vd_fallback_argv(int argc, char* const* argv, int video_idx
     out[n++] = bin;
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
-        if (strcmp(a, "--backend") == 0 || strcmp(a, "--intro") == 0) {
+        if (strcmp(a, "--backend") == 0 || strcmp(a, "--intro") == 0 || strcmp(a, "--preview-skew") == 0) {
             i++;
             continue;
         }
@@ -598,7 +598,7 @@ static inline int om_vd_intro_argv(int argc, char* const* argv, int video_idx, c
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
         if (strcmp(a, "--backend") == 0 || strcmp(a, "--intro") == 0 || strcmp(a, "--socket") == 0 ||
-            strcmp(a, "--to-still") == 0 || strcmp(a, "--to-fade-ms") == 0) {
+            strcmp(a, "--to-still") == 0 || strcmp(a, "--to-fade-ms") == 0 || strcmp(a, "--preview-skew") == 0) {
             i++;
             continue;
         }
@@ -651,6 +651,7 @@ typedef struct {
     bool used;
     bool busy;
     double busy_since;
+    uint64_t ino;  // the dmabuf's inode at export (OMARCHY_AMBIENT_VDIRECT_VERIFY_INO)
 } OmVdCacheEntry;
 
 typedef struct {
@@ -713,13 +714,16 @@ static inline int om_vd_cache_expire(OmVdCache* c, double now, double timeout, c
 
 // ------------------------------------------------------------------ Path choice
 
-enum { OM_VD_REQ_AUTO = 0, OM_VD_REQ_NV12 = 1, OM_VD_REQ_VPP = 2 };
-enum { OM_VD_PATH_NONE = 0, OM_VD_PATH_NV12 = 1, OM_VD_PATH_VPP = 2 };
+enum { OM_VD_REQ_AUTO = 0, OM_VD_REQ_NV12 = 1, OM_VD_REQ_VPP = 2, OM_VD_REQ_EGL = 3, OM_VD_REQ_SHM = 4 };
+enum { OM_VD_PATH_NONE = 0, OM_VD_PATH_NV12 = 1, OM_VD_PATH_VPP = 2, OM_VD_PATH_EGL = 3, OM_VD_PATH_SHM = 4 };
 
+// --backend (or OMARCHY_AMBIENT_VDIRECT_PATH): auto, nv12, vpp, egl or shm.
 static inline int om_vd_parse_backend(const char* s) {
     if (!s || !*s || strcmp(s, "auto") == 0) return OM_VD_REQ_AUTO;
     if (strcmp(s, "nv12") == 0 || strcmp(s, "vaapi-nv12") == 0) return OM_VD_REQ_NV12;
     if (strcmp(s, "vpp") == 0 || strcmp(s, "vaapi-vpp") == 0) return OM_VD_REQ_VPP;
+    if (strcmp(s, "egl") == 0 || strcmp(s, "dmabuf-egl") == 0) return OM_VD_REQ_EGL;
+    if (strcmp(s, "shm") == 0 || strcmp(s, "software") == 0) return OM_VD_REQ_SHM;
     return -1;
 }
 
@@ -752,8 +756,121 @@ static inline bool om_vd_prefer_vpp_for_yuv(int req, bool full_range, bool bt202
     return !yuv_overrides && om_vd_prefer_vpp_for_color(req, full_range, bt2020, vpp_ok);
 }
 
+// ------------------------------------------------------------------ The presentation ladder
+//
+// Every muted clip plays in this process; libmpv is reserved for sound.
+//   A  NV12/P010 dmabufs the compositor samples (ambient.so's nv12_ext)
+//   A' the same on a stock compositor, validated with a create/created
+//      round trip, for the SDR BT.709 narrow clips it samples right
+//   B  VAAPI VideoProc to BGRX dmabufs
+//   C  EGL/GLES2, loaded with dlopen only when chosen, sampling the NV12
+//      dmabufs itself (no ambient.so, HDR outputs, unusual YUV, previews)
+//   D  software decode into wl_shm buffers: no GPU device at all (NVIDIA,
+//      no VAAPI, a codec VAAPI lacks, or C failed)
+#define OM_VD_BACKEND_AUTO OM_VD_REQ_AUTO
+#define OM_VD_BACKEND_NV12 OM_VD_REQ_NV12
+#define OM_VD_BACKEND_VPP OM_VD_REQ_VPP
+#define OM_VD_BACKEND_EGL OM_VD_REQ_EGL
+#define OM_VD_BACKEND_SHM OM_VD_REQ_SHM
+
 static inline const char* om_vd_path_name(int path) {
-    return path == OM_VD_PATH_NV12 ? "vaapi-nv12" : path == OM_VD_PATH_VPP ? "vaapi-vpp" : "none";
+    switch (path) {
+        case OM_VD_PATH_NV12: return "nv12";
+        case OM_VD_PATH_VPP: return "vpp";
+        case OM_VD_PATH_EGL: return "egl";
+        case OM_VD_PATH_SHM: return "shm";
+        default: return "none";
+    }
+}
+
+// What `status` reports: Path A' is "nv12-stock".
+static inline const char* om_vd_status_path_name(int path, bool stock) {
+    return path == OM_VD_PATH_NV12 && stock ? "nv12-stock" : om_vd_path_name(path);
+}
+
+// One bit per rung, for the rungs a clip already failed on.
+#define OM_VD_RUNG_NV12 (1u << 0)
+#define OM_VD_RUNG_NV12_STOCK (1u << 1)
+#define OM_VD_RUNG_VPP (1u << 2)
+#define OM_VD_RUNG_EGL (1u << 3)
+#define OM_VD_RUNG_SHM (1u << 4)
+
+static inline unsigned om_vd_rung_bit(int path, bool stock) {
+    switch (path) {
+        case OM_VD_PATH_NV12: return stock ? OM_VD_RUNG_NV12_STOCK : OM_VD_RUNG_NV12;
+        case OM_VD_PATH_VPP: return OM_VD_RUNG_VPP;
+        case OM_VD_PATH_EGL: return OM_VD_RUNG_EGL;
+        case OM_VD_PATH_SHM: return OM_VD_RUNG_SHM;
+        default: return 0;
+    }
+}
+
+typedef struct {
+    int req;                  // OM_VD_REQ_*
+    bool hw_ok;               // a VAAPI device (never NVIDIA) decodes this codec
+    bool nv12_ext;            // ambient.so samples NV12/P010 on layer surfaces
+    bool compositor_nv12;     // linux-dmabuf lists NV12 (or ambient.so imports it at once)
+    bool hdr_out;             // a target output runs an HDR preset
+    int hdr_yuv_cm;           // om_vd_caps_hdr_yuv_cm()
+    bool pq;                  // a PQ/HLG clip: only ambient.so's colour management shows it right
+    bool preview;             // --preview: a slanted box with an alpha mask
+    bool prefer_vpp_for_yuv;  // om_vd_prefer_vpp_for_yuv(): full range or BT.2020 without overrides
+    bool stock_color_ok;      // om_vd_stock_nv12_color_ok(): what a stock compositor samples right
+    bool vpp_ok;              // VideoProc and XRGB8888 dmabufs
+    bool egl_ok;              // EGL not known to be unusable here
+    bool shm_ok;              // wl_shm
+    bool sw_ok;               // a software decoder for the codec
+    bool has_audio, muted;
+} OmVdPathIn;
+
+static inline bool om_vd_allow_nv12_on_output(bool nv12_ext, bool hdr_output, int hdr_yuv_cm_state);
+
+// The first rung that can show the clip, skipping those in `failed`
+// (OM_VD_RUNG_*). *stock is set for Path A'. OM_VD_PATH_NONE: the clip goes
+// to omarchy-ambient-video (sound, or PQ without ambient.so) or nowhere.
+static inline int om_vd_choose_path2(const OmVdPathIn* in, unsigned failed, bool* stock) {
+    if (stock) *stock = false;
+    if (!in || (in->has_audio && !in->muted)) return OM_VD_PATH_NONE;
+    bool a_any = in->hw_ok && in->compositor_nv12 && !in->preview;
+    bool b_any = in->hw_ok && in->vpp_ok && !in->preview && !(failed & OM_VD_RUNG_VPP);
+    bool c_any = in->hw_ok && in->egl_ok && !(failed & OM_VD_RUNG_EGL);
+    bool d_any = in->shm_ok && in->sw_ok && !(failed & OM_VD_RUNG_SHM);
+    switch (in->req) {
+        case OM_VD_REQ_NV12:
+            if (!a_any) return OM_VD_PATH_NONE;
+            if (in->nv12_ext && !(failed & OM_VD_RUNG_NV12)) return OM_VD_PATH_NV12;
+            if (!in->nv12_ext && !(failed & OM_VD_RUNG_NV12_STOCK)) {
+                if (stock) *stock = true;
+                return OM_VD_PATH_NV12;
+            }
+            return OM_VD_PATH_NONE;
+        case OM_VD_REQ_VPP: return b_any ? OM_VD_PATH_VPP : OM_VD_PATH_NONE;
+        case OM_VD_REQ_EGL: return c_any ? OM_VD_PATH_EGL : OM_VD_PATH_NONE;
+        case OM_VD_REQ_SHM: return d_any ? OM_VD_PATH_SHM : OM_VD_PATH_NONE;
+        default: break;
+    }
+    // A: ambient.so samples the NV12 surfaces (on HDR only with its colour
+    // management); a full-range or BT.2020 clip it cannot override goes
+    // through VideoProc while VideoProc works.
+    if (a_any && !(failed & OM_VD_RUNG_NV12) && om_vd_allow_nv12_on_output(in->nv12_ext, in->hdr_out, in->hdr_yuv_cm) &&
+        !(in->prefer_vpp_for_yuv && b_any))
+        return OM_VD_PATH_NV12;
+    if (in->pq) return OM_VD_PATH_NONE;  // B, C and D have no tone mapping
+    // A': a stock compositor, SDR output, a clip in the colours it assumes.
+    if (a_any && !in->nv12_ext && !(failed & OM_VD_RUNG_NV12_STOCK) && !in->hdr_out && !in->prefer_vpp_for_yuv &&
+        in->stock_color_ok) {
+        if (stock) *stock = true;
+        return OM_VD_PATH_NV12;
+    }
+    if (b_any) return OM_VD_PATH_VPP;
+    if (c_any) return OM_VD_PATH_EGL;
+    if (d_any) return OM_VD_PATH_SHM;
+    return OM_VD_PATH_NONE;
+}
+
+// Which rungs decode in hardware (VAAPI surfaces) and which in software.
+static inline bool om_vd_path_is_hw(int path) {
+    return path == OM_VD_PATH_NV12 || path == OM_VD_PATH_VPP || path == OM_VD_PATH_EGL;
 }
 
 // ------------------------------------------------------------------ YUV color hints and caps
@@ -1044,6 +1161,175 @@ static inline bool om_vd_monitors_json_has_hdr(const char* json, const char* out
 // nvidia-vaapi-driver never initializes CUDA or risks teardown hangs.
 static inline bool om_vd_vendor_is_nvidia(unsigned vendor_id) {
     return vendor_id == 0x10deu;
+}
+
+// An EGL vendor string of NVIDIA's driver: Path C is never taken there.
+static inline bool om_vd_egl_vendor_is_nvidia(const char* vendor) {
+    return vendor && (strstr(vendor, "NVIDIA") || strstr(vendor, "nvidia"));
+}
+
+// ------------------------------------------------------------------ Colour helpers of Paths A', C and D
+
+// FFmpeg's AVColorTransferCharacteristic values of HDR clips.
+#define OM_VD_TRC_SMPTE2084 16
+#define OM_VD_TRC_ARIB_STD_B67 18
+
+static inline bool om_vd_is_pq_trc(int trc) {
+    return trc == OM_VD_TRC_SMPTE2084 || trc == OM_VD_TRC_ARIB_STD_B67;
+}
+
+// An unspecified matrix the way players guess it: BT.601 below 720 lines.
+static inline int om_vd_resolve_colorspace(int colorspace, int height) {
+    switch (colorspace) {
+        case OM_VD_COL_SPC_BT709:
+        case OM_VD_COL_SPC_BT470BG:
+        case OM_VD_COL_SPC_SMPTE170M:
+        case OM_VD_COL_SPC_BT2020_NCL:
+        case OM_VD_COL_SPC_BT2020_CL: return colorspace;
+        default: return height > 0 && height < 720 ? OM_VD_COL_SPC_SMPTE170M : OM_VD_COL_SPC_BT709;
+    }
+}
+
+// What a stock compositor (no ambient.so) samples right in an NV12 dmabuf:
+// BT.709 narrow range (an unspecified matrix at 720 lines and up).
+static inline bool om_vd_stock_nv12_color_ok(int colorspace, int color_range, int height) {
+    if (color_range == OM_VD_COL_RANGE_JPEG) return false;
+    if (colorspace == OM_VD_COL_SPC_BT709) return true;
+    return (colorspace == OM_VD_COL_SPC_UNSPECIFIED || colorspace == OM_VD_COL_SPC_RGB) && height >= 720;
+}
+
+// The Y'CbCr -> R'G'B' conversion of a matrix and range for normalised
+// samples: rgb = m * (yuv - off), m row-major. 10-bit samples read as
+// 16-bit textures (P010) land within 0.4% of these 8-bit offsets.
+static inline void om_vd_yuv_matrix(int colorspace, int range, float m[9], float off[3]) {
+    double kr, kb;
+    switch (colorspace) {
+        case OM_VD_COL_SPC_BT470BG:
+        case OM_VD_COL_SPC_SMPTE170M: kr = 0.299; kb = 0.114; break;
+        case OM_VD_COL_SPC_BT2020_NCL:
+        case OM_VD_COL_SPC_BT2020_CL: kr = 0.2627; kb = 0.0593; break;
+        default: kr = 0.2126; kb = 0.0722; break;
+    }
+    double kg = 1.0 - kr - kb;
+    bool full = range == OM_VD_COL_RANGE_JPEG;
+    double ys = full ? 1.0 : 255.0 / 219.0;
+    double cs = full ? 1.0 : 255.0 / 224.0;
+    double base[9] = {
+        1.0, 0.0, 2.0 * (1.0 - kr),
+        1.0, -2.0 * kb * (1.0 - kb) / kg, -2.0 * kr * (1.0 - kr) / kg,
+        1.0, 2.0 * (1.0 - kb), 0.0,
+    };
+    for (int r = 0; r < 3; r++) {
+        m[r * 3 + 0] = (float)(base[r * 3 + 0] * ys);
+        m[r * 3 + 1] = (float)(base[r * 3 + 1] * cs);
+        m[r * 3 + 2] = (float)(base[r * 3 + 2] * cs);
+    }
+    off[0] = full ? 0.0f : (float)(16.0 / 255.0);
+    off[1] = off[2] = (float)(128.0 / 255.0);
+}
+
+// The preview's slanted box (the carousel's slices): for buffer row `row`
+// of an h-row, w-column box slanted by `skew` pixels (positive: the top
+// edge shifted right) with an `inset` margin, the left and right edges of
+// the parallelogram at that row's centre. False when the row lies in the
+// top or bottom inset. omarchy-ambient-video's mask shader, on the CPU.
+static inline bool om_vd_skew_span(int row, int h, int w, float skew, float inset, float* out_l, float* out_r) {
+    if (h <= 0 || w <= 0) return false;
+    float y = (float)row + 0.5f;
+    float t = y / (float)h;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float k = fabsf(skew);
+    float l, r;
+    if (skew >= 0.0f) {
+        l = (k + inset) + (inset - (k + inset)) * t;
+        r = ((float)w - inset) + (((float)w - k - inset) - ((float)w - inset)) * t;
+    } else {
+        l = inset + ((k + inset) - inset) * t;
+        r = ((float)w - k - inset) + (((float)w - inset) - ((float)w - k - inset)) * t;
+    }
+    if (out_l) *out_l = l;
+    if (out_r) *out_r = r;
+    return y >= inset && y <= (float)h - inset && r > l;
+}
+
+static inline float om_vd_smoothstep(float e0, float e1, float x) {
+    float t = (x - e0) / (e1 - e0);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Coverage (0..1) of pixel (x, row) by the slanted box: the same soft
+// edges the GL mask draws (0.75 px across, 0.5 px at top and bottom).
+static inline float om_vd_skew_alpha(int x, int row, int w, int h, float skew, float inset) {
+    float l = 0, r = 0;
+    om_vd_skew_span(row, h, w, skew, inset, &l, &r);
+    float xc = (float)x + 0.5f, y = (float)row + 0.5f;
+    float mx = om_vd_smoothstep(l - 0.75f, l + 0.75f, xc) * om_vd_smoothstep(r + 0.75f, r - 0.75f, xc);
+    float my = om_vd_smoothstep(inset - 0.5f, inset + 0.5f, y) *
+               om_vd_smoothstep((float)h - inset + 0.5f, (float)h - inset - 0.5f, y);
+    return mx * my;
+}
+
+// Size of Path D's XRGB buffers: the cover-preserving size of the largest
+// output (max_w x max_h) when that is smaller than the picture, else the
+// picture's own: the compositor's viewport crops and scales the rest, and a
+// 4K clip on a 1080p output converts into 1080p buffers (2 x 8 MiB, not
+// 2 x 32 MiB). True when it scaled down.
+static inline bool om_vd_shm_target(int src_w, int src_h, int max_w, int max_h, int* out_w, int* out_h) {
+    int tw = src_w > 0 ? src_w : 1, th = src_h > 0 ? src_h : 1;
+    bool scaled = false;
+    if (src_w > 0 && src_h > 0 && max_w > 0 && max_h > 0) {
+        double sx = (double)max_w / (double)src_w, sy = (double)max_h / (double)src_h;
+        double s = sx > sy ? sx : sy;
+        if (s < 1.0) {
+            tw = (int)ceil((double)src_w * s - 1e-9);
+            th = (int)ceil((double)src_h * s - 1e-9);
+            if (tw < 1) tw = 1;
+            if (th < 1) th = 1;
+            if (tw > src_w) tw = src_w;
+            if (th > src_h) th = src_h;
+            scaled = tw < src_w || th < src_h;
+        }
+    }
+    // Never a buffer past 8K a side, whatever the clip.
+    if (tw > 8192 || th > 8192) {
+        double c = 8192.0 / (double)(tw > th ? tw : th);
+        tw = (int)((double)tw * c);
+        th = (int)((double)th * c);
+        if (tw < 1) tw = 1;
+        if (th < 1) th = 1;
+        scaled = true;
+    }
+    if (out_w) *out_w = tw;
+    if (out_h) *out_h = th;
+    return scaled;
+}
+
+// Software decode threads: half the cores, four at most. Frame threads each
+// keep a picture in flight, so a 24-thread CPU would otherwise hold some
+// 70 MiB more for a 1080p clip than four threads do.
+static inline int om_vd_sw_threads(long ncpu) {
+    long n = ncpu / 2;
+    if (n < 1) n = 1;
+    if (n > 4) n = 4;
+    return (int)n;
+}
+
+// --preview-rect x,y,w,h in logical pixels: x, y >= 0, w, h > 0.
+static inline bool om_vd_parse_rect(const char* s, OmVdIRect* r) {
+    if (!s || !*s || !r) return false;
+    char trailing = 0;
+    int x, y, w, h;
+    if (sscanf(s, "%d,%d,%d,%d%c", &x, &y, &w, &h, &trailing) != 4) return false;
+    if (x < 0 || y < 0 || w <= 0 || h <= 0) return false;
+    *r = (OmVdIRect){ x, y, w, h };
+    return true;
+}
+
+static inline int om_vd_clamp_skew(int skew) {
+    return skew < -200 ? -200 : skew > 200 ? 200 : skew;
 }
 
 #endif // OMARCHY_AMBIENT_VDIRECT_UTIL_H

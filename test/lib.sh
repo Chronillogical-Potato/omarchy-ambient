@@ -17,6 +17,8 @@ export OMARCHY_AMBIENT_POWER_SUPPLIES=$scratch/power XDG_RUNTIME_DIR=$scratch/ru
 export OMARCHY_AMBIENT_TEST_MEM_AVAIL_KB=4194304
 # A scratch HOME does not isolate systemctl when the real session bus is inherited.
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+# Keep host.py tests deterministic even when build/omarchy-ambient-wpe is built.
+export OMARCHY_AMBIENT_WPE_BIN=
 mkdir -p "$HOME/.local/state/omarchy/current" "$scratch/stubs" "$scratch/power/AC" "$XDG_RUNTIME_DIR"
 echo Mains >"$scratch/power/AC/type"
 echo 1 >"$scratch/power/AC/online"

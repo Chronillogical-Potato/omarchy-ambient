@@ -64,10 +64,19 @@
 #define GOV_CPU_LOW_PCT 20.0
 #define GOV_RECOVER_TICKS 5
 
+#define MAX_SHADER_FILE_BYTES (256 * 1024)
+
 enum {
     SCENE_NONE = 0,
     SCENE_CRYSTAL_DRIFT = 1,
     SCENE_SIGNAL_FIELD = 2,
+    SCENE_CUSTOM_SHADER = 3,
+};
+
+enum {
+    SHADER_ENTRY_NONE = 0,
+    SHADER_ENTRY_MAIN_IMAGE = 1,
+    SHADER_ENTRY_MAIN = 2,
 };
 
 enum {
@@ -129,7 +138,44 @@ typedef struct {
     OmRgb sky_stop1_srgb;
     OmRgb sky_stop2_srgb;
     OmRgb sky_stop3_srgb;
+
+    // custom shader Omarchy live theme colors (sRGB [0..1])
+    OmRgb fg_srgb;
+    OmRgb accent_srgb;
+    OmRgb ansi_srgb[16];
 } GlThemeColors;
+
+typedef struct {
+    GLint loc;
+    GLenum type;
+} TypedUniform;
+
+typedef struct {
+    GLint u_fade;
+    GLint u_preview;
+    GLint u_vp;
+    GLint u_skew;
+    GLint u_inset;
+
+    TypedUniform iResolution;
+    TypedUniform iTime;
+    TypedUniform iTimeDelta;
+    TypedUniform iFrame;
+    TypedUniform iMouse;
+    TypedUniform iDate;
+
+    TypedUniform u_resolution;
+    TypedUniform u_time;
+    TypedUniform u_mouse;
+    TypedUniform legacy_resolution;
+    TypedUniform legacy_time;
+    TypedUniform legacy_mouse;
+
+    GLint u_theme_bg;
+    GLint u_theme_fg;
+    GLint u_theme_accent;
+    GLint u_theme_palette;
+} CustomShaderUniforms;
 
 typedef struct {
     int kind;
@@ -157,6 +203,10 @@ typedef struct {
     int scene_kind;
     const char* raw_scene_arg;
     bool has_explicit_scene;
+    char shader_path[PATH_MAX];
+    char shader_name[128];
+    int shader_entry_kind;
+    char* custom_glsl_src;
     bool is_preview;
     int preview_skew;
     bool has_preview_rect;
@@ -180,12 +230,15 @@ typedef struct {
     bool on_battery;
     double last_battery_check;
 
-    // Theme + inotify
+    // Theme + shader inotify
     GlThemeColors theme;
     int inotify_fd;
     int wd_state_current;
     int wd_theme_dir;
     char watched_theme_dir[PATH_MAX];
+    int wd_shader_dir;
+    char watched_shader_dir[PATH_MAX];
+    char shader_basename[256];
 
     // Wayland
     struct wl_display* display;
@@ -254,6 +307,10 @@ typedef struct {
     GLint u_sf_low_lin, u_sf_high_lin;
     GLint u_sf_fade, u_sf_preview, u_sf_vp, u_sf_skew, u_sf_inset;
 
+    // GL resources: custom shader
+    GLuint prog_custom;
+    CustomShaderUniforms custom_u;
+
     // Scene simulation state
     uint32_t rng_state;
     CrystalDriftItem crystals[CRYSTAL_COUNT];
@@ -265,7 +322,10 @@ typedef struct {
     bool pointer_inside;
     bool pointer_has_pos;
     bool pointer_active;
+    bool pointer_ever_moved;
+    bool pointer_button_down;
     double pointer_last_x, pointer_last_y;
+    double pointer_click_x, pointer_click_y;
     double last_pointer_time;
     float ptr_ndc_x, ptr_ndc_y;
 
@@ -302,6 +362,8 @@ typedef struct {
     double start_time;
     double last_frame_time;
     double anim_time;
+    float last_dt;
+    int frame_index;
 } App;
 
 static volatile sig_atomic_t g_quit = 0;
@@ -631,6 +693,815 @@ static bool is_valid_layer_name(const char* s) {
            strcmp(s, "overlay") == 0;
 }
 
+static bool has_shader_extension(const char* path) {
+    if (!path || !*path) return false;
+    size_t len = strlen(path);
+    if (len > 5 && strcasecmp(path + len - 5, ".glsl") == 0) return true;
+    if (len > 5 && strcasecmp(path + len - 5, ".frag") == 0) return true;
+    return false;
+}
+
+static bool parse_battery_mode_strict(const char* s, int* out_mode) {
+    if (!s || !*s) return false;
+    if (strcmp(s, "20fps") == 0) {
+        *out_mode = BAT_MODE_20FPS;
+        return true;
+    }
+    if (strcmp(s, "full") == 0) {
+        *out_mode = BAT_MODE_FULL;
+        return true;
+    }
+    if (strcmp(s, "off") == 0 || strcmp(s, "poster") == 0 || strcmp(s, "battery_poster") == 0) {
+        *out_mode = BAT_MODE_OFF;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_energy_saver_str(const char* s, bool* out_enabled) {
+    if (!s || !*s) return false;
+    if (strcmp(s, "0") == 0 || strcasecmp(s, "off") == 0 ||
+        strcasecmp(s, "false") == 0 || strcasecmp(s, "no") == 0) {
+        *out_enabled = false;
+        return true;
+    }
+    if (strcmp(s, "1") == 0 || strcasecmp(s, "on") == 0 ||
+        strcasecmp(s, "true") == 0 || strcasecmp(s, "yes") == 0) {
+        *out_enabled = true;
+        return true;
+    }
+    return false;
+}
+
+// ------------------------------------------------------------------ Custom Shader Reader & GLES 3.00 Preprocessor
+
+typedef struct {
+    uint32_t pos;
+    uint32_t len;
+    int16_t brace_depth;
+    int16_t paren_depth;
+} GlslTok;
+
+static bool glsl_is_ident_start(char c) {
+    unsigned char u = (unsigned char)c;
+    return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || u == '_';
+}
+
+static bool glsl_is_ident_char(char c) {
+    unsigned char u = (unsigned char)c;
+    return glsl_is_ident_start(c) || (u >= '0' && u <= '9');
+}
+
+static bool glsl_tok_eq(const char* src, const GlslTok* t, const char* lit) {
+    size_t n = strlen(lit);
+    return (size_t)t->len == n && memcmp(src + t->pos, lit, n) == 0;
+}
+
+static bool glsl_is_precision_qual(const char* src, const GlslTok* t) {
+    return glsl_tok_eq(src, t, "lowp") ||
+           glsl_tok_eq(src, t, "mediump") ||
+           glsl_tok_eq(src, t, "highp");
+}
+
+static bool glsl_is_unsupported_external_ident(const char* s, size_t len, char* err, size_t err_sz) {
+    if (len == 9 && memcmp(s, "iChannel", 8) == 0 && s[8] >= '0' && s[8] <= '9') {
+        snprintf(err, err_sz, "unsupported external texture channel '%.*s' (requires Web/WPE fallback)",
+                 (int)len, s);
+        return true;
+    }
+    if ((len == 9 && memcmp(s, "sampler2D", 9) == 0) ||
+        (len == 9 && memcmp(s, "sampler3D", 9) == 0) ||
+        (len == 11 && memcmp(s, "samplerCube", 11) == 0) ||
+        (len == 14 && memcmp(s, "sampler2DArray", 14) == 0) ||
+        (len == 15 && memcmp(s, "sampler2DShadow", 15) == 0) ||
+        (len == 17 && memcmp(s, "samplerCubeShadow", 17) == 0) ||
+        (len == 18 && memcmp(s, "samplerExternalOES", 18) == 0) ||
+        (len == 10 && memcmp(s, "isampler2D", 10) == 0) ||
+        (len == 10 && memcmp(s, "usampler2D", 10) == 0) ||
+        (len == 10 && memcmp(s, "isampler3D", 10) == 0) ||
+        (len == 10 && memcmp(s, "usampler3D", 10) == 0) ||
+        (len == 12 && memcmp(s, "isamplerCube", 12) == 0) ||
+        (len == 12 && memcmp(s, "usamplerCube", 12) == 0)) {
+        snprintf(err, err_sz, "unsupported external sampler '%.*s' (requires Web/WPE fallback)",
+                 (int)len, s);
+        return true;
+    }
+    if (len == 11 && memcmp(s, "gl_Position", 11) == 0) {
+        snprintf(err, err_sz, "vertex shader built-in 'gl_Position' is invalid in fragment shader");
+        return true;
+    }
+    return false;
+}
+
+static bool read_shader_file_capped(const char* path, char** out_buf, size_t* out_len,
+                                    char* err, size_t err_sz) {
+    *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    if (!path || !*path) {
+        snprintf(err, err_sz, "missing shader file path");
+        return false;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        snprintf(err, err_sz, "cannot open shader file: %s", strerror(errno));
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        snprintf(err, err_sz, "cannot stat shader file: %s", strerror(errno));
+        close(fd);
+        return false;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        snprintf(err, err_sz, "shader path is a directory");
+        close(fd);
+        return false;
+    }
+    if (S_ISREG(st.st_mode)) {
+        if (st.st_size == 0) {
+            snprintf(err, err_sz, "shader file is empty");
+            close(fd);
+            return false;
+        }
+        if (st.st_size > MAX_SHADER_FILE_BYTES) {
+            snprintf(err, err_sz, "shader file exceeds 256 KiB safety cap (%lld bytes)",
+                     (long long)st.st_size);
+            close(fd);
+            return false;
+        }
+    }
+
+    size_t cap = (S_ISREG(st.st_mode) && st.st_size > 0)
+               ? ((size_t)st.st_size + 2)
+               : 4096;
+    if (cap > MAX_SHADER_FILE_BYTES + 2) cap = MAX_SHADER_FILE_BYTES + 2;
+    char* buf = (char*)malloc(cap);
+    if (!buf) {
+        snprintf(err, err_sz, "out of memory reading shader");
+        close(fd);
+        return false;
+    }
+
+    size_t total = 0;
+    for (;;) {
+        if (total + 1 >= cap) {
+            if (cap >= MAX_SHADER_FILE_BYTES + 2) {
+                // Probe 1 extra byte to detect oversized stream
+                char extra = 0;
+                ssize_t r = read(fd, &extra, 1);
+                if (r < 0 && errno == EINTR) continue;
+                if (r > 0) {
+                    snprintf(err, err_sz, "shader file exceeds 256 KiB safety cap");
+                    free(buf);
+                    close(fd);
+                    return false;
+                }
+                break;
+            }
+            size_t next_cap = cap * 2;
+            if (next_cap > MAX_SHADER_FILE_BYTES + 2) next_cap = MAX_SHADER_FILE_BYTES + 2;
+            char* grown = (char*)realloc(buf, next_cap);
+            if (!grown) {
+                snprintf(err, err_sz, "out of memory reading shader");
+                free(buf);
+                close(fd);
+                return false;
+            }
+            buf = grown;
+            cap = next_cap;
+        }
+        ssize_t n = read(fd, buf + total, cap - 1 - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            snprintf(err, err_sz, "read error: %s", strerror(errno));
+            free(buf);
+            close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+        if (total > MAX_SHADER_FILE_BYTES) {
+            snprintf(err, err_sz, "shader file exceeds 256 KiB safety cap");
+            free(buf);
+            close(fd);
+            return false;
+        }
+    }
+    close(fd);
+
+    if (total == 0) {
+        snprintf(err, err_sz, "shader file is empty");
+        free(buf);
+        return false;
+    }
+    if (memchr(buf, '\0', total) != NULL) {
+        snprintf(err, err_sz, "shader file contains binary NUL bytes");
+        free(buf);
+        return false;
+    }
+    buf[total] = '\0';
+    *out_buf = buf;
+    if (out_len) *out_len = total;
+    return true;
+}
+
+typedef struct {
+    const char* name;
+    const char* decl;
+} BuiltinUniformSpec;
+
+static const BuiltinUniformSpec BUILTIN_SHADER_UNIFORMS[13] = {
+    { "iResolution",     "uniform vec3 iResolution;\n" },
+    { "iTime",           "uniform float iTime;\n" },
+    { "iTimeDelta",      "uniform float iTimeDelta;\n" },
+    { "iFrame",          "uniform int iFrame;\n" },
+    { "iMouse",          "uniform vec4 iMouse;\n" },
+    { "iDate",           "uniform vec4 iDate;\n" },
+    { "u_resolution",    "uniform vec2 u_resolution;\n" },
+    { "u_time",          "uniform float u_time;\n" },
+    { "u_mouse",         "uniform vec2 u_mouse;\n" },
+    { "u_theme_bg",      "uniform vec3 u_theme_bg;\n" },
+    { "u_theme_fg",      "uniform vec3 u_theme_fg;\n" },
+    { "u_theme_accent",  "uniform vec3 u_theme_accent;\n" },
+    { "u_theme_palette", "uniform vec3 u_theme_palette[16];\n" },
+};
+
+static bool preprocess_custom_shader_source(const char* raw_src, size_t raw_len,
+                                            char** out_glsl, int* out_entry_kind,
+                                            char* err, size_t err_sz) {
+    *out_glsl = NULL;
+    if (out_entry_kind) *out_entry_kind = SHADER_ENTRY_NONE;
+    if (!raw_src || raw_len == 0) {
+        snprintf(err, err_sz, "shader source is empty");
+        return false;
+    }
+    if (raw_len > MAX_SHADER_FILE_BYTES) {
+        snprintf(err, err_sz, "shader source exceeds 256 KiB safety cap");
+        return false;
+    }
+
+    char* clean = (char*)malloc(raw_len + 2);
+    if (!clean) {
+        snprintf(err, err_sz, "out of memory preprocessing shader");
+        return false;
+    }
+
+    // Stage A: Strip UTF-8 BOM, normalize CRLF -> LF, and replace // and /* */ comments with spaces
+    size_t i = 0;
+    size_t o = 0;
+    if (raw_len >= 3 &&
+        (unsigned char)raw_src[0] == 0xEF &&
+        (unsigned char)raw_src[1] == 0xBB &&
+        (unsigned char)raw_src[2] == 0xBF) {
+        i = 3;
+    }
+
+    while (i < raw_len) {
+        char c = raw_src[i];
+        if (c == '\r') {
+            clean[o++] = '\n';
+            i += (i + 1 < raw_len && raw_src[i + 1] == '\n') ? 2 : 1;
+            continue;
+        }
+        if (c == '/' && i + 1 < raw_len && raw_src[i + 1] == '/') {
+            clean[o++] = ' ';
+            clean[o++] = ' ';
+            i += 2;
+            while (i < raw_len && raw_src[i] != '\n' && raw_src[i] != '\r') {
+                clean[o++] = ' ';
+                i++;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < raw_len && raw_src[i + 1] == '*') {
+            clean[o++] = ' ';
+            clean[o++] = ' ';
+            i += 2;
+            bool closed_comment = false;
+            while (i < raw_len) {
+                if (raw_src[i] == '*' && i + 1 < raw_len && raw_src[i + 1] == '/') {
+                    clean[o++] = ' ';
+                    clean[o++] = ' ';
+                    i += 2;
+                    closed_comment = true;
+                    break;
+                }
+                if (raw_src[i] == '\r') {
+                    clean[o++] = '\n';
+                    i += (i + 1 < raw_len && raw_src[i + 1] == '\n') ? 2 : 1;
+                } else if (raw_src[i] == '\n') {
+                    clean[o++] = '\n';
+                    i++;
+                } else {
+                    clean[o++] = ' ';
+                    i++;
+                }
+            }
+            if (!closed_comment) {
+                snprintf(err, err_sz, "unterminated block comment in shader");
+                free(clean);
+                return false;
+            }
+            continue;
+        }
+        clean[o++] = c;
+        i++;
+    }
+    clean[o] = '\0';
+    size_t clean_len = o;
+
+    // Stage B: Scan whole-word identifiers across comment-stripped source (including #define macros)
+    // for unsupported external channels/samplers, and strip #version / handle #extension directives.
+    for (size_t p = 0; p < clean_len;) {
+        if (glsl_is_ident_start(clean[p])) {
+            size_t start = p++;
+            while (p < clean_len && glsl_is_ident_char(clean[p])) p++;
+            if (glsl_is_unsupported_external_ident(clean + start, p - start, err, err_sz)) {
+                free(clean);
+                return false;
+            }
+        } else if (isdigit((unsigned char)clean[p])) {
+            p++;
+            while (p < clean_len && (glsl_is_ident_char(clean[p]) || clean[p] == '.')) p++;
+        } else {
+            p++;
+        }
+    }
+
+    char hoisted_ext[1024];
+    size_t hoisted_len = 0;
+    hoisted_ext[0] = '\0';
+
+    for (size_t line_start = 0; line_start < clean_len;) {
+        size_t line_end = line_start;
+        while (line_end < clean_len && clean[line_end] != '\n') {
+            if (clean[line_end] == '\\' && line_end + 1 < clean_len && clean[line_end + 1] == '\n') {
+                line_end += 2;
+                continue;
+            }
+            line_end++;
+        }
+
+        size_t p = line_start;
+        while (p < line_end && (clean[p] == ' ' || clean[p] == '\t')) p++;
+        if (p < line_end && clean[p] == '#') {
+            size_t q = p + 1;
+            while (q < line_end && (clean[q] == ' ' || clean[q] == '\t')) q++;
+            size_t d_start = q;
+            while (q < line_end && glsl_is_ident_char(clean[q])) q++;
+            size_t d_len = q - d_start;
+
+            if (d_len == 7 && memcmp(clean + d_start, "version", 7) == 0) {
+                while (q < line_end && (clean[q] == ' ' || clean[q] == '\t')) q++;
+                if (q >= line_end || !isdigit((unsigned char)clean[q])) {
+                    snprintf(err, err_sz, "malformed #version directive");
+                    free(clean);
+                    return false;
+                }
+                for (size_t k = line_start; k < line_end; k++) {
+                    if (clean[k] != '\n') clean[k] = ' ';
+                }
+            } else if (d_len == 9 && memcmp(clean + d_start, "extension", 9) == 0) {
+                while (q < line_end && (clean[q] == ' ' || clean[q] == '\t')) q++;
+                size_t e_start = q;
+                while (q < line_end && glsl_is_ident_char(clean[q])) q++;
+                size_t e_len = q - e_start;
+
+                if ((e_len == 25 && memcmp(clean + e_start, "GL_OES_EGL_image_external", 25) == 0) ||
+                    (e_len == 31 && memcmp(clean + e_start, "GL_OES_EGL_image_external_essl3", 31) == 0)) {
+                    snprintf(err, err_sz, "unsupported external image #extension");
+                    free(clean);
+                    return false;
+                }
+                bool obsolete_gles2_ext =
+                    (e_len == 27 && memcmp(clean + e_start, "GL_OES_standard_derivatives", 27) == 0) ||
+                    (e_len == 25 && memcmp(clean + e_start, "GL_EXT_shader_texture_lod", 25) == 0) ||
+                    (e_len == 17 && memcmp(clean + e_start, "GL_EXT_frag_depth", 17) == 0) ||
+                    (e_len == 19 && memcmp(clean + e_start, "GL_EXT_draw_buffers", 19) == 0);
+
+                if (!obsolete_gles2_ext && e_len > 0) {
+                    size_t dir_len = line_end - p;
+                    if (hoisted_len + dir_len + 2 < sizeof(hoisted_ext)) {
+                        for (size_t k = 0; k < dir_len; k++) {
+                            char ch = clean[p + k];
+                            hoisted_ext[hoisted_len++] = (ch == '\n') ? ' ' : ch;
+                        }
+                        hoisted_ext[hoisted_len++] = '\n';
+                        hoisted_ext[hoisted_len] = '\0';
+                    }
+                }
+                for (size_t k = line_start; k < line_end; k++) {
+                    if (clean[k] != '\n') clean[k] = ' ';
+                }
+            }
+        }
+        line_start = (line_end < clean_len) ? (line_end + 1) : clean_len;
+    }
+
+    // Stage C: Tokenize non-preprocessor GLSL statements to check balanced delimiters,
+    // strip duplicate precision directives, detect user-declared uniforms & out vec4,
+    // and identify mainImage vs main entry point.
+    size_t tok_cap = 256;
+    size_t tok_cnt = 0;
+    GlslTok* toks = (GlslTok*)malloc(tok_cap * sizeof(GlslTok));
+    if (!toks) {
+        snprintf(err, err_sz, "out of memory tokenizing shader");
+        free(clean);
+        return false;
+    }
+
+    int brace_depth = 0;
+    int paren_depth = 0;
+    int bracket_depth = 0;
+    bool at_line_head = true;
+
+    for (size_t p = 0; p < clean_len;) {
+        char c = clean[p];
+        if (c == '\n') {
+            at_line_head = true;
+            p++;
+            continue;
+        }
+        if (c == ' ' || c == '\t') {
+            p++;
+            continue;
+        }
+        if (c == '\\' && p + 1 < clean_len && clean[p + 1] == '\n') {
+            p += 2;
+            continue;
+        }
+        if (at_line_head && c == '#') {
+            // Skip preprocessor directive (including backslash-newline continuations)
+            while (p < clean_len && clean[p] != '\n') {
+                if (clean[p] == '\\' && p + 1 < clean_len && clean[p + 1] == '\n') {
+                    p += 2;
+                    continue;
+                }
+                p++;
+            }
+            continue;
+        }
+        at_line_head = false;
+
+        unsigned char uc = (unsigned char)c;
+        if (uc < 0x20 || uc >= 0x7F || c == '$' || c == '@' || c == '`' || c == '"' || c == '\'') {
+            snprintf(err, err_sz, "invalid character in GLSL source");
+            free(toks);
+            free(clean);
+            return false;
+        }
+
+        uint32_t t_pos = (uint32_t)p;
+        uint32_t t_len = 1;
+        int16_t cur_brace = (int16_t)brace_depth;
+        int16_t cur_paren = (int16_t)paren_depth;
+
+        if (glsl_is_ident_start(c)) {
+            p++;
+            while (p < clean_len && glsl_is_ident_char(clean[p])) p++;
+            t_len = (uint32_t)(p - t_pos);
+        } else if (isdigit(uc) || (c == '.' && p + 1 < clean_len && isdigit((unsigned char)clean[p + 1]))) {
+            p++;
+            while (p < clean_len && (glsl_is_ident_char(clean[p]) || clean[p] == '.')) {
+                if ((clean[p] == 'e' || clean[p] == 'E') && p + 1 < clean_len &&
+                    (clean[p + 1] == '+' || clean[p + 1] == '-')) {
+                    p += 2;
+                    continue;
+                }
+                p++;
+            }
+            t_len = (uint32_t)(p - t_pos);
+        } else {
+            if (c == '{') {
+                brace_depth++;
+            } else if (c == '}') {
+                brace_depth--;
+                if (brace_depth < 0) {
+                    snprintf(err, err_sz, "unbalanced '}' in shader");
+                    free(toks);
+                    free(clean);
+                    return false;
+                }
+            } else if (c == '(') {
+                paren_depth++;
+            } else if (c == ')') {
+                paren_depth--;
+                if (paren_depth < 0) {
+                    snprintf(err, err_sz, "unbalanced ')' in shader");
+                    free(toks);
+                    free(clean);
+                    return false;
+                }
+            } else if (c == '[') {
+                bracket_depth++;
+            } else if (c == ']') {
+                bracket_depth--;
+                if (bracket_depth < 0) {
+                    snprintf(err, err_sz, "unbalanced ']' in shader");
+                    free(toks);
+                    free(clean);
+                    return false;
+                }
+            }
+            p++;
+        }
+
+        if (tok_cnt >= tok_cap) {
+            size_t next_cap = tok_cap * 2;
+            GlslTok* grown = (GlslTok*)realloc(toks, next_cap * sizeof(GlslTok));
+            if (!grown) {
+                snprintf(err, err_sz, "out of memory tokenizing shader");
+                free(toks);
+                free(clean);
+                return false;
+            }
+            toks = grown;
+            tok_cap = next_cap;
+        }
+        toks[tok_cnt++] = (GlslTok){
+            .pos = t_pos,
+            .len = t_len,
+            .brace_depth = cur_brace,
+            .paren_depth = cur_paren,
+        };
+    }
+
+    if (brace_depth != 0 || paren_depth != 0 || bracket_depth != 0) {
+        snprintf(err, err_sz, "unbalanced braces or parentheses in shader");
+        free(toks);
+        free(clean);
+        return false;
+    }
+
+    uint32_t user_declared_mask = 0;
+    char user_out_vec4[128];
+    user_out_vec4[0] = '\0';
+    bool has_void_main = false;
+    bool has_main_image = false;
+
+    for (size_t t = 0; t < tok_cnt; t++) {
+        const GlslTok* tk = &toks[t];
+
+        // 1. Strip duplicate 'precision <qual> <type>;' statements
+        if (tk->paren_depth == 0 && glsl_tok_eq(clean, tk, "precision")) {
+            size_t s = t + 1;
+            while (s < tok_cnt && !glsl_tok_eq(clean, &toks[s], ";")) {
+                if (glsl_tok_eq(clean, &toks[s], "{") || glsl_tok_eq(clean, &toks[s], "}")) break;
+                s++;
+            }
+            if (s >= tok_cnt || !glsl_tok_eq(clean, &toks[s], ";") || s < t + 3) {
+                snprintf(err, err_sz, "malformed precision directive");
+                free(toks);
+                free(clean);
+                return false;
+            }
+            size_t end_byte = (size_t)toks[s].pos + (size_t)toks[s].len;
+            for (size_t b = (size_t)tk->pos; b < end_byte; b++) {
+                if (clean[b] != '\n') clean[b] = ' ';
+            }
+            t = s;
+            continue;
+        }
+
+        if (tk->brace_depth != 0 || tk->paren_depth != 0) continue;
+
+        // 2. Track user-declared top-level uniforms so preamble skips redeclaring them
+        if (glsl_tok_eq(clean, tk, "uniform")) {
+            size_t u = t + 1;
+            if (u < tok_cnt && glsl_is_precision_qual(clean, &toks[u])) u++;
+            if (u >= tok_cnt) continue;
+            // Skip type token (if followed by '{', it's a uniform block)
+            u++;
+            if (u < tok_cnt && glsl_tok_eq(clean, &toks[u], "{")) continue;
+
+            while (u < tok_cnt && !glsl_tok_eq(clean, &toks[u], ";")) {
+                if (glsl_tok_eq(clean, &toks[u], "{")) break;
+                const char* id_ptr = clean + toks[u].pos;
+                size_t id_len = toks[u].len;
+                if (id_len > 0 && glsl_is_ident_start(id_ptr[0])) {
+                    for (int b = 0; b < 13; b++) {
+                        size_t blen = strlen(BUILTIN_SHADER_UNIFORMS[b].name);
+                        if (id_len == blen && memcmp(id_ptr, BUILTIN_SHADER_UNIFORMS[b].name, blen) == 0) {
+                            user_declared_mask |= (1u << b);
+                        }
+                    }
+                }
+                u++;
+                // Skip array brackets or '= initializer' until ',' or ';'
+                while (u < tok_cnt &&
+                       !(toks[u].paren_depth == 0 &&
+                         (glsl_tok_eq(clean, &toks[u], ",") || glsl_tok_eq(clean, &toks[u], ";")))) {
+                    if (glsl_tok_eq(clean, &toks[u], "{")) break;
+                    u++;
+                }
+                if (u < tok_cnt && glsl_tok_eq(clean, &toks[u], ",")) u++;
+            }
+            continue;
+        }
+
+        // 3. Detect top-level 'out [precision] vec4 <name>;' in GLSL 300 es / 330 shaders
+        if (glsl_tok_eq(clean, tk, "out")) {
+            size_t q = t + 1;
+            if (q < tok_cnt && glsl_is_precision_qual(clean, &toks[q])) q++;
+            if (q + 2 < tok_cnt &&
+                glsl_tok_eq(clean, &toks[q], "vec4") &&
+                toks[q + 1].len > 0 &&
+                toks[q + 1].len < sizeof(user_out_vec4) &&
+                glsl_is_ident_start(clean[toks[q + 1].pos]) &&
+                glsl_tok_eq(clean, &toks[q + 2], ";")) {
+                memcpy(user_out_vec4, clean + toks[q + 1].pos, toks[q + 1].len);
+                user_out_vec4[toks[q + 1].len] = '\0';
+            }
+            continue;
+        }
+
+        // 4. Detect 'void main()' / 'void main(void)' and 'void mainImage(out vec4 ..., [in] vec2 ...)'
+        if (glsl_tok_eq(clean, tk, "void") && t + 3 < tok_cnt) {
+            const GlslTok* fn = &toks[t + 1];
+            const GlslTok* lp = &toks[t + 2];
+            if (!glsl_tok_eq(clean, lp, "(")) continue;
+
+            if (glsl_tok_eq(clean, fn, "main")) {
+                size_t rp = t + 3;
+                if (rp < tok_cnt && glsl_tok_eq(clean, &toks[rp], "void")) rp++;
+                if (rp + 1 < tok_cnt &&
+                    glsl_tok_eq(clean, &toks[rp], ")") &&
+                    glsl_tok_eq(clean, &toks[rp + 1], "{")) {
+                    has_void_main = true;
+                }
+            } else if (glsl_tok_eq(clean, fn, "mainImage")) {
+                size_t p_idx = t + 3;
+                int commas = 0;
+                bool p0_vec4 = false;
+                bool p1_vec2 = false;
+                while (p_idx < tok_cnt) {
+                    if (toks[p_idx].paren_depth == 1 && glsl_tok_eq(clean, &toks[p_idx], ")")) {
+                        break;
+                    }
+                    if (toks[p_idx].paren_depth == 1 && glsl_tok_eq(clean, &toks[p_idx], ",")) {
+                        commas++;
+                    } else if (commas == 0 && glsl_tok_eq(clean, &toks[p_idx], "vec4")) {
+                        p0_vec4 = true;
+                    } else if (commas == 1 && glsl_tok_eq(clean, &toks[p_idx], "vec2")) {
+                        p1_vec2 = true;
+                    }
+                    p_idx++;
+                }
+                if (p_idx + 1 < tok_cnt &&
+                    glsl_tok_eq(clean, &toks[p_idx], ")") &&
+                    glsl_tok_eq(clean, &toks[p_idx + 1], "{") &&
+                    commas == 1 && p0_vec4 && p1_vec2) {
+                    has_main_image = true;
+                }
+            }
+        }
+    }
+
+    free(toks);
+
+    int entry_kind = SHADER_ENTRY_NONE;
+    if (has_void_main) {
+        entry_kind = SHADER_ENTRY_MAIN;
+    } else if (has_main_image) {
+        entry_kind = SHADER_ENTRY_MAIN_IMAGE;
+    } else {
+        snprintf(err, err_sz, "missing 'void mainImage(out vec4, in vec2)' or 'void main()' entry point");
+        free(clean);
+        return false;
+    }
+
+    // Stage D: Assemble final GLES 3.00 es fragment shader with preamble & preview slant-clip epilogue
+    size_t out_cap = clean_len + hoisted_len + 8192;
+    char* out = (char*)malloc(out_cap);
+    if (!out) {
+        snprintf(err, err_sz, "out of memory assembling GLES 3.00 shader");
+        free(clean);
+        return false;
+    }
+
+    const char* out_var = user_out_vec4[0] ? user_out_vec4 : "om_priv_frag_out";
+    size_t len = 0;
+
+    int n = snprintf(out + len, out_cap - len,
+        "#version 300 es\n"
+        "%s"
+        "precision highp float;\n"
+        "precision highp int;\n"
+        "#define texture2D texture\n"
+        "#define textureCube texture\n"
+        "uniform float om_priv_fade;\n"
+        "uniform int om_priv_preview_clip;\n"
+        "uniform vec2 om_priv_viewport_px;\n"
+        "uniform float om_priv_skew_px;\n"
+        "uniform float om_priv_inset_px;\n"
+        "%s",
+        hoisted_ext,
+        user_out_vec4[0] ? "" : "out vec4 om_priv_frag_out;\n");
+    if (n > 0) len += (size_t)n;
+
+    for (int b = 0; b < 13; b++) {
+        if ((user_declared_mask & (1u << b)) == 0) {
+            size_t dlen = strlen(BUILTIN_SHADER_UNIFORMS[b].decl);
+            memcpy(out + len, BUILTIN_SHADER_UNIFORMS[b].decl, dlen);
+            len += dlen;
+        }
+    }
+
+    n = snprintf(out + len, out_cap - len,
+        "float om_priv_preview_mask(vec2 vp, float skew_px, float inset_px) {\n"
+        "    float y_top = vp.y - gl_FragCoord.y;\n"
+        "    float t = clamp(y_top / max(vp.y, 1.0), 0.0, 1.0);\n"
+        "    float k = abs(skew_px);\n"
+        "    float lx = (skew_px >= 0.0) ? mix(k + inset_px, inset_px, t) : mix(inset_px, k + inset_px, t);\n"
+        "    float rx = (skew_px >= 0.0) ? mix(vp.x - inset_px, vp.x - k - inset_px, t)\n"
+        "                                : mix(vp.x - k - inset_px, vp.x - inset_px, t);\n"
+        "    float mx = smoothstep(lx - 0.75, lx + 0.75, gl_FragCoord.x)\n"
+        "             * smoothstep(rx + 0.75, rx - 0.75, gl_FragCoord.x);\n"
+        "    float my = smoothstep(inset_px - 0.5, inset_px + 0.5, y_top)\n"
+        "             * smoothstep(vp.y - inset_px + 0.5, vp.y - inset_px - 0.5, y_top);\n"
+        "    return mx * my;\n"
+        "}\n");
+    if (n > 0) len += (size_t)n;
+
+    if (entry_kind == SHADER_ENTRY_MAIN) {
+        if (!user_out_vec4[0]) {
+            n = snprintf(out + len, out_cap - len,
+                "vec4 om_priv_gl_FragColor;\n"
+                "#define gl_FragColor om_priv_gl_FragColor\n");
+            if (n > 0) len += (size_t)n;
+        }
+        n = snprintf(out + len, out_cap - len, "#define main om_priv_user_main\n");
+        if (n > 0) len += (size_t)n;
+    }
+
+    n = snprintf(out + len, out_cap - len, "#line 1\n");
+    if (n > 0) len += (size_t)n;
+
+    memcpy(out + len, clean, clean_len);
+    len += clean_len;
+    out[len++] = '\n';
+    free(clean);
+
+    if (entry_kind == SHADER_ENTRY_MAIN_IMAGE) {
+        n = snprintf(out + len, out_cap - len,
+            "void main() {\n"
+            "    vec4 om_priv_c = vec4(0.0, 0.0, 0.0, 1.0);\n"
+            "    vec2 om_priv_fc = gl_FragCoord.xy;\n"
+            "    mainImage(om_priv_c, om_priv_fc);\n"
+            "    om_priv_c.a = 1.0;\n"
+            "    float om_priv_clip = (om_priv_preview_clip == 1)\n"
+            "        ? om_priv_preview_mask(om_priv_viewport_px, om_priv_skew_px, om_priv_inset_px)\n"
+            "        : 1.0;\n"
+            "    %s = vec4(clamp(om_priv_c.rgb, 0.0, 1.0) * (om_priv_fade * om_priv_clip), om_priv_clip);\n"
+            "}\n",
+            out_var);
+        if (n > 0) len += (size_t)n;
+    } else if (!user_out_vec4[0]) {
+        n = snprintf(out + len, out_cap - len,
+            "#undef main\n"
+            "#undef gl_FragColor\n"
+            "void main() {\n"
+            "    om_priv_gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);\n"
+            "    om_priv_user_main();\n"
+            "    float om_priv_clip = (om_priv_preview_clip == 1)\n"
+            "        ? om_priv_preview_mask(om_priv_viewport_px, om_priv_skew_px, om_priv_inset_px)\n"
+            "        : 1.0;\n"
+            "    om_priv_frag_out = vec4(clamp(om_priv_gl_FragColor.rgb, 0.0, 1.0) * (om_priv_fade * om_priv_clip), om_priv_clip);\n"
+            "}\n");
+        if (n > 0) len += (size_t)n;
+    } else {
+        n = snprintf(out + len, out_cap - len,
+            "#undef main\n"
+            "void main() {\n"
+            "    %s = vec4(0.0, 0.0, 0.0, 1.0);\n"
+            "    om_priv_user_main();\n"
+            "    float om_priv_clip = (om_priv_preview_clip == 1)\n"
+            "        ? om_priv_preview_mask(om_priv_viewport_px, om_priv_skew_px, om_priv_inset_px)\n"
+            "        : 1.0;\n"
+            "    %s = vec4(clamp(%s.rgb, 0.0, 1.0) * (om_priv_fade * om_priv_clip), om_priv_clip);\n"
+            "}\n",
+            out_var, out_var, out_var);
+        if (n > 0) len += (size_t)n;
+    }
+
+    out[len] = '\0';
+    *out_glsl = out;
+    if (out_entry_kind) *out_entry_kind = entry_kind;
+    return true;
+}
+
+static bool load_and_preprocess_custom_shader(const char* path, char** out_glsl,
+                                              int* out_entry_kind, char* err, size_t err_sz) {
+    char* raw = NULL;
+    size_t raw_len = 0;
+    if (!read_shader_file_capped(path, &raw, &raw_len, err, err_sz)) {
+        return false;
+    }
+    bool ok = preprocess_custom_shader_source(raw, raw_len, out_glsl, out_entry_kind, err, err_sz);
+    free(raw);
+    return ok;
+}
+
 static int resolve_initial_fade_ms(const char* env_fade) {
     if (!env_fade || !*env_fade) return 0;
     while (isspace((unsigned char)*env_fade)) env_fade++;
@@ -767,6 +1638,21 @@ static void load_gl_theme_colors(GlThemeColors* out) {
     out->sky_stop1_srgb = rgb_linear_to_srgb(rgb_lerp(out->bg_lin, out->high_lin, 0.10f));
     out->sky_stop2_srgb = rgb_linear_to_srgb(rgb_lerp(out->bg_lin, out->low_lin, 0.22f));
     out->sky_stop3_srgb = out->bg_srgb;
+
+    // Omarchy Live Theme sRGB uniforms for custom shaders
+    out->fg_srgb = out->star_srgb;
+    out->accent_srgb = pt_col;
+    static const char* const ansi_keys[16] = {
+        "color0", "color1", "color2", "color3", "color4", "color5", "color6", "color7",
+        "color8", "color9", "color10", "color11", "color12", "color13", "color14", "color15"
+    };
+    for (int i = 0; i < 16; i++) {
+        const OmToken* tok = om_theme_find_token(&base_theme, ansi_keys[i], strlen(ansi_keys[i]));
+        out->ansi_srgb[i] = tok ? tok->rgb : out->bg_srgb;
+    }
+    if (!p.color[0].set && !p.darker_background.set) {
+        out->ansi_srgb[0] = out->bg_srgb;
+    }
 }
 
 static void sync_crystal_instance_colors(App* app) {
@@ -814,10 +1700,41 @@ static void refresh_theme_watches(App* app) {
     }
 }
 
+static bool reload_custom_shader_program(App* app);
+
+static void refresh_shader_watch(App* app) {
+    if (app->inotify_fd < 0 || app->scene_kind != SCENE_CUSTOM_SHADER || !app->shader_path[0]) {
+        return;
+    }
+    char real_buf[PATH_MAX];
+    const char* use_path = realpath(app->shader_path, real_buf) ? real_buf : app->shader_path;
+
+    char copy_dir[PATH_MAX];
+    char copy_base[PATH_MAX];
+    snprintf(copy_dir, sizeof(copy_dir), "%s", use_path);
+    snprintf(copy_base, sizeof(copy_base), "%s", use_path);
+    const char* dn = dirname(copy_dir);
+    const char* bn = basename(copy_base);
+    if (!dn || !*dn || !bn || !*bn) return;
+
+    snprintf(app->shader_basename, sizeof(app->shader_basename), "%s", bn);
+    if (strcmp(dn, app->watched_shader_dir) != 0) {
+        if (app->wd_shader_dir >= 0 && app->wd_shader_dir != app->wd_theme_dir &&
+            app->wd_shader_dir != app->wd_state_current) {
+            inotify_rm_watch(app->inotify_fd, app->wd_shader_dir);
+        }
+        app->wd_shader_dir = inotify_add_watch(
+            app->inotify_fd, dn,
+            IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_MODIFY);
+        snprintf(app->watched_shader_dir, sizeof(app->watched_shader_dir), "%s", dn);
+    }
+}
+
 static void theme_watch_init(App* app) {
     app->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     app->wd_state_current = -1;
     app->wd_theme_dir = -1;
+    app->wd_shader_dir = -1;
     if (app->inotify_fd < 0) return;
 
     const char* home = getenv("HOME");
@@ -835,23 +1752,44 @@ static void theme_watch_init(App* app) {
             IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE | IN_ATTRIB);
     }
     refresh_theme_watches(app);
+    refresh_shader_watch(app);
 }
 
 static void theme_watch_drain(App* app) {
     if (app->inotify_fd < 0) return;
     char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
-    bool any = false;
+    bool theme_changed = false;
+    bool shader_changed = false;
     for (;;) {
         ssize_t n = read(app->inotify_fd, buf, sizeof(buf));
         if (n <= 0) break;
-        any = true;
+        ssize_t off = 0;
+        while (off < n) {
+            const struct inotify_event* ev = (const struct inotify_event*)(buf + off);
+            if (ev->wd == app->wd_state_current || ev->wd == app->wd_theme_dir) {
+                theme_changed = true;
+            }
+            if (app->wd_shader_dir >= 0 && ev->wd == app->wd_shader_dir) {
+                if (ev->len > 0 && app->shader_basename[0] &&
+                    strcmp(ev->name, app->shader_basename) == 0) {
+                    shader_changed = true;
+                }
+            }
+            off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+        }
     }
-    if (any) {
+    if (theme_changed) {
         app->watched_theme_dir[0] = '\0';
         refresh_theme_watches(app);
         load_gl_theme_colors(&app->theme);
         if (app->scene_kind == SCENE_CRYSTAL_DRIFT) {
             sync_crystal_instance_colors(app);
+        }
+        app->need_redraw = true;
+    }
+    if (shader_changed) {
+        if (app->egl_dpy != EGL_NO_DISPLAY) {
+            reload_custom_shader_program(app);
         }
         app->need_redraw = true;
     }
@@ -1815,6 +2753,7 @@ static void pointer_motion(void* data, struct wl_pointer* ptr, uint32_t time_ms,
     }
     app->pointer_last_x = x;
     app->pointer_last_y = y;
+    app->pointer_ever_moved = true;
     if (app->logical_w > 0 && app->logical_h > 0) {
         float nx = om_clampf((float)(x / (double)app->logical_w) * 2.0f - 1.0f, -1.0f, 1.0f);
         float ny = om_clampf(-((float)(y / (double)app->logical_h) * 2.0f - 1.0f), -1.0f, 1.0f);
@@ -1837,6 +2776,20 @@ static void pointer_button(void* data, struct wl_pointer* ptr, uint32_t serial,
     if (app->is_preview && button == BTN_LEFT && state == WL_POINTER_BUTTON_STATE_RELEASED) {
         puts("click");
         fflush(stdout);
+    }
+    if (!app->is_screensaver && button == BTN_LEFT) {
+        bool down = (state == WL_POINTER_BUTTON_STATE_PRESSED);
+        app->pointer_button_down = down;
+        if (down && app->pointer_has_pos) {
+            app->pointer_ever_moved = true;
+            app->pointer_click_x = app->pointer_last_x;
+            app->pointer_click_y = app->pointer_last_y;
+        }
+        if (app->scene_kind == SCENE_CUSTOM_SHADER && !app->is_preview) {
+            app->pointer_active = true;
+            app->last_pointer_time = now_monotonic();
+            app->need_redraw = true;
+        }
     }
 }
 
@@ -1998,6 +2951,8 @@ static void init_scene_simulation(App* app, uint32_t seed) {
     app->aim_y = 0.0f;
     app->lean_x = 0.0f;
     app->lean_y = 0.0f;
+    app->last_dt = 1.0f / 60.0f;
+    app->frame_index = 0;
 
     if (app->scene_kind == SCENE_CRYSTAL_DRIFT) {
         int n_pal = app->theme.palette_count > 0 ? app->theme.palette_count : 1;
@@ -2043,6 +2998,7 @@ static void step_scene_simulation(App* app, double now) {
     float dt = (float)raw_dt;
     app->last_frame_time = now;
     app->anim_time += raw_dt;
+    app->last_dt = (dt > 1e-5f) ? dt : (1.0f / 60.0f);
 
     if (app->pointer_active && !pointer_input_active(app, now)) {
         app->pointer_active = false;
@@ -2130,6 +3086,14 @@ static const char* SKY_VERT_SRC =
     "void main() {\n"
     "    vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
     "    v_top_t = (1.0 - pos.y) * 0.5;\n"
+    "    gl_Position = vec4(pos, 0.0, 1.0);\n"
+    "}\n";
+
+static const char* CUSTOM_VERT_SRC =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "void main() {\n"
+    "    vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n"
     "    gl_Position = vec4(pos, 0.0, 1.0);\n"
     "}\n";
 
@@ -2394,6 +3358,124 @@ static GLuint link_program(const char* vs_src, const char* fs_src) {
     return p;
 }
 
+static TypedUniform query_typed_uniform(GLuint prog, const char* name, GLenum default_type) {
+    TypedUniform tu;
+    tu.loc = glGetUniformLocation(prog, name);
+    tu.type = default_type;
+    if (tu.loc < 0) return tu;
+
+    GLint active_cnt = 0;
+    glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &active_cnt);
+    size_t want_len = strlen(name);
+    for (GLint i = 0; i < active_cnt; i++) {
+        char uname[128];
+        GLsizei ulen = 0;
+        GLint usize = 0;
+        GLenum utype = 0;
+        glGetActiveUniform(prog, (GLuint)i, sizeof(uname), &ulen, &usize, &utype, uname);
+        if (ulen <= 0) continue;
+        // Strip optional "[0]" array suffix reported by drivers
+        if ((size_t)ulen > 3 && strcmp(uname + ulen - 3, "[0]") == 0) {
+            ulen -= 3;
+            uname[ulen] = '\0';
+        }
+        if ((size_t)ulen == want_len && memcmp(uname, name, want_len) == 0) {
+            tu.type = utype;
+            break;
+        }
+    }
+    return tu;
+}
+
+static void cache_custom_shader_uniforms(GLuint prog, CustomShaderUniforms* u) {
+    memset(u, 0, sizeof(*u));
+    u->u_fade    = glGetUniformLocation(prog, "om_priv_fade");
+    u->u_preview = glGetUniformLocation(prog, "om_priv_preview_clip");
+    u->u_vp      = glGetUniformLocation(prog, "om_priv_viewport_px");
+    u->u_skew    = glGetUniformLocation(prog, "om_priv_skew_px");
+    u->u_inset   = glGetUniformLocation(prog, "om_priv_inset_px");
+
+    u->iResolution = query_typed_uniform(prog, "iResolution", GL_FLOAT_VEC3);
+    u->iTime       = query_typed_uniform(prog, "iTime",       GL_FLOAT);
+    u->iTimeDelta  = query_typed_uniform(prog, "iTimeDelta",  GL_FLOAT);
+    u->iFrame      = query_typed_uniform(prog, "iFrame",      GL_INT);
+    u->iMouse      = query_typed_uniform(prog, "iMouse",      GL_FLOAT_VEC4);
+    u->iDate       = query_typed_uniform(prog, "iDate",       GL_FLOAT_VEC4);
+
+    u->u_resolution      = query_typed_uniform(prog, "u_resolution", GL_FLOAT_VEC2);
+    u->u_time            = query_typed_uniform(prog, "u_time",       GL_FLOAT);
+    u->u_mouse           = query_typed_uniform(prog, "u_mouse",      GL_FLOAT_VEC2);
+    u->legacy_resolution = query_typed_uniform(prog, "resolution",   GL_FLOAT_VEC2);
+    u->legacy_time       = query_typed_uniform(prog, "time",         GL_FLOAT);
+    u->legacy_mouse      = query_typed_uniform(prog, "mouse",        GL_FLOAT_VEC2);
+
+    u->u_theme_bg      = glGetUniformLocation(prog, "u_theme_bg");
+    u->u_theme_fg      = glGetUniformLocation(prog, "u_theme_fg");
+    u->u_theme_accent  = glGetUniformLocation(prog, "u_theme_accent");
+    u->u_theme_palette = glGetUniformLocation(prog, "u_theme_palette");
+    if (u->u_theme_palette < 0) {
+        u->u_theme_palette = glGetUniformLocation(prog, "u_theme_palette[0]");
+    }
+}
+
+static void upload_typed_float(const TypedUniform* tu, float v) {
+    if (tu->loc < 0) return;
+    if (tu->type == GL_FLOAT) glUniform1f(tu->loc, v);
+    else if (tu->type == GL_INT) glUniform1i(tu->loc, (GLint)v);
+}
+
+static void upload_typed_int(const TypedUniform* tu, int v) {
+    if (tu->loc < 0) return;
+    if (tu->type == GL_INT) glUniform1i(tu->loc, (GLint)v);
+    else if (tu->type == GL_UNSIGNED_INT) glUniform1ui(tu->loc, (GLuint)v);
+    else if (tu->type == GL_FLOAT) glUniform1f(tu->loc, (float)v);
+}
+
+static void upload_typed_vec3_or_vec2(const TypedUniform* tu, float x, float y, float z) {
+    if (tu->loc < 0) return;
+    if (tu->type == GL_FLOAT_VEC3) glUniform3f(tu->loc, x, y, z);
+    else if (tu->type == GL_FLOAT_VEC2) glUniform2f(tu->loc, x, y);
+    else if (tu->type == GL_FLOAT_VEC4) glUniform4f(tu->loc, x, y, z, 1.0f);
+}
+
+static void upload_typed_vec4_or_vec2(const TypedUniform* tu, float x, float y, float z, float w) {
+    if (tu->loc < 0) return;
+    if (tu->type == GL_FLOAT_VEC4) glUniform4f(tu->loc, x, y, z, w);
+    else if (tu->type == GL_FLOAT_VEC2) glUniform2f(tu->loc, x, y);
+    else if (tu->type == GL_FLOAT_VEC3) glUniform3f(tu->loc, x, y, z);
+}
+
+static bool reload_custom_shader_program(App* app) {
+    if (app->scene_kind != SCENE_CUSTOM_SHADER || !app->shader_path[0]) return false;
+    char* glsl = NULL;
+    int entry = SHADER_ENTRY_NONE;
+    char err[256];
+    if (!load_and_preprocess_custom_shader(app->shader_path, &glsl, &entry, err, sizeof(err))) {
+        fprintf(stderr, "omarchy-ambient-gl%s%s%s: hot-reload skipped (%s): %s\n",
+                app->shader_name[0] ? " [" : "",
+                app->shader_name[0] ? app->shader_name : "",
+                app->shader_name[0] ? "]" : "",
+                app->shader_path, err);
+        return false;
+    }
+    GLuint new_prog = link_program(CUSTOM_VERT_SRC, glsl);
+    free(glsl);
+    glReleaseShaderCompiler();
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
+    if (!new_prog) {
+        return false;
+    }
+    if (app->prog_custom) {
+        glDeleteProgram(app->prog_custom);
+    }
+    app->prog_custom = new_prog;
+    app->shader_entry_kind = entry;
+    cache_custom_shader_uniforms(app->prog_custom, &app->custom_u);
+    return true;
+}
+
 static bool init_egl_and_gl(App* app) {
     app->egl_dpy = eglGetDisplay((EGLNativeDisplayType)app->display);
     if (app->egl_dpy == EGL_NO_DISPLAY) {
@@ -2483,17 +3565,19 @@ static bool init_egl_and_gl(App* app) {
     eglSwapInterval(app->egl_dpy, 0);
 
     glGenVertexArrays(1, &app->vao_empty);
-    app->prog_sky = link_program(SKY_VERT_SRC, SKY_FRAG_SRC);
-    if (!app->prog_sky) return false;
-    app->u_sky_stop0   = glGetUniformLocation(app->prog_sky, "u_stop0");
-    app->u_sky_stop1   = glGetUniformLocation(app->prog_sky, "u_stop1");
-    app->u_sky_stop2   = glGetUniformLocation(app->prog_sky, "u_stop2");
-    app->u_sky_stop3   = glGetUniformLocation(app->prog_sky, "u_stop3");
-    app->u_sky_fade    = glGetUniformLocation(app->prog_sky, "u_fade");
-    app->u_sky_preview = glGetUniformLocation(app->prog_sky, "u_preview_clip");
-    app->u_sky_vp      = glGetUniformLocation(app->prog_sky, "u_viewport_px");
-    app->u_sky_skew    = glGetUniformLocation(app->prog_sky, "u_skew_px");
-    app->u_sky_inset   = glGetUniformLocation(app->prog_sky, "u_inset_px");
+    if (app->scene_kind != SCENE_CUSTOM_SHADER) {
+        app->prog_sky = link_program(SKY_VERT_SRC, SKY_FRAG_SRC);
+        if (!app->prog_sky) return false;
+        app->u_sky_stop0   = glGetUniformLocation(app->prog_sky, "u_stop0");
+        app->u_sky_stop1   = glGetUniformLocation(app->prog_sky, "u_stop1");
+        app->u_sky_stop2   = glGetUniformLocation(app->prog_sky, "u_stop2");
+        app->u_sky_stop3   = glGetUniformLocation(app->prog_sky, "u_stop3");
+        app->u_sky_fade    = glGetUniformLocation(app->prog_sky, "u_fade");
+        app->u_sky_preview = glGetUniformLocation(app->prog_sky, "u_preview_clip");
+        app->u_sky_vp      = glGetUniformLocation(app->prog_sky, "u_viewport_px");
+        app->u_sky_skew    = glGetUniformLocation(app->prog_sky, "u_skew_px");
+        app->u_sky_inset   = glGetUniformLocation(app->prog_sky, "u_inset_px");
+    }
 
     if (app->scene_kind == SCENE_CRYSTAL_DRIFT) {
         app->prog_crystal = link_program(CRYSTAL_VERT_SRC, CRYSTAL_FRAG_SRC);
@@ -2616,6 +3700,24 @@ static bool init_egl_and_gl(App* app) {
         glBindVertexArray(0);
         free(grid_hi);
         free(grid_lo);
+    } else if (app->scene_kind == SCENE_CUSTOM_SHADER) {
+        if (!app->custom_glsl_src) {
+            char err[256];
+            if (!load_and_preprocess_custom_shader(app->shader_path, &app->custom_glsl_src,
+                                                   &app->shader_entry_kind, err, sizeof(err))) {
+                fprintf(stderr, "omarchy-ambient-gl%s%s%s: %s: %s\n",
+                        app->shader_name[0] ? " [" : "",
+                        app->shader_name[0] ? app->shader_name : "",
+                        app->shader_name[0] ? "]" : "",
+                        app->shader_path, err);
+                return false;
+            }
+        }
+        app->prog_custom = link_program(CUSTOM_VERT_SRC, app->custom_glsl_src);
+        free(app->custom_glsl_src);
+        app->custom_glsl_src = NULL;
+        if (!app->prog_custom) return false;
+        cache_custom_shader_uniforms(app->prog_custom, &app->custom_u);
     }
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -2823,6 +3925,98 @@ static void render_frame(App* app, double now) {
         glBindVertexArray(low_tier ? app->vao_field_lo : app->vao_field_hi);
         glDrawArrays(GL_POINTS, 0, cols * rows);
         glBindVertexArray(0);
+    } else if (app->scene_kind == SCENE_CUSTOM_SHADER && app->prog_custom) {
+        const GlThemeColors* tc = &app->theme;
+        const CustomShaderUniforms* u = &app->custom_u;
+
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_BLEND);
+
+        glUseProgram(app->prog_custom);
+
+        float fbw = (float)app->buf_w;
+        float fbh = (float)app->buf_h;
+        float t = (float)app->anim_time;
+        float dt = (app->last_dt > 1e-5f) ? app->last_dt : (1.0f / 60.0f);
+
+        if (u->u_fade >= 0)    glUniform1f(u->u_fade, fade);
+        if (u->u_preview >= 0) glUniform1i(u->u_preview, app->is_preview ? 1 : 0);
+        if (u->u_vp >= 0)      glUniform2f(u->u_vp, fbw, fbh);
+        if (u->u_skew >= 0)    glUniform1f(u->u_skew, skew_px);
+        if (u->u_inset >= 0)   glUniform1f(u->u_inset, inset_px);
+
+        float mx = 0.0f, my = 0.0f, cz = 0.0f, cw = 0.0f;
+        if (app->pointer_ever_moved && app->logical_w > 0 && app->logical_h > 0) {
+            float sx_scale = fbw / (float)app->logical_w;
+            float sy_scale = fbh / (float)app->logical_h;
+            mx = om_clampf((float)app->pointer_last_x * sx_scale, 0.0f, fbw);
+            my = om_clampf(fbh - (float)app->pointer_last_y * sy_scale, 0.0f, fbh);
+            if (app->pointer_click_x > 0.0 || app->pointer_click_y > 0.0 || app->pointer_button_down) {
+                float cx = om_clampf((float)app->pointer_click_x * sx_scale, 0.0f, fbw);
+                float cy = om_clampf(fbh - (float)app->pointer_click_y * sy_scale, 0.0f, fbh);
+                cz = app->pointer_button_down ? cx : -cx;
+                cw = app->pointer_button_down ? cy : -cy;
+            }
+        }
+
+        upload_typed_vec3_or_vec2(&u->iResolution, fbw, fbh, 1.0f);
+        upload_typed_float(&u->iTime, t);
+        upload_typed_float(&u->iTimeDelta, dt);
+        upload_typed_int(&u->iFrame, app->frame_index);
+        upload_typed_vec4_or_vec2(&u->iMouse, mx, my, cz, cw);
+
+        if (u->iDate.loc >= 0) {
+            struct timespec ts_real;
+            if (clock_gettime(CLOCK_REALTIME, &ts_real) == 0) {
+                struct tm tm_loc;
+                if (localtime_r(&ts_real.tv_sec, &tm_loc) != NULL) {
+                    float secs = (float)(tm_loc.tm_hour * 3600 + tm_loc.tm_min * 60 + tm_loc.tm_sec)
+                               + (float)ts_real.tv_nsec * 1e-9f;
+                    upload_typed_vec4_or_vec2(&u->iDate,
+                                              (float)(tm_loc.tm_year + 1900),
+                                              (float)tm_loc.tm_mon,
+                                              (float)tm_loc.tm_mday,
+                                              secs);
+                }
+            }
+        }
+
+        upload_typed_vec3_or_vec2(&u->u_resolution, fbw, fbh, 1.0f);
+        upload_typed_float(&u->u_time, t);
+        upload_typed_vec4_or_vec2(&u->u_mouse, mx, my, cz, cw);
+
+        upload_typed_vec3_or_vec2(&u->legacy_resolution, fbw, fbh, 1.0f);
+        upload_typed_float(&u->legacy_time, t);
+        upload_typed_vec4_or_vec2(&u->legacy_mouse,
+                                  fbw > 0.0f ? (mx / fbw) : 0.0f,
+                                  fbh > 0.0f ? (my / fbh) : 0.0f,
+                                  0.0f, 0.0f);
+
+        if (u->u_theme_bg >= 0) {
+            glUniform3f(u->u_theme_bg, tc->bg_srgb.r, tc->bg_srgb.g, tc->bg_srgb.b);
+        }
+        if (u->u_theme_fg >= 0) {
+            glUniform3f(u->u_theme_fg, tc->fg_srgb.r, tc->fg_srgb.g, tc->fg_srgb.b);
+        }
+        if (u->u_theme_accent >= 0) {
+            glUniform3f(u->u_theme_accent, tc->accent_srgb.r, tc->accent_srgb.g, tc->accent_srgb.b);
+        }
+        if (u->u_theme_palette >= 0) {
+            float pal[16 * 3];
+            for (int i = 0; i < 16; i++) {
+                pal[i * 3 + 0] = tc->ansi_srgb[i].r;
+                pal[i * 3 + 1] = tc->ansi_srgb[i].g;
+                pal[i * 3 + 2] = tc->ansi_srgb[i].b;
+            }
+            glUniform3fv(u->u_theme_palette, 16, pal);
+        }
+
+        glBindVertexArray(app->vao_empty);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+        app->frame_index++;
     }
 
     om_fps_hud_draw(&app->fps_hud, now_monotonic(), app->buf_w, app->buf_h, app->logical_w, app->is_preview);
@@ -2840,8 +4034,10 @@ static void render_frame(App* app, double now) {
 // ------------------------------------------------------------------ Headless --check Validation
 
 static int run_headless_check(App* app) {
-    if (app->scene_kind != SCENE_CRYSTAL_DRIFT && app->scene_kind != SCENE_SIGNAL_FIELD) {
-        fprintf(stderr, "omarchy-ambient-gl: unsupported scene (expected crystal-drift or signal-field)\n");
+    if (app->scene_kind != SCENE_CRYSTAL_DRIFT &&
+        app->scene_kind != SCENE_SIGNAL_FIELD &&
+        app->scene_kind != SCENE_CUSTOM_SHADER) {
+        fprintf(stderr, "omarchy-ambient-gl: unsupported scene (expected crystal-drift, signal-field, or --shader <path>)\n");
         return 2;
     }
     if (!is_valid_layer_name(app->layer_str)) {
@@ -2849,8 +4045,23 @@ static int run_headless_check(App* app) {
         return 2;
     }
 
+    int custom_entry = SHADER_ENTRY_NONE;
+    if (app->scene_kind == SCENE_CUSTOM_SHADER) {
+        char* preprocessed = NULL;
+        char err[256];
+        if (!load_and_preprocess_custom_shader(app->shader_path, &preprocessed, &custom_entry,
+                                               err, sizeof(err))) {
+            fprintf(stderr, "omarchy-ambient-gl: shader check failed (%s): %s\n",
+                    app->shader_path[0] ? app->shader_path : "<missing>", err);
+            return 1;
+        }
+        free(preprocessed);
+        app->shader_entry_kind = custom_entry;
+    }
+
     load_gl_theme_colors(&app->theme);
-    if (!isfinite(app->theme.bg_srgb.r) || !isfinite(app->theme.bg_srgb.g) || !isfinite(app->theme.bg_srgb.b)) {
+    if (!isfinite(app->theme.bg_srgb.r) || !isfinite(app->theme.bg_srgb.g) || !isfinite(app->theme.bg_srgb.b) ||
+        !isfinite(app->theme.fg_srgb.r) || !isfinite(app->theme.accent_srgb.r)) {
         fprintf(stderr, "omarchy-ambient-gl: invalid theme colors\n");
         return 1;
     }
@@ -2892,12 +4103,20 @@ static int run_headless_check(App* app) {
         for (int i = 0; i < CRYSTAL_VERTS * 6; i++) {
             if (!isfinite(octa[i])) return 1;
         }
-    } else {
+    } else if (app->scene_kind == SCENE_SIGNAL_FIELD) {
         if (!isfinite(app->hit_xz[0]) || !isfinite(app->hit_xz[1]) || !isfinite(app->pulse)) {
             return 1;
         }
         OmRgb sky_mid = eval_signal_sky_gradient(&app->theme, 0.34f);
         if (!isfinite(sky_mid.r) || !isfinite(sky_mid.g) || !isfinite(sky_mid.b)) return 1;
+    } else if (app->scene_kind == SCENE_CUSTOM_SHADER) {
+        for (int i = 0; i < 16; i++) {
+            if (!isfinite(app->theme.ansi_srgb[i].r) ||
+                !isfinite(app->theme.ansi_srgb[i].g) ||
+                !isfinite(app->theme.ansi_srgb[i].b)) {
+                return 1;
+            }
+        }
     }
 
     int rest_target = compute_target_fps(app, 10.016);
@@ -2906,6 +4125,12 @@ static int run_headless_check(App* app) {
                 rest_target, app->rest_fps);
         return 1;
     }
+    if (app->scene_kind == SCENE_CUSTOM_SHADER) {
+        printf("shader: %s entry=%s ok\n",
+               app->shader_path,
+               custom_entry == SHADER_ENTRY_MAIN_IMAGE ? "mainImage" : "main");
+        fflush(stdout);
+    }
     return 0;
 }
 
@@ -2913,16 +4138,21 @@ static int run_headless_check(App* app) {
 
 static void print_usage(FILE* out) {
     fprintf(out,
-        "Usage: omarchy-ambient-gl [source-dir] [options]\n"
+        "Usage: omarchy-ambient-gl [source-dir|shader.glsl] [options]\n"
         "  --scene <name>          crystal-drift | signal-field (or auto-detect from source dir)\n"
+        "  --shader <path>         Custom Shadertoy / GLSL fragment shader (.glsl | .frag, <=256 KiB)\n"
+        "  --name <label>          Scene/shader label for Wayland namespace & logs\n"
         "  --check                 Headless CPU validation without opening Wayland/EGL\n"
         "  --preview [skew]        Carousel live preview mode with slanted clip\n"
         "  --preview-rect x,y,w,h  Preview box in logical pixels (or OMARCHY_AMBIENT_RECT)\n"
+        "  --screensaver           Screensaver overlay mode with exclusive keyboard\n"
         "  --output <name>         Target Wayland output name (or OMARCHY_AMBIENT_OUTPUT)\n"
         "  --layer <layer>         background | bottom | top | overlay\n"
         "  --namespace <ns>        Layer surface namespace (default omarchy-ambient-gl)\n"
         "  --fps <N|auto>          Frame rate cap (1..240 or auto)\n"
         "  --rest-fps <N>          Idle rest FPS (0..240, or OMARCHY_AMBIENT_SETTING_REST_FPS)\n"
+        "  --on-battery <mode>     20fps | full | off (or OMARCHY_AMBIENT_ON_BATTERY)\n"
+        "  --energy-saver <on|off> Enable or disable idle rest FPS clamping\n"
         "  --fade-in <ms>          Smooth fade-in duration in ms (0..3000)\n");
 }
 
@@ -2953,6 +4183,7 @@ int main(int argc, char** argv) {
     app.inotify_fd = -1;
     app.wd_state_current = -1;
     app.wd_theme_dir = -1;
+    app.wd_shader_dir = -1;
     app.hypr_fd = -1;
     app.timer_fd = -1;
     app.chosen_output_idx = -1;
@@ -3016,6 +4247,80 @@ int main(int argc, char** argv) {
             app.raw_scene_arg = argv[i] + 8;
             app.has_explicit_scene = true;
             app.scene_kind = parse_scene_kind(app.raw_scene_arg);
+        } else if (strcmp(argv[i], "--shader") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "omarchy-ambient-gl: --shader requires a file path\n");
+                return 2;
+            }
+            const char* sp = argv[++i];
+            if (strlen(sp) >= sizeof(app.shader_path)) {
+                fprintf(stderr, "omarchy-ambient-gl: --shader path too long\n");
+                return 2;
+            }
+            snprintf(app.shader_path, sizeof(app.shader_path), "%s", sp);
+            app.raw_scene_arg = sp;
+            app.has_explicit_scene = true;
+            app.scene_kind = SCENE_CUSTOM_SHADER;
+        } else if (strncmp(argv[i], "--shader=", 9) == 0) {
+            const char* sp = argv[i] + 9;
+            if (!*sp || strlen(sp) >= sizeof(app.shader_path)) {
+                fprintf(stderr, "omarchy-ambient-gl: invalid --shader path\n");
+                return 2;
+            }
+            snprintf(app.shader_path, sizeof(app.shader_path), "%s", sp);
+            app.raw_scene_arg = sp;
+            app.has_explicit_scene = true;
+            app.scene_kind = SCENE_CUSTOM_SHADER;
+        } else if (strcmp(argv[i], "--name") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "omarchy-ambient-gl: --name requires a label\n");
+                return 2;
+            }
+            snprintf(app.shader_name, sizeof(app.shader_name), "%s", argv[++i]);
+        } else if (strncmp(argv[i], "--name=", 7) == 0) {
+            if (!argv[i][7]) {
+                fprintf(stderr, "omarchy-ambient-gl: --name requires a label\n");
+                return 2;
+            }
+            snprintf(app.shader_name, sizeof(app.shader_name), "%s", argv[i] + 7);
+        } else if (strcmp(argv[i], "--screensaver") == 0) {
+            app.is_screensaver = true;
+        } else if (strcmp(argv[i], "--on-battery") == 0) {
+            if (i + 1 >= argc || !parse_battery_mode_strict(argv[++i], &app.battery_mode)) {
+                fprintf(stderr, "omarchy-ambient-gl: invalid --on-battery (expected 20fps, full, or off)\n");
+                return 2;
+            }
+        } else if (strncmp(argv[i], "--on-battery=", 13) == 0) {
+            if (!parse_battery_mode_strict(argv[i] + 13, &app.battery_mode)) {
+                fprintf(stderr, "omarchy-ambient-gl: invalid --on-battery (expected 20fps, full, or off)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--energy-saver") == 0) {
+            bool es_on = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                if (!parse_energy_saver_str(argv[++i], &es_on)) {
+                    fprintf(stderr, "omarchy-ambient-gl: invalid --energy-saver (expected on/off or 1/0)\n");
+                    return 2;
+                }
+            }
+            if (!es_on) {
+                app.rest_fps = 0;
+                app.has_custom_rest_fps = true;
+            } else if (app.rest_fps == 0) {
+                app.rest_fps = 10;
+            }
+        } else if (strncmp(argv[i], "--energy-saver=", 15) == 0) {
+            bool es_on = true;
+            if (!parse_energy_saver_str(argv[i] + 15, &es_on)) {
+                fprintf(stderr, "omarchy-ambient-gl: invalid --energy-saver (expected on/off or 1/0)\n");
+                return 2;
+            }
+            if (!es_on) {
+                app.rest_fps = 0;
+                app.has_custom_rest_fps = true;
+            } else if (app.rest_fps == 0) {
+                app.rest_fps = 10;
+            }
         } else if (strcmp(argv[i], "--preview") == 0) {
             app.is_preview = true;
             if (i + 1 < argc && (isdigit((unsigned char)argv[i + 1][0]) ||
@@ -3025,8 +4330,25 @@ int main(int argc, char** argv) {
                 if (sk > 200) sk = 200;
                 app.preview_skew = sk;
             }
+        } else if (strncmp(argv[i], "--preview=", 10) == 0) {
+            app.is_preview = true;
+            char* endp = NULL;
+            long sk = strtol(argv[i] + 10, &endp, 10);
+            if (!endp || endp == argv[i] + 10 || *endp != '\0') {
+                fprintf(stderr, "omarchy-ambient-gl: invalid --preview skew\n");
+                return 2;
+            }
+            if (sk < -200) sk = -200;
+            if (sk > 200) sk = 200;
+            app.preview_skew = (int)sk;
         } else if (strcmp(argv[i], "--preview-rect") == 0) {
             if (i + 1 >= argc || !parse_rect_str(argv[++i], &app.preview_rect)) {
+                fprintf(stderr, "omarchy-ambient-gl: invalid --preview-rect\n");
+                return 2;
+            }
+            app.has_preview_rect = true;
+        } else if (strncmp(argv[i], "--preview-rect=", 15) == 0) {
+            if (!parse_rect_str(argv[i] + 15, &app.preview_rect)) {
                 fprintf(stderr, "omarchy-ambient-gl: invalid --preview-rect\n");
                 return 2;
             }
@@ -3037,6 +4359,8 @@ int main(int argc, char** argv) {
                 return 2;
             }
             snprintf(app.output_name, sizeof(app.output_name), "%s", argv[++i]);
+        } else if (strncmp(argv[i], "--output=", 9) == 0) {
+            snprintf(app.output_name, sizeof(app.output_name), "%s", argv[i] + 9);
         } else if (strcmp(argv[i], "--layer") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "omarchy-ambient-gl: --layer requires a value\n");
@@ -3047,14 +4371,27 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "omarchy-ambient-gl: invalid --layer '%s'\n", app.layer_str);
                 return 2;
             }
+        } else if (strncmp(argv[i], "--layer=", 8) == 0) {
+            snprintf(app.layer_str, sizeof(app.layer_str), "%s", argv[i] + 8);
+            if (!is_valid_layer_name(app.layer_str)) {
+                fprintf(stderr, "omarchy-ambient-gl: invalid --layer '%s'\n", app.layer_str);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--namespace") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "omarchy-ambient-gl: --namespace requires a value\n");
                 return 2;
             }
             snprintf(app.ns_str, sizeof(app.ns_str), "%s", argv[++i]);
+        } else if (strncmp(argv[i], "--namespace=", 12) == 0) {
+            snprintf(app.ns_str, sizeof(app.ns_str), "%s", argv[i] + 12);
         } else if (strcmp(argv[i], "--fps") == 0) {
             if (i + 1 >= argc || !parse_fps_strict(argv[++i], &app.user_fps)) {
+                fprintf(stderr, "omarchy-ambient-gl: invalid --fps (expected auto or 1..240)\n");
+                return 2;
+            }
+        } else if (strncmp(argv[i], "--fps=", 6) == 0) {
+            if (!parse_fps_strict(argv[i] + 6, &app.user_fps)) {
                 fprintf(stderr, "omarchy-ambient-gl: invalid --fps (expected auto or 1..240)\n");
                 return 2;
             }
@@ -3065,6 +4402,15 @@ int main(int argc, char** argv) {
             }
             bool ok = false;
             int rf = parse_rest_fps_str(argv[++i], -1, &ok);
+            if (!ok || rf < 0) {
+                fprintf(stderr, "omarchy-ambient-gl: invalid --rest-fps\n");
+                return 2;
+            }
+            app.rest_fps = rf;
+            app.has_custom_rest_fps = true;
+        } else if (strncmp(argv[i], "--rest-fps=", 11) == 0) {
+            bool ok = false;
+            int rf = parse_rest_fps_str(argv[i] + 11, -1, &ok);
             if (!ok || rf < 0) {
                 fprintf(stderr, "omarchy-ambient-gl: invalid --rest-fps\n");
                 return 2;
@@ -3084,6 +4430,15 @@ int main(int argc, char** argv) {
             }
             if (fm > 3000) fm = 3000;
             app.fade_in_ms = (int)fm;
+        } else if (strncmp(argv[i], "--fade-in=", 10) == 0) {
+            char* endp = NULL;
+            long fm = strtol(argv[i] + 10, &endp, 10);
+            if (!endp || *endp != '\0' || fm < 0) {
+                fprintf(stderr, "omarchy-ambient-gl: invalid --fade-in\n");
+                return 2;
+            }
+            if (fm > 3000) fm = 3000;
+            app.fade_in_ms = (int)fm;
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "omarchy-ambient-gl: unknown option %s\n", argv[i]);
             print_usage(stderr);
@@ -3092,6 +4447,11 @@ int main(int argc, char** argv) {
             app.raw_scene_arg = argv[i];
             app.has_explicit_scene = true;
             app.scene_kind = parse_scene_kind(app.raw_scene_arg);
+            if (app.scene_kind == SCENE_NONE && has_shader_extension(app.raw_scene_arg) &&
+                strlen(app.raw_scene_arg) < sizeof(app.shader_path)) {
+                snprintf(app.shader_path, sizeof(app.shader_path), "%s", app.raw_scene_arg);
+                app.scene_kind = SCENE_CUSTOM_SHADER;
+            }
         } else {
             fprintf(stderr, "omarchy-ambient-gl: unexpected argument %s\n", argv[i]);
             return 2;
@@ -3099,9 +4459,19 @@ int main(int argc, char** argv) {
     }
 
     if (!app.has_explicit_scene) {
+        const char* env_sh = getenv("OMARCHY_AMBIENT_SHADER");
+        if (env_sh && *env_sh && strlen(env_sh) < sizeof(app.shader_path)) {
+            snprintf(app.shader_path, sizeof(app.shader_path), "%s", env_sh);
+            app.scene_kind = SCENE_CUSTOM_SHADER;
+        }
         const char* env_src = getenv("OMARCHY_AMBIENT_SOURCE");
-        if (env_src && *env_src) {
+        if (app.scene_kind == SCENE_NONE && env_src && *env_src) {
             app.scene_kind = parse_scene_kind(env_src);
+            if (app.scene_kind == SCENE_NONE && has_shader_extension(env_src) &&
+                strlen(env_src) < sizeof(app.shader_path)) {
+                snprintf(app.shader_path, sizeof(app.shader_path), "%s", env_src);
+                app.scene_kind = SCENE_CUSTOM_SHADER;
+            }
         }
         if (app.scene_kind == SCENE_NONE) {
             const char* env_dir = getenv("OMARCHY_AMBIENT_SOURCE_DIR");
@@ -3127,6 +4497,19 @@ int main(int argc, char** argv) {
 
     if (mode_check) {
         return run_headless_check(&app);
+    }
+
+    if (app.scene_kind == SCENE_CUSTOM_SHADER) {
+        char err[256];
+        if (!load_and_preprocess_custom_shader(app.shader_path, &app.custom_glsl_src,
+                                               &app.shader_entry_kind, err, sizeof(err))) {
+            fprintf(stderr, "omarchy-ambient-gl%s%s%s: %s: %s\n",
+                    app.shader_name[0] ? " [" : "",
+                    app.shader_name[0] ? app.shader_name : "",
+                    app.shader_name[0] ? "]" : "",
+                    app.shader_path, err);
+            return 1;
+        }
     }
 
     struct sigaction sa;
@@ -3198,7 +4581,14 @@ int main(int argc, char** argv) {
         wp_fractional_scale_v1_add_listener(app.frac_scale, &frac_listener, &app);
     }
 
-    const char* ns = app.ns_str[0] ? app.ns_str : "omarchy-ambient-gl";
+    char default_ns[192];
+    const char* ns = "omarchy-ambient-gl";
+    if (app.ns_str[0]) {
+        ns = app.ns_str;
+    } else if (app.shader_name[0]) {
+        snprintf(default_ns, sizeof(default_ns), "omarchy-ambient-%s", app.shader_name);
+        ns = default_ns;
+    }
     app.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
         app.layer_shell, app.surface, target_output, resolve_layer_enum(&app), ns);
     zwlr_layer_surface_v1_add_listener(app.layer_surface, &layer_listener, &app);
@@ -3430,6 +4820,8 @@ int main(int argc, char** argv) {
     }
 
     // Cleanup
+    free(app.custom_glsl_src);
+    app.custom_glsl_src = NULL;
     governor_close(&app.gov);
     if (app.inotify_fd >= 0) close(app.inotify_fd);
     if (app.timer_fd >= 0) close(app.timer_fd);
@@ -3453,6 +4845,7 @@ int main(int argc, char** argv) {
         if (app.prog_crystal) glDeleteProgram(app.prog_crystal);
         if (app.prog_stars) glDeleteProgram(app.prog_stars);
         if (app.prog_field) glDeleteProgram(app.prog_field);
+        if (app.prog_custom) glDeleteProgram(app.prog_custom);
         eglMakeCurrent(app.egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (app.egl_surf != EGL_NO_SURFACE) eglDestroySurface(app.egl_dpy, app.egl_surf);
         if (app.egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(app.egl_dpy, app.egl_ctx);

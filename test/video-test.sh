@@ -684,6 +684,342 @@ assert "vdirect_util.h compiles cleanly with -Wall -Wextra -Werror" \
 assert "vdirect cover-crop/viewport, loop clock, divisors, pool sizing, buffer cache and path choice" \
   "$scratch/test_vdirect_util"
 
+# The zero-mpv ladder (A NV12 with ambient.so, A' stock NV12, B VideoProc,
+# C EGL, D software into wl_shm) and the pure helpers of Paths C and D.
+cat >"$scratch/test_vdirect_ladder.c" <<'EOF'
+#include "vdirect_util.h"
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static OmVdPathIn base(void) {
+    OmVdPathIn in;
+    memset(&in, 0, sizeof(in));
+    in.req = OM_VD_BACKEND_AUTO;
+    in.hw_ok = in.nv12_ext = in.compositor_nv12 = true;
+    in.stock_color_ok = in.vpp_ok = in.egl_ok = in.shm_ok = in.sw_ok = in.muted = true;
+    return in;
+}
+
+static int choose(const OmVdPathIn* in, unsigned failed, bool* stock) {
+    return om_vd_choose_path2(in, failed, stock);
+}
+
+static bool near(float a, double b) { return fabs((double)a - b) < 1e-4; }
+
+int main(void) {
+    bool stock = true;
+    OmVdPathIn in = base();
+    // A: ambient.so samples NV12.
+    assert(choose(&in, 0, &stock) == OM_VD_PATH_NV12 && !stock);
+    // A refused: B, then C, then D.
+    assert(choose(&in, OM_VD_RUNG_NV12, &stock) == OM_VD_PATH_VPP && !stock);
+    assert(choose(&in, OM_VD_RUNG_NV12 | OM_VD_RUNG_VPP, NULL) == OM_VD_PATH_EGL);
+    assert(choose(&in, OM_VD_RUNG_NV12 | OM_VD_RUNG_VPP | OM_VD_RUNG_EGL, NULL) == OM_VD_PATH_SHM);
+    assert(choose(&in, 0x1f, NULL) == OM_VD_PATH_NONE);
+    // A full-range or BT.2020 clip without `ambient yuv` overrides: VideoProc first.
+    in.prefer_vpp_for_yuv = true;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_VPP);
+    in.vpp_ok = false;  // no VideoProc: A still shows it
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_NV12);
+    // A' on a stock compositor: SDR, BT.709 narrow, validated import.
+    in = base();
+    in.nv12_ext = false;
+    assert(choose(&in, 0, &stock) == OM_VD_PATH_NV12 && stock);
+    assert(om_vd_rung_bit(OM_VD_PATH_NV12, true) == OM_VD_RUNG_NV12_STOCK);
+    assert(choose(&in, OM_VD_RUNG_NV12_STOCK, &stock) == OM_VD_PATH_VPP && !stock);
+    in.stock_color_ok = false;  // a BT.601 or full-range clip it would sample wrong
+    assert(choose(&in, 0, &stock) == OM_VD_PATH_VPP && !stock);
+    in.stock_color_ok = true;
+    in.hdr_out = true;  // HDR output without ambient.so's colour management: B, then C
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_VPP);
+    in.vpp_ok = false;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_EGL);
+    // HDR output with ambient.so: A only with hdr_yuv_cm.
+    in = base();
+    in.hdr_out = true;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_VPP);
+    in.hdr_yuv_cm = 1;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_NV12);
+    // PQ/HLG: A with ambient.so, otherwise libmpv (nothing else tone-maps).
+    in = base();
+    in.pq = true;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_NV12);
+    in.nv12_ext = false;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_NONE);
+    // The preview: a slanted box with alpha, never A or B.
+    in = base();
+    in.preview = true;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_EGL);
+    assert(choose(&in, OM_VD_RUNG_EGL, NULL) == OM_VD_PATH_SHM);
+    // NVIDIA-only, no VAAPI, or a codec VAAPI lacks (GIF): D.
+    in = base();
+    in.hw_ok = false;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_SHM);
+    in.sw_ok = false;  // AV1 without VAAPI: nothing here
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_NONE);
+    in.sw_ok = true;
+    in.shm_ok = false;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_NONE);
+    // Sound that is not muted is libmpv's, whatever else holds.
+    in = base();
+    in.has_audio = true;
+    in.muted = false;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_NONE);
+    in.muted = true;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_NV12);
+    // Forced backends take their rung or nothing.
+    in = base();
+    in.req = OM_VD_BACKEND_SHM;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_SHM);
+    in.req = OM_VD_BACKEND_EGL;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_EGL);
+    assert(choose(&in, OM_VD_RUNG_EGL, NULL) == OM_VD_PATH_NONE);
+    in.req = OM_VD_BACKEND_VPP;
+    assert(choose(&in, 0, NULL) == OM_VD_PATH_VPP);
+    in.req = OM_VD_BACKEND_NV12;
+    in.nv12_ext = false;
+    assert(choose(&in, 0, &stock) == OM_VD_PATH_NV12 && stock);
+    assert(choose(NULL, 0, NULL) == OM_VD_PATH_NONE);
+
+    // Backend names, status names and the hardware rungs.
+    assert(om_vd_parse_backend("egl") == OM_VD_BACKEND_EGL && om_vd_parse_backend("shm") == OM_VD_BACKEND_SHM);
+    assert(om_vd_parse_backend("software") == OM_VD_BACKEND_SHM && om_vd_parse_backend("gl") == -1);
+    assert(!strcmp(om_vd_path_name(OM_VD_PATH_EGL), "egl") && !strcmp(om_vd_path_name(OM_VD_PATH_SHM), "shm"));
+    assert(!strcmp(om_vd_path_name(OM_VD_PATH_NV12), "nv12") && !strcmp(om_vd_path_name(OM_VD_PATH_VPP), "vpp"));
+    assert(!strcmp(om_vd_status_path_name(OM_VD_PATH_NV12, true), "nv12-stock"));
+    assert(!strcmp(om_vd_status_path_name(OM_VD_PATH_SHM, true), "shm"));
+    assert(om_vd_path_is_hw(OM_VD_PATH_EGL) && !om_vd_path_is_hw(OM_VD_PATH_SHM));
+
+    // Colour: what a stock compositor samples right, PQ/HLG, the BT.601/709 guess.
+    assert(om_vd_stock_nv12_color_ok(OM_VD_COL_SPC_BT709, OM_VD_COL_RANGE_MPEG, 1080));
+    assert(om_vd_stock_nv12_color_ok(OM_VD_COL_SPC_UNSPECIFIED, OM_VD_COL_RANGE_UNSPECIFIED, 1080));
+    assert(!om_vd_stock_nv12_color_ok(OM_VD_COL_SPC_UNSPECIFIED, OM_VD_COL_RANGE_UNSPECIFIED, 480));
+    assert(!om_vd_stock_nv12_color_ok(OM_VD_COL_SPC_BT709, OM_VD_COL_RANGE_JPEG, 1080));
+    assert(!om_vd_stock_nv12_color_ok(OM_VD_COL_SPC_BT2020_NCL, OM_VD_COL_RANGE_MPEG, 2160));
+    assert(om_vd_is_pq_trc(OM_VD_TRC_SMPTE2084) && om_vd_is_pq_trc(OM_VD_TRC_ARIB_STD_B67) && !om_vd_is_pq_trc(1));
+    assert(om_vd_resolve_colorspace(OM_VD_COL_SPC_UNSPECIFIED, 480) == OM_VD_COL_SPC_SMPTE170M);
+    assert(om_vd_resolve_colorspace(OM_VD_COL_SPC_UNSPECIFIED, 1080) == OM_VD_COL_SPC_BT709);
+    assert(om_vd_resolve_colorspace(OM_VD_COL_SPC_BT2020_NCL, 480) == OM_VD_COL_SPC_BT2020_NCL);
+    assert(om_vd_egl_vendor_is_nvidia("NVIDIA Corporation") && !om_vd_egl_vendor_is_nvidia("Mesa Project"));
+    assert(!om_vd_egl_vendor_is_nvidia(NULL));
+
+    // The YUV->RGB matrix of Path C's shader (row-major).
+    float m[9], off[3];
+    om_vd_yuv_matrix(OM_VD_COL_SPC_BT709, OM_VD_COL_RANGE_MPEG, m, off);
+    assert(near(m[0], 255.0 / 219.0) && near(m[1], 0) && near(m[2], 1.5748 * 255.0 / 224.0));
+    assert(near(m[4], -0.187324 * 255.0 / 224.0) && near(m[5], -0.468124 * 255.0 / 224.0));
+    assert(near(m[7], 1.8556 * 255.0 / 224.0) && near(m[8], 0));
+    assert(near(off[0], 16.0 / 255.0) && near(off[1], 128.0 / 255.0) && near(off[2], 128.0 / 255.0));
+    // Narrow-range white and black land on 1 and 0 on every channel.
+    for (int k = 0; k < 2; k++) {
+        double yv = (k ? 235.0 : 16.0) / 255.0, want = k ? 1.0 : 0.0;
+        for (int r = 0; r < 3; r++) {
+            double v = m[r * 3] * (yv - off[0]) + m[r * 3 + 1] * (128.0 / 255.0 - off[1]) + m[r * 3 + 2] * (128.0 / 255.0 - off[2]);
+            assert(fabs(v - want) < 1e-3);
+        }
+    }
+    om_vd_yuv_matrix(OM_VD_COL_SPC_SMPTE170M, OM_VD_COL_RANGE_JPEG, m, off);
+    assert(near(m[0], 1) && near(m[2], 1.402) && near(m[7], 1.772) && near(off[0], 0));
+    om_vd_yuv_matrix(OM_VD_COL_SPC_BT2020_NCL, OM_VD_COL_RANGE_JPEG, m, off);
+    assert(near(m[2], 1.4746) && near(m[7], 1.8814));
+
+    // The preview's slanted box (positive skew: the top edge shifted right).
+    float l, r;
+    assert(om_vd_skew_span(10, 100, 200, 20, 2, &l, &r) && near(l, 19.9) && near(r, 195.9));
+    assert(om_vd_skew_span(89, 100, 200, 20, 2, &l, &r) && near(l, 4.1) && near(r, 180.1));
+    assert(om_vd_skew_span(50, 100, 200, -20, 2, &l, &r) && near(l, 12.1) && near(r, 188.1));
+    assert(!om_vd_skew_span(99, 100, 200, 20, 2, &l, &r));  // the bottom inset row
+    assert(!om_vd_skew_span(0, 100, 200, 0, 2, NULL, NULL));  // the top inset row
+    assert(om_vd_skew_span(10, 100, 200, 0, 0, &l, &r) && near(l, 0) && near(r, 200));
+    assert(!om_vd_skew_span(0, 0, 200, 0, 0, &l, &r));
+    assert(om_vd_skew_alpha(100, 50, 200, 100, 20, 2) > 0.999f);
+    assert(om_vd_skew_alpha(0, 50, 200, 100, 20, 2) == 0.0f);
+    assert(om_vd_skew_alpha(199, 50, 200, 100, 20, 2) == 0.0f);
+    assert(om_vd_skew_alpha(100, 0, 200, 100, 20, 2) == 0.0f);
+    float edge = om_vd_skew_alpha(11, 50, 200, 100, 20, 2);  // the left edge at row 50 is x = 11.9
+    assert(edge > 0.0f && edge < 1.0f);
+    assert(om_vd_clamp_skew(500) == 200 && om_vd_clamp_skew(-500) == -200 && om_vd_clamp_skew(12) == 12);
+
+    // Path D's buffer: the largest output's cover size, never above the clip's own.
+    int tw, th;
+    assert(om_vd_shm_target(3840, 2160, 1920, 1080, &tw, &th) && tw == 1920 && th == 1080);
+    assert(!om_vd_shm_target(1280, 720, 1920, 1080, &tw, &th) && tw == 1280 && th == 720);
+    assert(om_vd_shm_target(3840, 2160, 1080, 1920, &tw, &th) && tw == 3414 && th == 1920);  // portrait cover
+    assert(om_vd_shm_target(3840, 1600, 2560, 1440, &tw, &th) && tw == 3456 && th == 1440);
+    assert(!om_vd_shm_target(1920, 1080, 0, 0, &tw, &th) && tw == 1920 && th == 1080);
+    assert(om_vd_shm_target(16384, 8192, 0, 0, &tw, &th) && tw == 8192 && th == 4096);
+    assert(!om_vd_shm_target(0, 0, 1920, 1080, &tw, &th) && tw == 1 && th == 1);
+
+    // Software decode threads: half the cores, one to four.
+    assert(om_vd_sw_threads(1) == 1 && om_vd_sw_threads(2) == 1 && om_vd_sw_threads(6) == 3);
+    assert(om_vd_sw_threads(16) == 4 && om_vd_sw_threads(-1) == 1);
+
+    // --preview-rect x,y,w,h.
+    OmVdIRect pr = { 0, 0, 0, 0 };
+    assert(om_vd_parse_rect("10,20,320,180", &pr) && pr.x == 10 && pr.y == 20 && pr.w == 320 && pr.h == 180);
+    assert(!om_vd_parse_rect("10,20,320", &pr) && !om_vd_parse_rect("10,20,0,180", &pr));
+    assert(!om_vd_parse_rect("-1,20,320,180", &pr) && !om_vd_parse_rect("1,2,3,4x", &pr));
+    assert(!om_vd_parse_rect("", &pr) && !om_vd_parse_rect(NULL, &pr));
+    assert(pr.x == 10 && pr.w == 320);  // a refusal leaves it as it was
+
+    // The hand-over drops --preview-skew (omarchy-ambient-video's skew is --preview's argument).
+    char* av[] = { "vdirect", "--preview", "--preview-skew", "12", "--preview-rect", "0,0,320,180", "--mute", "/v.mp4", NULL };
+    char* out[16];
+    int n = om_vd_fallback_argv(8, av, 7, NULL, "mpv-engine", out);
+    assert(n == 6 && !strcmp(out[1], "--preview") && !strcmp(out[2], "--preview-rect") && !strcmp(out[5], "/v.mp4"));
+    return 0;
+}
+EOF
+assert "the zero-mpv ladder header compiles cleanly with -Wall -Wextra -Werror" \
+  cc -O2 -std=gnu11 -Wall -Wextra -Werror -I"$ROOT/video" "$scratch/test_vdirect_ladder.c" -o "$scratch/test_vdirect_ladder" -lm
+assert "vdirect ladder (A, A', B, C, D, PQ, preview, sound), YUV matrices, skew mask, shm target, threads, preview rect" \
+  "$scratch/test_vdirect_ladder"
+
+# 2a. vdirect_audio.h's lock-free SPSC ring (the main loop fills it,
+# PipeWire's realtime thread drains it), alone: no FFmpeg, no PipeWire.
+# Push, pop, wrap, full, empty and flush on one thread, then a producer and
+# a consumer thread passing a counted sequence with flushes in between.
+cat >"$scratch/test_vdirect_audio_ring.c" <<'EOF'
+#define OM_VD_AUDIO_RING_ONLY
+#include "vdirect_audio.h"
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+
+static float frames[65536 * 2];
+
+static void fill_seq(float* dst, uint32_t n, uint32_t from) {
+    for (uint32_t i = 0; i < n; i++) dst[2 * i] = dst[2 * i + 1] = (float)(from + i);
+}
+
+static OmVdAudioRing tr;
+static _Atomic bool done;
+static _Atomic uint32_t flushes_asked;
+
+// Producer: a rising sequence; every so often a flush. The consumer must see
+// a strictly rising sequence (a flush only skips ahead), both channels equal.
+static void* consumer(void* arg) {
+    (void)arg;
+    static float out[512 * 2];
+    float last = -1.0f;
+    unsigned long got = 0;
+    for (;;) {
+        uint32_t n = om_vd_aring_pop(&tr, out, 512);
+        for (uint32_t i = 0; i < n; i++) {
+            assert(out[2 * i] == out[2 * i + 1]);
+            assert(out[2 * i] > last);
+            last = out[2 * i];
+        }
+        got += n;
+        if (!n && atomic_load(&done) && om_vd_aring_pop(&tr, out, 1) == 0) break;
+    }
+    return (void*)got;
+}
+
+int main(void) {
+    OmVdAudioRing r;
+    // Sizes: a power of two of frames, clamped to 64 KiB at least.
+    assert(om_vd_aring_pow2_frames(OM_VD_AUDIO_RING_BYTES) == 32768);
+    assert(om_vd_aring_pow2_frames(1000) == 8192);  // 64 KiB minimum
+    assert(om_vd_aring_init(&r, OM_VD_AUDIO_RING_MIN_BYTES));
+    assert(r.cap == 8192 && r.data);
+
+    // Empty.
+    static float out[65536 * 2];
+    assert(om_vd_aring_pending(&r) == 0 && om_vd_aring_space(&r) == 8192);
+    assert(om_vd_aring_pop(&r, out, 16) == 0);
+
+    // Push and pop in order.
+    fill_seq(frames, 100, 1);
+    assert(om_vd_aring_push(&r, frames, 100) == 100);
+    assert(om_vd_aring_pending(&r) == 100 && om_vd_aring_space(&r) == 8092);
+    assert(om_vd_aring_pop(&r, out, 40) == 40);
+    assert(out[0] == 1.0f && out[1] == 1.0f && out[78] == 40.0f);
+    assert(om_vd_aring_pop(&r, out, 1000) == 60 && out[0] == 41.0f && out[118] == 100.0f);
+
+    // Full: only what fits goes in; nothing unread is overwritten.
+    fill_seq(frames, 9000, 1000);
+    assert(om_vd_aring_push(&r, frames, 9000) == 8192);
+    assert(om_vd_aring_space(&r) == 0 && om_vd_aring_push(&r, frames, 1) == 0);
+    assert(om_vd_aring_pop(&r, out, 8192) == 8192);
+    for (uint32_t i = 0; i < 8192; i++) assert(out[2 * i] == (float)(1000 + i));  // across the wrap (head started at 100)
+
+    // Wrap: positions run past the end of the buffer and around.
+    for (int round = 0; round < 5; round++) {
+        fill_seq(frames, 5000, (uint32_t)round * 5000);
+        assert(om_vd_aring_push(&r, frames, 5000) == 5000);
+        assert(om_vd_aring_pop(&r, out, 5000) == 5000);
+        assert(out[0] == (float)(round * 5000) && out[2 * 4999] == (float)(round * 5000 + 4999));
+    }
+
+    // Silence (NULL source).
+    assert(om_vd_aring_push(&r, NULL, 10) == 10);
+    assert(om_vd_aring_pop(&r, out, 10) == 10 && out[0] == 0.0f && out[19] == 0.0f);
+
+    // Flush: the producer sees it at once (pending 0) but cannot overwrite
+    // the dropped frames until the consumer applies it at its next pop.
+    fill_seq(frames, 6000, 1);
+    assert(om_vd_aring_push(&r, frames, 6000) == 6000);
+    om_vd_aring_flush(&r);
+    assert(om_vd_aring_pending(&r) == 0);
+    assert(om_vd_aring_space(&r) == 8192 - 6000);
+    fill_seq(frames, 50, 90000);
+    assert(om_vd_aring_push(&r, frames, 50) == 50);  // written after the flush: kept
+    assert(om_vd_aring_pending(&r) == 50);
+    assert(om_vd_aring_pop(&r, out, 8192) == 50 && out[0] == 90000.0f);
+    assert(om_vd_aring_space(&r) == 8192 && om_vd_aring_pending(&r) == 0);
+    // A flush of an empty ring, and two in a row, are harmless.
+    om_vd_aring_flush(&r);
+    om_vd_aring_flush(&r);
+    assert(om_vd_aring_pop(&r, out, 4) == 0 && om_vd_aring_pending(&r) == 0);
+    // Free-running counters wrap past 2^32 too.
+    atomic_store(&r.head, UINT32_MAX - 3);
+    atomic_store(&r.tail, UINT32_MAX - 3);
+    fill_seq(frames, 10, 7);
+    assert(om_vd_aring_push(&r, frames, 10) == 10 && om_vd_aring_pending(&r) == 10);
+    assert(om_vd_aring_pop(&r, out, 10) == 10 && out[0] == 7.0f && out[18] == 16.0f);
+    om_vd_aring_free(&r);
+    assert(!r.data && r.cap == 0 && om_vd_aring_space(&r) == 0 && om_vd_aring_pop(&r, out, 1) == 0);
+
+    // Sync decisions: drop late audio, pad early audio, pass what is on time.
+    assert(om_vd_audio_sync_frames(0.10, 0.10, 0.045) == 0);
+    assert(om_vd_audio_sync_frames(0.10, 0.13, 0.045) == 0);
+    assert(om_vd_audio_sync_frames(0.10, 0.00, 0.045) == -4800);  // 100 ms late: drop
+    assert(om_vd_audio_sync_frames(0.00, 0.50, 0.045) == 24000);  // 500 ms early: silence first
+    assert(om_vd_audio_setting_on("on") && om_vd_audio_setting_on("TRUE") && om_vd_audio_setting_on("1"));
+    assert(!om_vd_audio_setting_on("off") && !om_vd_audio_setting_on("") && !om_vd_audio_setting_on(NULL));
+
+    // Two threads, as in playback: 4M frames through a 64 KiB ring, flushes included.
+    assert(om_vd_aring_init(&tr, OM_VD_AUDIO_RING_MIN_BYTES));
+    pthread_t th;
+    assert(pthread_create(&th, NULL, consumer, NULL) == 0);
+    uint32_t next = 1;
+    while (next < 4000000) {
+        uint32_t n = 700;
+        fill_seq(frames, n, next);
+        uint32_t put = om_vd_aring_push(&tr, frames, n);
+        next += put;
+        if ((next / 700) % 997 == 0 && put) {
+            om_vd_aring_flush(&tr);
+            atomic_fetch_add(&flushes_asked, 1);
+        }
+    }
+    atomic_store(&done, true);
+    void* got = NULL;
+    pthread_join(th, &got);
+    assert((unsigned long)got > 0 && (unsigned long)got <= 4000000);
+    om_vd_aring_free(&tr);
+    return 0;
+}
+EOF
+assert "vdirect_audio.h's ring compiles alone (no FFmpeg, no PipeWire) with -Wall -Wextra -Werror" \
+  cc -O2 -std=gnu11 -Wall -Wextra -Werror -I"$ROOT/video" "$scratch/test_vdirect_audio_ring.c" \
+  -o "$scratch/test_vdirect_audio_ring" -lpthread -lm
+assert "audio SPSC ring: push/pop, wrap, full, empty, flush (producer view and consumer apply), sync, two threads" \
+  "$scratch/test_vdirect_audio_ring"
+
 # The transcodes run under the engine's signalfd: SIGTERM during a cold 4K or
 # GIF transcode kills ffmpeg at once. A timerfd stands in for the signal (a
 # descriptor that turns readable), and sleep for ffmpeg.
@@ -743,7 +1079,29 @@ if [[ -x $VDIRECT_BIN ]]; then
   assert "omarchy-ambient-vdirect needs libva and wayland-client directly" \
     bash -c "readelf -d '$VDIRECT_BIN' | grep -q 'NEEDED.*libva\.so' && readelf -d '$VDIRECT_BIN' | grep -q 'NEEDED.*libwayland-client'"
   assert "omarchy-ambient-vdirect --help documents the shared CLI" \
-    bash -c "'$VDIRECT_BIN' --help | grep -q -- '--backend <auto|nv12|vpp>' && '$VDIRECT_BIN' --help | grep -q -- '--to-still'"
+    bash -c "'$VDIRECT_BIN' --help | grep -q -- '--backend <auto|nv12|vpp|egl|shm>' && '$VDIRECT_BIN' --help | grep -q -- '--to-still' && '$VDIRECT_BIN' --help | grep -q -- '--preview-rect x,y,w,h'"
+  assert "omarchy-ambient-vdirect --help documents --screensaver, --check and --hwdec" \
+    bash -c "'$VDIRECT_BIN' --help | grep -q -- '--screensaver' && '$VDIRECT_BIN' --help | grep -q -- '--check <video>' && '$VDIRECT_BIN' --help | grep -q -- '--hwdec'"
+  # Sound is dlopened like Path C's EGL: no audio library is ever NEEDED.
+  assert "omarchy-ambient-vdirect NEEDS no libpipewire or libpulse" \
+    bash -c "! readelf -d '$VDIRECT_BIN' | grep NEEDED | grep -Eq 'libpipewire|libpulse'"
+  assert "omarchy-ambient-vdirect names libpipewire-0.3.so.0 for dlopen" \
+    bash -c "strings '$VDIRECT_BIN' | grep -qx libpipewire-0.3.so.0"
+  # Path C's EGL is dlopened when chosen: never a NEEDED entry, so Path A
+  # maps no GL stack at all.
+  assert "omarchy-ambient-vdirect NEEDS no libEGL, libGLES, libwayland-egl or libmpv" \
+    bash -c "! readelf -d '$VDIRECT_BIN' | grep NEEDED | grep -Eq 'libEGL|libGLES|libGL\\.|libwayland-egl|libmpv|libepoxy'"
+  assert "omarchy-ambient-vdirect names libEGL.so.1 and libwayland-egl.so.1 for dlopen" \
+    bash -c "strings '$VDIRECT_BIN' | grep -qx libEGL.so.1 && strings '$VDIRECT_BIN' | grep -qx libwayland-egl.so.1"
+  if [[ -f ${OMARCHY_AMBIENT_SLIM_FFMPEG_DIR:-$HOME/.cache/omarchy-ambient-slim-ffmpeg-$(uname -m)}/lib/libavcodec.a ]] &&
+    ! readelf -d "$VDIRECT_BIN" | grep NEEDED | grep -q libavcodec; then
+    assert "omarchy-ambient-vdirect links the slim FFmpeg statically: no libav* NEEDED" \
+      bash -c "! readelf -d '$VDIRECT_BIN' | grep NEEDED | grep -Eq 'libav|libswscale|libswresample'"
+  fi
+  assert "omarchy-ambient-vdirect rejects a malformed --preview-rect with 2" \
+    bash -c "'$VDIRECT_BIN' --preview --preview-rect 0,0,320 x.mp4 2>/dev/null; [ \$? -eq 2 ]"
+  assert "omarchy-ambient-vdirect rejects a non-numeric --preview-skew with 2" \
+    bash -c "'$VDIRECT_BIN' --preview --preview-skew wide x.mp4 2>/dev/null; [ \$? -eq 2 ]"
   assert "omarchy-ambient-vdirect rejects an unknown --backend with 2" \
     bash -c "'$VDIRECT_BIN' --backend gl x.mp4 2>/dev/null; [ \$? -eq 2 ]"
   assert "omarchy-ambient-vdirect rejects an unknown option with 2" \
@@ -756,9 +1114,21 @@ printf '%s\n' "$*" >>"$FALLBACK_LOG"
 exit 0
 EOF
   chmod +x "$scratch/mock-fallback"
-  # Never a real display or compositor: nothing here may reach the session.
+  # Never a real display or compositor: nothing here may reach the session,
+  # and every case ends before a VAAPI device, EGL or wl_shm is touched.
+  # vdirect_strict is the shipped policy: libmpv only for sound, PQ, a codec
+  # or container nothing here decodes, or the other engine's tool modes;
+  # anything else exits 75. vdirect allows the old hand-over
+  # (OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK=1) to check the arguments it gets.
+  vdirect_strict() {
+    env -u HYPRLAND_INSTANCE_SIGNATURE -u OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK -u OMARCHY_AMBIENT_VDIRECT_PATH \
+      WAYLAND_DISPLAY=omarchy-ambient-test-none \
+      FALLBACK_LOG="$scratch/fallback.log" OMARCHY_AMBIENT_VDIRECT_FALLBACK="$scratch/mock-fallback" \
+      "$VDIRECT_BIN" "$@" </dev/null
+  }
   vdirect() {
-    env -u HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY=omarchy-ambient-test-none \
+    env -u HYPRLAND_INSTANCE_SIGNATURE -u OMARCHY_AMBIENT_VDIRECT_PATH OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK=1 \
+      WAYLAND_DISPLAY=omarchy-ambient-test-none \
       FALLBACK_LOG="$scratch/fallback.log" OMARCHY_AMBIENT_VDIRECT_FALLBACK="$scratch/mock-fallback" \
       "$VDIRECT_BIN" "$@" </dev/null
   }
@@ -769,6 +1139,9 @@ EOF
     ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=duration=0.4:size=320x180:rate=15 \
       -f lavfi -i sine=duration=0.4 -shortest -pix_fmt yuv420p "$scratch/vd-audio.mp4"
     ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=duration=0.4:size=160x90:rate=10 "$scratch/vd.gif"
+    # A track the slim FFmpeg has no decoder for (A-law): libmpv's, or muted.
+    ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=duration=0.4:size=320x180:rate=15 \
+      -f lavfi -i sine=duration=0.4 -shortest -c:a pcm_alaw -pix_fmt yuv420p "$scratch/vd-alaw.mov"
 
     : >"$scratch/fallback.log"
     vdirect --mute --loop --low-ram --backend vpp --no-fallback --socket "$scratch/vd.sock" "$scratch/vd.gif"
@@ -780,20 +1153,136 @@ EOF
     assert_eq "a GIF hands over untranscoded when there is no display, vdirect-only options removed" \
       "$(cat "$scratch/fallback.log")" "--output DP-1 --layer bottom --mute --fps 30 --socket $scratch/vd.sock $scratch/vd.gif"
 
+    # Sound plays in vdirect now (PipeWire, dlopened): a clip with an AAC
+    # track and no --mute is never handed over for it. Here PipeWire is not
+    # reachable (a missing library, or no server in the scratch runtime dir):
+    # the clip goes on muted, then exits 75 for the missing display.
+    nopw=$scratch/missing/libpipewire-0.3.so.0
     : >"$scratch/fallback.log"
-    vdirect --layer bottom "$scratch/vd-audio.mp4"
-    assert_eq "a clip with sound and no --mute plays in omarchy-ambient-video" \
+    OMARCHY_AMBIENT_VDIRECT_PIPEWIRE_LIB=$nopw vdirect_strict --layer bottom "$scratch/vd-audio.mp4" 2>"$scratch/vd-audio.err"
+    assert_eq "an unmuted clip with sound stays in vdirect (exit 75 for the missing display, not a hand-over)" "$?" "75"
+    assert "an unmuted clip with sound never hands over to omarchy-ambient-video for its sound" \
+      test ! -s "$scratch/fallback.log"
+    assert "without PipeWire the sound is muted, said once on stderr" \
+      grep -q 'the sound cannot play here (.*libpipewire.*); playing muted' "$scratch/vd-audio.err"
+    LD_DEBUG=files vdirect_strict --mute --layer bottom "$scratch/vd-audio.mp4" >"$scratch/vd-mute.ld" 2>&1
+    assert "--mute never dlopens an audio library (no libpipewire, no libpulse)" \
+      bash -c "! grep -Eq 'libpipewire|libpulse' '$scratch/vd-mute.ld' && ! grep -q 'sound cannot play' '$scratch/vd-mute.ld'"
+    LD_DEBUG=files vdirect_strict --layer bottom "$scratch/vd-h264.mp4" >"$scratch/vd-silent.ld" 2>&1
+    assert "a clip without an audio track never dlopens an audio library either" \
+      bash -c "! grep -Eq 'libpipewire|libpulse' '$scratch/vd-silent.ld'"
+    if ldconfig -p 2>/dev/null | grep -q 'libpipewire-0\.3\.so\.0 '; then
+      # The real library, with no server to reach (the scratch runtime dir):
+      # loaded on demand, refused at connect, muted, no hang.
+      : >"$scratch/fallback.log"
+      LD_DEBUG=files timeout 20 env -u PIPEWIRE_REMOTE -u PIPEWIRE_RUNTIME_DIR -u PULSE_SERVER -u HYPRLAND_INSTANCE_SIGNATURE \
+        -u OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK -u OMARCHY_AMBIENT_VDIRECT_PATH -u OMARCHY_AMBIENT_VDIRECT_PIPEWIRE_LIB \
+        XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY=omarchy-ambient-test-none FALLBACK_LOG="$scratch/fallback.log" \
+        OMARCHY_AMBIENT_VDIRECT_FALLBACK="$scratch/mock-fallback" "$VDIRECT_BIN" --layer bottom "$scratch/vd-audio.mp4" \
+        </dev/null >"$scratch/vd-pw.ld" 2>&1
+      assert_eq "an unmuted clip loads libpipewire-0.3.so.0 on demand and goes on muted without a server" "$?" "75"
+      assert "libpipewire is dlopened only for the unmuted clip with sound" \
+        bash -c "grep -q 'file=libpipewire-0.3.so.0' '$scratch/vd-pw.ld' && grep -q 'PipeWire is not running' '$scratch/vd-pw.ld'"
+      assert "and it still never hands over" test ! -s "$scratch/fallback.log"
+    fi
+    : >"$scratch/fallback.log"
+    OMARCHY_AMBIENT_VDIRECT_PIPEWIRE_LIB=$nopw vdirect --layer bottom "$scratch/vd-audio.mp4" 2>/dev/null
+    assert_eq "OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK=1 hands a sound PipeWire cannot take to omarchy-ambient-video" \
       "$(cat "$scratch/fallback.log")" "--layer bottom $scratch/vd-audio.mp4"
+    : >"$scratch/fallback.log"
+    OMARCHY_AMBIENT_VDIRECT_PIPEWIRE_LIB=$nopw vdirect --no-fallback --layer bottom "$scratch/vd-audio.mp4" 2>"$scratch/vd-audio.err"
+    assert_eq "--no-fallback keeps it in vdirect, muted (exit 75 for the missing display)" "$?" "75"
+    assert "--no-fallback: muted with a note, never handed over" \
+      bash -c "! test -s '$scratch/fallback.log' && grep -q 'playing muted' '$scratch/vd-audio.err'"
+    # The slim FFmpeg has no A-law decoder; a system FFmpeg may have one.
+    if vdirect_strict --mute --check "$scratch/vd-alaw.mov" 2>/dev/null | grep -q 'audio=pcm_alaw(no decoder'; then
+      : >"$scratch/fallback.log"
+      vdirect_strict --layer bottom "$scratch/vd-alaw.mov" 2>/dev/null
+      assert_eq "a sound nothing here decodes (A-law) goes to omarchy-ambient-video with its clip" \
+        "$(cat "$scratch/fallback.log")" "--layer bottom $scratch/vd-alaw.mov"
+      : >"$scratch/fallback.log"
+      vdirect_strict --no-fallback --layer bottom "$scratch/vd-alaw.mov" 2>"$scratch/vd-alaw.err"
+      assert "with --no-fallback it plays muted instead" \
+        bash -c "! test -s '$scratch/fallback.log' && grep -q 'no decoder for the pcm_alaw audio here.*playing muted' '$scratch/vd-alaw.err'"
+    else
+      echo "skip A-law hand-over: the FFmpeg this vdirect links decodes A-law (not the slim one)"
+    fi
+
+    : >"$scratch/fallback.log"
+    vdirect_strict --mute --namespace omarchy-ambient-video "$scratch/vd-h264.mp4" 2>/dev/null
+    assert_eq "no Wayland display (an environment failure) exits 75" "$?" "75"
+    assert "a muted clip never hands over to libmpv for an environment failure" test ! -s "$scratch/fallback.log"
+
+    : >"$scratch/fallback.log"
+    vdirect_strict --mute --backend shm "$scratch/vd-h264.mp4" 2>/dev/null
+    assert_eq "--backend shm parses (and exits 75 without a display)" "$?" "75"
+    vdirect_strict --mute --backend egl "$scratch/vd-h264.mp4" 2>/dev/null
+    assert_eq "--backend egl parses (and exits 75 without a display)" "$?" "75"
+    assert "neither forced backend hands over" test ! -s "$scratch/fallback.log"
 
     : >"$scratch/fallback.log"
     vdirect --mute --namespace omarchy-ambient-video "$scratch/vd-h264.mp4"
-    assert_eq "no Wayland display hands over before any surface exists" \
+    assert_eq "OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK=1 brings the old hand-over back, before any surface exists" \
       "$(cat "$scratch/fallback.log")" "--mute --namespace omarchy-ambient-video $scratch/vd-h264.mp4"
 
     : >"$scratch/fallback.log"
-    vdirect --output eDP-1 --preview 12 --preview-rect 0,0,320,180 --mute "$scratch/vd-h264.mp4"
-    assert_eq "the selector's --preview stays omarchy-ambient-video's, arguments intact" \
-      "$(cat "$scratch/fallback.log")" "--output eDP-1 --preview 12 --preview-rect 0,0,320,180 --mute $scratch/vd-h264.mp4"
+    vdirect_strict --output eDP-1 --preview 12 --preview-rect 0,0,320,180 --mute "$scratch/vd-h264.mp4" 2>/dev/null
+    assert_eq "the selector's --preview is vdirect's own: no display exits 75" "$?" "75"
+    assert "the preview never runs omarchy-ambient-video" test ! -s "$scratch/fallback.log"
+
+    : >"$scratch/fallback.log"
+    vdirect --output eDP-1 --preview --preview-skew 12 --preview-rect 0,0,320,180 --mute "$scratch/vd-h264.mp4"
+    assert_eq "an allowed preview hand-over keeps --preview and --preview-rect, drops --preview-skew" \
+      "$(cat "$scratch/fallback.log")" "--output eDP-1 --preview --preview-rect 0,0,320,180 --mute $scratch/vd-h264.mp4"
+
+    : >"$scratch/fallback.log"
+    vdirect_strict --screensaver --mute "$scratch/vd-h264.mp4" 2>/dev/null
+    assert_eq "--screensaver is vdirect's own now: no display exits 75" "$?" "75"
+    assert "the screensaver never hands over to omarchy-ambient-video" test ! -s "$scratch/fallback.log"
+    : >"$scratch/fallback.log"
+    OMARCHY_AMBIENT_VDIRECT_PIPEWIRE_LIB=$nopw vdirect_strict --screensaver "$scratch/vd-audio.mp4" >"$scratch/vd-ss.err" 2>&1
+    assert "a screensaver is muted unless OMARCHY_AMBIENT_SETTING_AUDIO=on: no audio is even tried" \
+      bash -c "! grep -q 'sound cannot play' '$scratch/vd-ss.err' && ! test -s '$scratch/fallback.log'"
+    OMARCHY_AMBIENT_VDIRECT_PIPEWIRE_LIB=$nopw OMARCHY_AMBIENT_SETTING_AUDIO=on vdirect_strict --screensaver "$scratch/vd-audio.mp4" \
+      >"$scratch/vd-ss.err" 2>&1
+    assert "with OMARCHY_AMBIENT_SETTING_AUDIO=on the screensaver's sound is tried (muted here, without PipeWire)" \
+      grep -q 'sound cannot play here' "$scratch/vd-ss.err"
+    : >"$scratch/fallback.log"
+    vdirect --screensaver --mute "$scratch/vd-h264.mp4" 2>/dev/null
+    assert_eq "an allowed screensaver hand-over keeps --screensaver" \
+      "$(cat "$scratch/fallback.log")" "--screensaver --mute $scratch/vd-h264.mp4"
+
+    # --hwdec, omarchy-ambient-video's option: no = Path D, others = auto.
+    : >"$scratch/fallback.log"
+    vdirect_strict --hwdec no --mute "$scratch/vd-h264.mp4" 2>/dev/null
+    assert_eq "--hwdec no parses as vdirect's own (Path D): no display exits 75" "$?" "75"
+    vdirect_strict --hwdec vaapi --mute "$scratch/vd-h264.mp4" 2>/dev/null
+    assert_eq "--hwdec vaapi parses (auto): no display exits 75" "$?" "75"
+    assert "--hwdec never hands over by itself" test ! -s "$scratch/fallback.log"
+    vdirect --hwdec no --mute "$scratch/vd-h264.mp4" 2>/dev/null
+    assert_eq "an allowed hand-over passes --hwdec on to omarchy-ambient-video" \
+      "$(cat "$scratch/fallback.log")" "--hwdec no --mute $scratch/vd-h264.mp4"
+
+    # --check: no display, no GPU, one line.
+    : >"$scratch/fallback.log"
+    check_out=$(vdirect_strict --check "$scratch/vd-h264.mp4" 2>/dev/null)
+    assert_eq "--check <video> exits 0 for a clip vdirect plays" "$?" "0"
+    assert_eq "--check prints one summary line" "$check_out" \
+      "ok codec=h264 size=320x180 fps=15.000 decode=vaapi,software audio=none"
+    check_out=$(vdirect_strict --check "$scratch/vd-audio.mp4" 2>/dev/null)
+    assert "--check names the audio track it would play" grep -q 'audio=aac$' <<<"$check_out"
+    check_out=$(vdirect_strict --mute --check "$scratch/vd-alaw.mov" 2>/dev/null)
+    if readelf -d "$VDIRECT_BIN" | grep NEEDED | grep -q libavcodec; then
+      assert "--check names an A-law track (a system FFmpeg decodes it)" grep -q 'audio=pcm_alaw' <<<"$check_out"
+    else
+      assert "--check flags a track the slim FFmpeg cannot decode" grep -q 'audio=pcm_alaw(no decoder: libmpv)$' <<<"$check_out"
+    fi
+    echo "not a video" >"$scratch/vd-notmedia.mp4"
+    vdirect_strict --check "$scratch/vd-notmedia.mp4" >/dev/null 2>&1
+    assert_eq "--check exits 1 for a file that is no media" "$?" "1"
+    vdirect_strict --check "$scratch/missing.mp4" >/dev/null 2>&1
+    assert_eq "--check exits 1 for a missing file" "$?" "1"
+    assert "--check never hands over or needs a display" test ! -s "$scratch/fallback.log"
 
     # --intro: before a surface exists (no display here) the hand-over plays
     # the intro once in omarchy-ambient-video, then the loop without --intro.
@@ -812,6 +1301,7 @@ EOF
 
     : >"$scratch/fallback.log"
     env -u OMARCHY_AMBIENT_VDIRECT_FALLBACK OMARCHY_AMBIENT_VDIRECT_FALLBACK="$scratch/missing-engine" \
+      OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK=1 \
       WAYLAND_DISPLAY=omarchy-ambient-test-none "$VDIRECT_BIN" --mute "$scratch/vd.gif" </dev/null 2>/dev/null
     assert_eq "a missing omarchy-ambient-video exits 75 instead of looping" "$?" "75"
 
@@ -838,10 +1328,20 @@ done
 av_cflags=() av_libs=()
 if [[ -f $slim_dir/lib/libavcodec.a ]]; then
   av_cflags=("-I$slim_dir/include")
-  av_libs=("$slim_dir/lib/libavformat.a" "$slim_dir/lib/libavcodec.a" "$slim_dir/lib/libswscale.a" "$slim_dir/lib/libavutil.a" -lz)
-elif pkg-config --exists libavformat libavcodec libswscale libavutil 2>/dev/null; then
-  read -ra av_cflags <<<"$(pkg-config --cflags libavformat libavcodec libswscale libavutil)"
-  read -ra av_libs <<<"$(pkg-config --libs libavformat libavcodec libswscale libavutil)"
+  av_libs=("$slim_dir/lib/libavformat.a" "$slim_dir/lib/libavcodec.a" "$slim_dir/lib/libswscale.a")
+  # The audio decoders' resampler (a slim build from before them has none: the system's).
+  if [[ -f $slim_dir/lib/libswresample.a ]]; then av_libs+=("$slim_dir/lib/libswresample.a"); else av_libs+=(-lswresample); fi
+  av_libs+=("$slim_dir/lib/libavutil.a")
+  grep -q 'dav1d' "$slim_dir/lib/pkgconfig/libavcodec.pc" 2>/dev/null && av_libs+=(-ldav1d)
+  av_libs+=(-lz)
+elif pkg-config --exists libavformat libavcodec libswscale libswresample libavutil 2>/dev/null; then
+  read -ra av_cflags <<<"$(pkg-config --cflags libavformat libavcodec libswscale libswresample libavutil)"
+  read -ra av_libs <<<"$(pkg-config --libs libavformat libavcodec libswscale libswresample libavutil)"
+fi
+# vdirect_audio.h's PipeWire output: headers only, as the Makefile builds it (never linked).
+pw_cflags=()
+if pkg-config --exists libpipewire-0.3 2>/dev/null; then
+  read -ra pw_cflags <<<"-DOM_VD_HAVE_PIPEWIRE=1 $(pkg-config --cflags libpipewire-0.3)"
 fi
 if ((${#glue[@]} == 7)) && ((${#av_libs[@]} > 0)) && pkg-config --exists libva libva-drm wayland-client 2>/dev/null; then
   cat >"$scratch/test_vdirect_ipc.c" <<'EOC'
@@ -920,8 +1420,203 @@ static void roundtrip(App* app, const char* line, char* reply, size_t sz) {
     c->fd = -1;
 }
 
+static bool maps_mention(const char* what) {
+    FILE* f = fopen("/proc/self/maps", "re");
+    if (!f) return false;
+    char line[1024];
+    bool found = false;
+    while (!found && fgets(line, sizeof(line), f)) found = strstr(line, what) != NULL;
+    fclose(f);
+    return found;
+}
+
+static bool copy_file(const char* from, const char* to) {
+    FILE* in = fopen(from, "rb");
+    FILE* out = in ? fopen(to, "wb") : NULL;
+    bool ok = in && out;
+    char buf[65536];
+    size_t n;
+    while (ok && (n = fread(buf, 1, sizeof(buf), in)) > 0) ok = fwrite(buf, 1, n, out) == n;
+    if (in) fclose(in);
+    if (out) fclose(out);
+    return ok;
+}
+
+static float peak(const float* s, uint32_t frames) {
+    float p = 0;
+    for (uint32_t i = 0; i < frames * 2; i++) p = fabsf(s[i]) > p ? fabsf(s[i]) : p;
+    return p;
+}
+
+// Path D, --hwdec, the sound (mute, failures, decode and sync without
+// PipeWire), and the preview's cached downscale. CPU only, no display.
+static void stage2_tests(const char* audio_clip, const char* h264_clip, const char* alaw_clip) {
+    static App st2;
+    App* app = &st2;
+    g_app = app;
+    app->ipc_fd = app->hypr_fd = app->uevent_fd = app->sfd = -1;
+    app->tfd_frame = app->tfd_house = app->tfd_fade = -1;
+    app->vs = -1;
+    app->loop = true;
+    for (int i = 0; i < MAX_IPC_CLIENTS; i++) app->clients[i].fd = -1;
+    app->pc_budget = om_vd_pkt_cache_budget(false);
+    static char reply[PATH_MAX * 4 + 1024];
+
+    // Path D: a wl_shm buffer's contents are copied at commit, so its
+    // release is honoured even while it is the one on screen (current_buf,
+    // and an output's `shown`). Ignoring it left that slot held after the
+    // next frame replaced it: both slots busy, a 1.5 s watchdog stall.
+    struct wl_buffer* b0 = (struct wl_buffer*)(uintptr_t)0x1000;
+    struct wl_buffer* b1 = (struct wl_buffer*)(uintptr_t)0x2000;
+    struct wl_buffer* v0 = (struct wl_buffer*)(uintptr_t)0x3000;
+    Output out = { .app = app, .surface = (struct wl_surface*)(uintptr_t)0x4000, .shown = b1 };
+    app->outputs = &out;
+    om_vd_shm_ring_zero(&app->shm_ring);
+    app->shm_ring.buf[0] = b0;
+    app->shm_ring.buf[1] = b1;
+    om_vd_shm_ring_mark(&app->shm_ring, 0, 1.0);
+    om_vd_shm_ring_mark(&app->shm_ring, 1, 2.0);
+    app->current_buf = b1;
+    app->stalled = true;
+    app->tick_wanted = false;
+    buffer_release(app, b0);
+    assert(!app->shm_ring.busy[0] && app->shm_ring.busy[1] && app->tick_wanted);
+    buffer_release(app, b1);  // the one on screen: released at once all the same
+    assert(!app->shm_ring.busy[1]);
+    assert(om_vd_shm_ring_pick(&app->shm_ring, b1) == 0);  // never the one on screen
+    om_vd_shm_ring_mark(&app->shm_ring, 0, 3.0);
+    app->current_buf = b0;
+    out.shown = b0;
+    assert(om_vd_shm_ring_pick(&app->shm_ring, b0) == 1);  // the slot freed while current: no stall
+    om_vd_shm_ring_zero(&app->shm_ring);
+    // Unlike a VideoProc dmabuf, which the GPU may still sample: held while on screen.
+    app->vpp_buf[0] = v0;
+    app->vpp_busy[0] = true;
+    app->current_buf = v0;
+    buffer_release(app, v0);
+    assert(app->vpp_busy[0]);
+    app->vpp_buf[0] = NULL;
+    app->vpp_busy[0] = false;
+    app->current_buf = NULL;
+    app->outputs = NULL;
+    app->stalled = false;
+
+    // --hwdec, omarchy-ambient-video's option, as a backend request.
+    assert(om_vd_hwdec_backend("no") == OM_VD_REQ_SHM && om_vd_hwdec_backend("None") == OM_VD_REQ_SHM);
+    assert(om_vd_hwdec_backend("software") == OM_VD_REQ_SHM);
+    assert(om_vd_hwdec_backend("auto") == OM_VD_REQ_AUTO && om_vd_hwdec_backend("vaapi") == OM_VD_REQ_AUTO);
+    assert(om_vd_hwdec_backend("vaapi-copy") == OM_VD_REQ_AUTO && om_vd_hwdec_backend(NULL) == OM_VD_REQ_AUTO);
+
+    if (!audio_clip || access(audio_clip, R_OK) != 0) return;
+
+    // --mute: nothing of the audio is touched (no dlopen, ring or decoder).
+    snprintf(app->video_path, sizeof(app->video_path), "%s", audio_clip);
+    app->has_audio = true;
+    app->muted = true;
+    audio_open_clip(app, 0, false);
+    assert(app->audio.state == OM_VD_AUDIO_MUTED && !app->audio.ring_ready && !app->audio.dec && !app->audio.live);
+    assert(!maps_mention("libpipewire"));
+    roundtrip(app, "{\"cmd\":\"status\"}", reply, sizeof(reply));
+    assert(strstr(reply, "\"audio\":\"muted\""));
+    app->has_audio = false;
+    app->muted = false;
+    audio_open_clip(app, 0, false);  // no track: off, nothing loaded either
+    assert(app->audio.state == OM_VD_AUDIO_OFF && !app->audio.ring_ready && !maps_mention("libpipewire"));
+    roundtrip(app, "{\"cmd\":\"status\"}", reply, sizeof(reply));
+    assert(strstr(reply, "\"audio\":\"off\""));
+
+    // A track nothing here decodes: muted for this clip (a later load is
+    // not marked failed); no hand-over once surfaces exist.
+    if (alaw_clip && access(alaw_clip, R_OK) == 0 && !avcodec_find_decoder(AV_CODEC_ID_PCM_ALAW)) {
+        snprintf(app->video_path, sizeof(app->video_path), "%s", alaw_clip);
+        app->has_audio = true;
+        audio_open_clip(app, 0, false);
+        assert(app->audio.state == OM_VD_AUDIO_MUTED && !app->audio_failed && strstr(app->audio.err, "pcm_alaw"));
+        assert(!maps_mention("libpipewire"));  // the codec is checked before any output is opened
+    }
+
+    // PipeWire's library missing: muted, remembered, never a crash or a hang.
+    setenv("OMARCHY_AMBIENT_VDIRECT_PIPEWIRE_LIB", "/nonexistent/libpipewire-0.3-test.so.0", 1);
+    snprintf(app->video_path, sizeof(app->video_path), "%s", audio_clip);
+    app->has_audio = true;
+    audio_open_clip(app, 0, false);
+    assert(app->audio.state == OM_VD_AUDIO_MUTED && app->audio_failed && !app->audio.dec && !app->audio.live);
+    audio_open_clip(app, 0, false);  // a later clip does not ask again
+    assert(app->audio.state == OM_VD_AUDIO_MUTED);
+    roundtrip(app, "{\"cmd\":\"status\"}", reply, sizeof(reply));
+    assert(strstr(reply, "\"audio\":\"muted\""));
+    unsetenv("OMARCHY_AMBIENT_VDIRECT_PIPEWIRE_LIB");
+    om_vd_audio_shutdown(&app->audio);
+
+    // Decode, resample and sync without an output: the pump against a
+    // video clock, the consumer played by hand.
+    OmVdAudio a;
+    memset(&a, 0, sizeof(a));
+    bool codec_err = true;
+    assert(om_vd_audio_decoder_open(&a, audio_clip, 0, &codec_err) && !codec_err && a.dec && !strcmp(a.codec, "aac"));
+    assert(om_vd_aring_init(&a.ring, OM_VD_AUDIO_RING_BYTES));
+    a.ring_ready = true;
+    uint32_t target = (uint32_t)(OM_VD_AUDIO_TARGET_S * OM_VD_AUDIO_RATE);
+    static float pcm[48000 * 2];
+    // On time: the ring fills to the target, with the sine in it.
+    assert(om_vd_audio_fill(&a, 100.0, 100.0, 0.0, 0.0, 0.03));
+    uint32_t pend = om_vd_aring_pending(&a.ring);
+    assert(pend >= target - 2048 && pend <= target);
+    assert(om_vd_aring_pop(&a.ring, pcm, 4800) == 4800 && peak(pcm, 4800) > 0.05f);
+    // Early: the video's next pass starts 0.3 s from now; silence first.
+    assert(om_vd_audio_decoder_rewind(&a) && !a.eof && a.stage_n == 0);
+    om_vd_aring_flush(&a.ring);
+    assert(om_vd_aring_pending(&a.ring) == 0);
+    assert(om_vd_audio_fill(&a, 200.0, 200.3, 0.0, 0.0, 0.03));
+    assert(om_vd_aring_pop(&a.ring, pcm, 48000) == target);  // applies the flush: the new fill alone
+    assert(peak(pcm, target) < 1e-6f);                       // 0.27 s due, 0.25 s ahead: all padding
+    assert(om_vd_audio_fill(&a, 200.25, 200.3, 0.0, 0.0, 0.03));  // those 0.25 s were heard
+    assert(om_vd_aring_pop(&a.ring, pcm, 4800) == 4800 && peak(pcm, 4800) > 0.05f);  // the sine, on time
+    // Late: the video is 0.3 s into the pass already; that much is dropped.
+    assert(om_vd_audio_decoder_rewind(&a));
+    om_vd_aring_flush(&a.ring);
+    assert(om_vd_audio_fill(&a, 300.0, 299.7, 0.0, 0.0, 0.03));
+    uint32_t late = om_vd_aring_pop(&a.ring, pcm, 48000);
+    assert(late > 0 && late < (uint32_t)(0.15 * OM_VD_AUDIO_RATE));  // ~0.4 s clip minus ~0.3 s dropped
+    assert(peak(pcm, late) > 0.05f && a.eof);
+    // At the end of the pass the pump waits for the video's rewind.
+    assert(om_vd_audio_fill(&a, 300.1, 299.7, 0.0, 0.0, 0.03) && om_vd_aring_pending(&a.ring) == 0);
+    om_vd_audio_decoder_close(&a);
+    om_vd_aring_free(&a.ring);
+    assert(!a.dec && !a.fmt && !a.swr);
+    assert(!maps_mention("libpipewire"));
+
+    // The preview never transcodes, but takes the wallpaper's cached
+    // display-sized copy when there is one (0 ms).
+    if (!h264_clip || access(h264_clip, R_OK) != 0) return;
+    memset(app, 0, sizeof(*app));
+    app->ipc_fd = app->hypr_fd = app->uevent_fd = app->sfd = -1;
+    app->tfd_frame = app->tfd_house = app->tfd_fade = -1;
+    app->vs = -1;
+    app->loop = true;
+    app->preview = app->muted = true;
+    app->backend_req = OM_VD_REQ_SHM;
+    snprintf(app->video_path, sizeof(app->video_path), "%s", h264_clip);
+    assert(media_open(app, NULL) == NULL && app->vid_w == 320 && app->vid_h == 180);
+    Output small = { .app = app, .mode_w = 160, .mode_h = 90 };
+    app->outputs = &small;
+    int tw = 0, th = 0;
+    assert(om_vd_downscale_size(320, 180, 160, 90, &tw, &th) && tw == 160 && th == 90);
+    char cached[PATH_MAX];
+    assert(om_transcode_downscale_cache_path(h264_clip, tw, th, cached, sizeof(cached)));
+    unlink(cached);
+    assert(maybe_downscale(app) == NULL);
+    assert(!app->downscaled && !app->play_path[0] && access(cached, F_OK) != 0);  // nothing started
+    assert(copy_file(h264_clip, cached));
+    assert(maybe_downscale(app) == NULL);
+    assert(app->downscaled && !strcmp(app->play_path, cached) && app->fmt);
+    avformat_close_input(&app->fmt);
+    unlink(cached);
+    app->outputs = NULL;
+}
+
 int main(int argc, char** argv) {
-    assert(argc == 4);
+    assert(argc == 4 || argc == 7);
     static App st;
     App* app = &st;
     g_app = app;
@@ -1094,6 +1789,7 @@ int main(int argc, char** argv) {
     close(mh.listen_fd);
     pthread_join(th, NULL);
     unlink(hypr_sock);
+    if (argc == 7) stage2_tests(argv[4], argv[5], argv[6]);
     return 0;
 }
 EOC
@@ -1104,12 +1800,138 @@ EOC
   # shellcheck disable=SC2046
   assert "vdirect's IPC harness builds (engine source, main renamed) with -Wall -Wextra -Werror" \
     cc -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror -I"$ROOT/build" -I"$ROOT/video" "${av_cflags[@]}" \
-    $(pkg-config --cflags libva libva-drm wayland-client) -o "$scratch/test_vdirect_ipc" "$scratch/test_vdirect_ipc.c" \
-    "${glue[@]}" "${av_libs[@]}" $(pkg-config --libs libva libva-drm wayland-client) -lpthread -lm
+    "${pw_cflags[@]}" $(pkg-config --cflags libva libva-drm wayland-client) -o "$scratch/test_vdirect_ipc" "$scratch/test_vdirect_ipc.c" \
+    "${glue[@]}" "${av_libs[@]}" $(pkg-config --libs libva libva-drm wayland-client) -ldl -lpthread -lm
   assert "a load line of two long paths (> 2 KiB), status yuv_matrix/yuv_range, and zero-fork ambient yuv socket lifecycle" \
     "$scratch/test_vdirect_ipc" "$long_dir/not-media.mp4" "$long_dir/missing-intro.mp4" "$scratch/hypr.sock"
+  if [[ -f $scratch/vd-audio.mp4 && -f $scratch/vd-h264.mp4 ]]; then
+    assert "Path D releases a wl_shm buffer while on screen (no stall), --hwdec, --mute loads no audio, sound muted when PipeWire or the codec fails, decode+resample+A/V sync, preview reuses a cached downscale" \
+      "$scratch/test_vdirect_ipc" "$long_dir/not-media.mp4" "$long_dir/missing-intro.mp4" "$scratch/hypr.sock" \
+      "$scratch/vd-audio.mp4" "$scratch/vd-h264.mp4" "$scratch/vd-alaw.mov"
+  fi
 else
   echo "skip vdirect IPC harness: protocol glue (make build/omarchy-ambient-vdirect) or libav*/libva/wayland-client missing"
+fi
+
+# Path D's wl_shm ring and swscale conversion, CPU only: the ring's LRU over
+# two slots (fake buffers: no compositor), then real conversions of a
+# BT.709 frame into opaque BGR0 and into the preview's masked, premultiplied
+# BGRA. No display, no GPU.
+if ((${#av_libs[@]} > 0)) && pkg-config --exists wayland-client 2>/dev/null; then
+  cat >"$scratch/test_vdirect_shm.c" <<'EOC'
+#define _GNU_SOURCE
+#include "vdirect_shm.h"
+#include <assert.h>
+#include <stdio.h>
+
+static void fill_red_blue(AVFrame* f) {
+    // BT.709 narrow: red (63,102,240) on the left half, blue (32,240,118) on the right.
+    for (int y = 0; y < f->height; y++)
+        for (int x = 0; x < f->width; x++) f->data[0][y * f->linesize[0] + x] = x < f->width / 2 ? 63 : 32;
+    for (int y = 0; y < f->height / 2; y++)
+        for (int x = 0; x < f->width / 2; x++) {
+            bool left = x < f->width / 4;
+            f->data[1][y * f->linesize[1] + x] = left ? 102 : 240;
+            f->data[2][y * f->linesize[2] + x] = left ? 240 : 118;
+        }
+}
+
+static const uint8_t* px_at(const uint8_t* img, int stride, int x, int y) {
+    return img + (size_t)y * (size_t)stride + (size_t)x * 4;
+}
+
+int main(void) {
+    OmVdShmRing r;
+    om_vd_shm_ring_zero(&r);
+    assert(r.fd == -1 && !om_vd_shm_ring_ready(&r));
+    assert(!om_vd_shm_ring_init(&r, NULL, 64, 64, false, NULL, NULL));  // no wl_shm: no ring
+    assert(r.fd == -1 && !r.map && !r.buf[0]);
+
+    // LRU over two slots: never the one on screen, never a held one, oldest first.
+    static uint8_t mem[32];
+    struct wl_buffer* b0 = (struct wl_buffer*)(uintptr_t)0x10;
+    struct wl_buffer* b1 = (struct wl_buffer*)(uintptr_t)0x20;
+    r.buf[0] = b0;
+    r.buf[1] = b1;
+    r.map = mem;
+    r.slot_size = 16;
+    r.map_size = sizeof(mem);
+    assert(om_vd_shm_ring_ready(&r));
+    assert(om_vd_shm_ring_pick(&r, NULL) == 0);
+    om_vd_shm_ring_mark(&r, 0, 1.0);
+    assert(om_vd_shm_ring_pick(&r, b0) == 1);
+    om_vd_shm_ring_mark(&r, 1, 2.0);
+    assert(om_vd_shm_ring_pick(&r, b1) == -1);  // both held: wait for a release
+    assert(om_vd_shm_ring_release(&r, b0) && !om_vd_shm_ring_release(&r, (struct wl_buffer*)(uintptr_t)0x30));
+    assert(om_vd_shm_ring_pick(&r, b1) == 0);
+    assert(om_vd_shm_ring_release(&r, b1));
+    assert(om_vd_shm_ring_pick(&r, NULL) == 0);  // used longest ago
+    assert(om_vd_shm_ring_pick(&r, b0) == 1);    // but not the one on screen
+    om_vd_shm_ring_mark(&r, 0, 5.0);
+    om_vd_shm_ring_mark(&r, 1, 6.0);
+    assert(om_vd_shm_ring_expire(&r, 7.0, 3.0, b1) == 0);   // not late yet
+    assert(om_vd_shm_ring_expire(&r, 10.0, 3.0, b1) == 1);  // the late one, not the one on screen
+    assert(!r.busy[0] && r.busy[1]);
+    assert(om_vd_shm_ring_pixels(&r, 1) == mem + 16 && !om_vd_shm_ring_pixels(&r, 2));
+    om_vd_shm_ring_zero(&r);  // the fake buffers are never destroyed
+
+    // A 64x32 BT.709 narrow frame, red | blue.
+    AVFrame* f = av_frame_alloc();
+    f->format = AV_PIX_FMT_YUV420P;
+    f->width = 64;
+    f->height = 32;
+    assert(av_frame_get_buffer(f, 0) == 0);
+    f->colorspace = AVCOL_SPC_BT709;
+    f->color_range = AVCOL_RANGE_MPEG;
+    fill_red_blue(f);
+    OmVdShmConv c;
+    om_vd_shm_conv_init(&c);
+    static uint8_t img[32 * 16 * 4];
+    const int stride = 32 * 4;
+    assert(om_vd_shm_convert(&c, f, (OmVdRect){ 0, 0, 64, 32 }, img, stride, 32, 16, false, 0, 0));
+    const uint8_t* p = px_at(img, stride, 4, 8);  // BGR0
+    assert(p[2] > 235 && p[1] < 20 && p[0] < 20);
+    p = px_at(img, stride, 28, 8);
+    assert(p[0] > 235 && p[1] < 20 && p[2] < 20);
+    // The crop is a plane offset: the right half alone is all blue.
+    assert(om_vd_shm_convert(&c, f, (OmVdRect){ 32, 0, 32, 32 }, img, stride, 32, 16, false, 0, 0));
+    p = px_at(img, stride, 2, 8);
+    assert(p[0] > 235 && p[2] < 20);
+    // The preview: premultiplied BGRA, transparent outside the slanted box.
+    assert(om_vd_shm_convert(&c, f, (OmVdRect){ 0, 0, 64, 32 }, img, stride, 32, 16, true, 4.0f, 1.0f));
+    p = px_at(img, stride, 8, 8);
+    assert(p[3] == 255 && p[2] > 235);
+    p = px_at(img, stride, 0, 8);  // left of the slanted edge
+    assert(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 0);
+    p = px_at(img, stride, 16, 0);  // the top inset
+    assert(p[3] == 0);
+    for (int i = 0; i < 32 * 16; i++) assert(img[i * 4] <= img[i * 4 + 3] && img[i * 4 + 2] <= img[i * 4 + 3]);
+    // Colour details follow the frame: a full-range BT.601 frame converts as such.
+    f->colorspace = AVCOL_SPC_SMPTE170M;
+    f->color_range = AVCOL_RANGE_JPEG;
+    memset(f->data[0], 255, (size_t)f->linesize[0] * 32);
+    memset(f->data[1], 128, (size_t)f->linesize[1] * 16);
+    memset(f->data[2], 128, (size_t)f->linesize[2] * 16);
+    assert(om_vd_shm_convert(&c, f, (OmVdRect){ 0, 0, 64, 32 }, img, stride, 32, 16, false, 0, 0));
+    assert(c.cs == SWS_CS_ITU601 && c.range == 1);
+    p = px_at(img, stride, 16, 8);
+    assert(p[0] > 250 && p[1] > 250 && p[2] > 250);
+    assert(!om_vd_shm_convert(&c, NULL, (OmVdRect){ 0, 0, 64, 32 }, img, stride, 32, 16, false, 0, 0));
+    assert(!om_vd_shm_convert(&c, f, (OmVdRect){ 0, 0, 0, 32 }, img, stride, 32, 16, false, 0, 0));
+    om_vd_shm_conv_free(&c);
+    av_frame_free(&f);
+    return 0;
+}
+EOC
+  # shellcheck disable=SC2046
+  assert "vdirect_shm.h (Path D) compiles cleanly with -Wall -Wextra -Werror" \
+    cc -O1 -std=gnu11 -Wall -Wextra -Werror -I"$ROOT/video" "${av_cflags[@]}" $(pkg-config --cflags wayland-client) \
+    -o "$scratch/test_vdirect_shm" "$scratch/test_vdirect_shm.c" "${av_libs[@]}" \
+    $(pkg-config --libs wayland-client) $(pkg-config --libs libva libva-drm 2>/dev/null) -lm -lpthread
+  assert "Path D: shm ring LRU, BT.709 BGR0 conversion and crop, the preview's masked premultiplied BGRA" \
+    "$scratch/test_vdirect_shm"
+else
+  echo "skip vdirect Path D test: libav*/wayland-client missing"
 fi
 
 # 2c. Engine routing in sources/video/run: OMARCHY_AMBIENT_VIDEO_BACKEND.

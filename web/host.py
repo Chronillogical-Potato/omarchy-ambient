@@ -25,6 +25,7 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 import tomllib
 import urllib.parse
@@ -144,6 +145,160 @@ def _has_wasm(root):
     return False
 
 
+# The Baseline JIT's executable memory: JSC reserves far more than a scene's
+# loops ever fill. WebAssembly compiles into the same pool, so a scene that
+# names it gets twice the room.
+JIT_RESERVATION_BYTES = 8 * 1024 * 1024
+JIT_RESERVATION_WASM_BYTES = 16 * 1024 * 1024
+WASM_SCAN_SUFFIXES = ('.html', '.htm', '.js', '.mjs', '.svg')
+WASM_SCAN_MAX_FILES = 256
+WASM_SCAN_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _references_wasm(root):
+    """A page or script under root names WebAssembly or a .wasm file. A
+    directory too big to read through counts as naming it."""
+    files = budget = 0
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                lower = name.lower()
+                if lower.endswith('.wasm'):
+                    return True
+                if not lower.endswith(WASM_SCAN_SUFFIXES):
+                    continue
+                path = os.path.join(dirpath, name)
+                if not os.path.isfile(path):
+                    continue
+                files += 1
+                if files > WASM_SCAN_MAX_FILES or budget >= WASM_SCAN_MAX_BYTES:
+                    return True
+                with open(path, 'rb') as f:
+                    text = f.read(WASM_SCAN_MAX_BYTES - budget).lower()
+                budget += len(text)
+                if b'wasm' in text or b'webassembly' in text:
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def jit_reservation_size(root, has_url=False):
+    """JSC_jitMemoryReservationSize for a scene left with the Baseline JIT alone."""
+    if has_url or _references_wasm(root):
+        return str(JIT_RESERVATION_WASM_BYTES)
+    return str(JIT_RESERVATION_BYTES)
+
+
+# ------------------------------------------------------------ cgroup reclaim
+# `omarchy-ambient web` runs a background's host in a transient scope of its
+# own (omarchy-ambient-web-<output>-<pid>.scope), which holds this process and
+# the ones WebKit starts and nothing else. Writing to that scope's
+# memory.reclaim has the kernel push its cold pages into zram: nothing is
+# killed and the page keeps its state. Any other cgroup (the session's, an
+# app.slice shared with other programs) is never written to.
+RECLAIM_SCOPE_PREFIX = 'omarchy-ambient-web-'
+COLD_RECLAIM_BYTES = 64 * 1024 * 1024
+COLD_RECLAIM_DELAY_MS = 3000
+OCCLUDED_RECLAIM_BYTES = 256 * 1024 * 1024
+OCCLUDED_RECLAIM_DELAY_MS = 3000
+# A timer this late was held up by SIGSTOP or suspend, not by the main loop.
+OCCLUDED_RECLAIM_LATE_SECONDS = 1.0
+
+
+def own_cgroup(proc_cgroup='/proc/self/cgroup'):
+    """This process's cgroup v2 path, as /user.slice/...; None without one."""
+    try:
+        with open(proc_cgroup, 'r', encoding='utf-8', errors='replace') as f:
+            for line in f:
+                if line.startswith('0::'):
+                    path = line[3:].rstrip('\n')
+                    if (not path.startswith('/') or path.endswith(' (deleted)')
+                            or '..' in path.split('/')):
+                        return None
+                    return path
+    except OSError:
+        pass
+    return None
+
+
+def swap_active(proc_swaps='/proc/swaps'):
+    """A swap device (zram, a partition, a file) is on."""
+    try:
+        with open(proc_swaps, 'r', encoding='utf-8', errors='replace') as f:
+            for line in f.readlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 3 and parts[2].isdigit() and int(parts[2]) > 0:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def reclaim_file(proc_cgroup='/proc/self/cgroup', cgroup_fs='/sys/fs/cgroup', proc_swaps='/proc/swaps'):
+    """memory.reclaim of this process's cgroup, when that is a background's own
+    scope, the file can be written and there is swap to reclaim into; else None."""
+    path = own_cgroup(proc_cgroup)
+    if path is None:
+        return None
+    name = path.rsplit('/', 1)[-1]
+    if not name.startswith(RECLAIM_SCOPE_PREFIX) or not name.endswith('.scope'):
+        return None
+    target = os.path.join(cgroup_fs, path.lstrip('/'), 'memory.reclaim')
+    if not os.path.isfile(target) or not os.access(target, os.W_OK):
+        return None
+    if not swap_active(proc_swaps):
+        return None
+    return target
+
+
+def reclaim_wanted(preview, placement, argv):
+    """Only a background reclaims: not the selector's preview, a poster or the
+    screensaver, which are short-lived or in nobody's scope."""
+    return not preview and placement == 'background' and '--poster' not in argv[1:]
+
+
+class CgroupReclaimer:
+    """Writes to memory.reclaim from a thread of its own: the write blocks
+    while the kernel compresses pages (50 to 900 ms), which the main loop and
+    the Wayland connection must never wait for."""
+
+    def __init__(self, resolve=reclaim_file):
+        self._resolve = resolve
+        self._lock = threading.Lock()
+        self._busy = False
+        self.enabled = resolve() is not None
+
+    def request(self, amount):
+        """Asks for `amount` bytes back; False when off or one write is still going."""
+        if not self.enabled:
+            return False
+        with self._lock:
+            if self._busy:
+                return False
+            self._busy = True
+        threading.Thread(target=self._write, args=(int(amount),), name='ambient-reclaim', daemon=True).start()
+        return True
+
+    def _write(self, amount):
+        try:
+            # Looked up again each time: never a cgroup this process moved to since.
+            target = self._resolve()
+            if target is None:
+                return
+            fd = os.open(target, os.O_WRONLY | os.O_CLOEXEC)
+            try:
+                os.write(fd, str(amount).encode('ascii'))
+            finally:
+                os.close(fd)
+        except OSError:
+            # EAGAIN: the kernel found less to reclaim than was asked.
+            pass
+        finally:
+            with self._lock:
+                self._busy = False
+
+
 TOTAL_RAM_MB = _total_ram_mb()
 RAM_PROFILE = _ram_profile(TOTAL_RAM_MB)
 LOW_RAM = RAM_PROFILE['low_ram']
@@ -189,6 +344,11 @@ if SETTINGS.get('jit') == '0':
         os.environ.setdefault('JSC_useJIT', '0')
 elif FORCE_NO_JIT:
     os.environ.setdefault('JSC_useJIT', '0')
+elif os.environ.get('JSC_useFTLJIT') == '0' and os.environ.get('JSC_useDFGJIT') == '0':
+    # Only the Baseline JIT is left: it runs as fast in a pool this size.
+    # JSC_jitMemoryReservationSize in the environment wins.
+    os.environ.setdefault('JSC_jitMemoryReservationSize',
+                          jit_reservation_size(ROOT, bool((SETTINGS.get('url') or '').strip())))
 
 try:
     import gi
@@ -240,6 +400,9 @@ def _read_platform_profile(path=None):
         return None
     return value if value else None
 BATTERY_MODE = env('OMARCHY_AMBIENT_ON_BATTERY') or '20fps'
+# The source's pause= as the supervisor read it: none keeps running unseen.
+PAUSE_MODE = (env('OMARCHY_AMBIENT_PAUSE') or 'stop').strip().lower()
+ALWAYS_ANIMATE = Path(env('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'omarchy-ambient' / 'always-animate'
 ENERGY_SAVER = (env('OMARCHY_AMBIENT_ENERGY_SAVER') or '').lower() not in ('0', 'off', 'false')
 AUTO_AC_FPS = RAM_PROFILE['auto_ac_fps']
 BATTERY_FPS = 20
@@ -732,6 +895,15 @@ class Scene:
         self._show_timer = 0
         self._occluded_hide_timer = 0
         self._view_hidden = False
+        self._cold_reclaim_timer = 0
+        self._cold_reclaim_asked = False
+        self._occluded_reclaim_timer = 0
+        self._occluded_reclaim_due = 0.0
+        self._reclaimer = None
+        if reclaim_wanted(self.preview, self.placement, sys.argv):
+            reclaimer = CgroupReclaimer()
+            if reclaimer.enabled:
+                self._reclaimer = reclaimer
         self._sysfs_platform_profile = False
         self._gpu_meter = GpuMeter() if not self.fps and not self.preview else None
         self._cpu_meter = ProcCpuMeter() if not self.fps and not self.preview else None
@@ -1192,6 +1364,7 @@ class Scene:
                 counter=COUNTER.exists(),
             )
             _trim_process_memory()
+            self._schedule_cold_reclaim()
         if 'learned' in message and isinstance(message['learned'], dict):
             prev_level = self.learned.get('level')
             changed = False
@@ -1390,7 +1563,9 @@ class Scene:
     def _on_hypr_event(self, channel, condition):
         if condition & GLib.IOCondition.IN:
             try:
-                data = os.read(channel.unix_get_fd(), 4096)
+                # The watch hands a channel; _drain_hypr_events the descriptor.
+                fd = channel.unix_get_fd() if hasattr(channel, 'unix_get_fd') else channel
+                data = os.read(fd, 4096)
             except BlockingIOError:
                 return True
             except OSError:
@@ -1512,15 +1687,30 @@ class Scene:
                 return {'cursor_over_window': over, 'occluded': occluded, 'visible': visible}
         return None
 
+    def _drain_hypr_events(self):
+        """Reads what socket2 already holds (an ambient>><out>,visible sent
+        before SIGCONT, say), so a timer that fires on waking never acts on
+        what was true before the process was frozen."""
+        sock = getattr(self, '_hypr_sock', None)
+        if sock is None:
+            return
+        watch = getattr(self, '_hypr_watch', 0)
+        try:
+            self._on_hypr_event(sock.fileno(), GLib.IOCondition.IN)
+        except (OSError, ValueError):
+            pass
+        # The socket closed or reconnected under the drain: drop the old watch.
+        if watch and (getattr(self, '_hypr_sock', None) is None or watch != getattr(self, '_hypr_watch', 0)):
+            try:
+                GLib.source_remove(watch)
+            except Exception:
+                pass
+
     def _on_occluded_hide_timeout(self):
         self._occluded_hide_timer = 0
         # Drain any queued socket2 events (e.g. ambient>><out>,visible buffered
         # before SIGCONT) so view.hide() never misfires on an already-visible desktop.
-        if self._hypr_sock is not None:
-            try:
-                self._on_hypr_event(self._hypr_sock.fileno(), GLib.IO_IN)
-            except OSError:
-                pass
+        self._drain_hypr_events()
         if self.occluded and not self.preview and not getattr(self, '_view_hidden', False):
             self._view_hidden = True
             if getattr(self, 'window', None) is not None and hasattr(self.window, 'set_app_paintable'):
@@ -1538,7 +1728,9 @@ class Scene:
             if not getattr(self, '_view_hidden', False) and not getattr(self, '_occluded_hide_timer', 0):
                 self._occluded_hide_timer = GLib.timeout_add(
                     OCCLUDED_HIDE_DELAY_MS, self._on_occluded_hide_timeout)
+            self._arm_occluded_reclaim()
         else:
+            self._cancel_occluded_reclaim()
             if getattr(self, '_occluded_hide_timer', 0):
                 GLib.source_remove(self._occluded_hide_timer)
                 self._occluded_hide_timer = 0
@@ -1548,6 +1740,69 @@ class Scene:
                     self.window.set_app_paintable(True)
                 if getattr(self, 'view', None) is not None and hasattr(self.view, 'show'):
                     self.view.show()
+
+    # -------------------------------------------------------------- reclaiming
+    def _schedule_cold_reclaim(self):
+        """Once per run, a while after the page said ready: what parsing and
+        shader compiling left behind goes to zram."""
+        if getattr(self, '_reclaimer', None) is None or getattr(self, '_cold_reclaim_asked', False):
+            return
+        self._cold_reclaim_asked = True
+        self._cold_reclaim_timer = GLib.timeout_add(COLD_RECLAIM_DELAY_MS, self._on_cold_reclaim)
+
+    def _on_cold_reclaim(self):
+        self._cold_reclaim_timer = 0
+        reclaimer = getattr(self, '_reclaimer', None)
+        if reclaimer is not None:
+            reclaimer.request(COLD_RECLAIM_BYTES)
+        return False
+
+    def _occluded_reclaim_allowed(self):
+        """Not for a scene that keeps running unseen (pause=none, always
+        animate) or that can be heard."""
+        if getattr(self, '_reclaimer', None) is None or self.preview or not self.occluded:
+            return False
+        if PAUSE_MODE == 'none':
+            return False
+        try:
+            if ALWAYS_ANIMATE.exists():
+                return False
+        except OSError:
+            return False
+        view = getattr(self, 'view', None)
+        if view is not None and hasattr(view, 'get_is_muted'):
+            try:
+                if not view.get_is_muted():
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def _arm_occluded_reclaim(self):
+        if getattr(self, '_reclaimer', None) is None or getattr(self, '_occluded_reclaim_timer', 0):
+            return
+        self._occluded_reclaim_due = time.monotonic() + OCCLUDED_RECLAIM_DELAY_MS / 1000.0
+        self._occluded_reclaim_timer = GLib.timeout_add(OCCLUDED_RECLAIM_DELAY_MS, self._on_occluded_reclaim)
+
+    def _cancel_occluded_reclaim(self):
+        if getattr(self, '_occluded_reclaim_timer', 0):
+            GLib.source_remove(self._occluded_reclaim_timer)
+            self._occluded_reclaim_timer = 0
+
+    def _on_occluded_reclaim(self, now=None):
+        self._occluded_reclaim_timer = 0
+        late = (time.monotonic() if now is None else float(now)) - getattr(self, '_occluded_reclaim_due', 0.0)
+        # As for view.hide(): what was queued before a SIGCONT is read first.
+        self._drain_hypr_events()
+        if not self.occluded:
+            return False
+        if late > OCCLUDED_RECLAIM_LATE_SECONDS:
+            # Frozen through the wait: the three seconds are counted again, awake.
+            self._arm_occluded_reclaim()
+            return False
+        if self._occluded_reclaim_allowed():
+            self._reclaimer.request(OCCLUDED_RECLAIM_BYTES)
+        return False
 
     def _apply_ambient_state(self, state):
         updates = {}
@@ -1631,6 +1886,10 @@ class Scene:
         if getattr(self, '_occluded_hide_timer', 0):
             GLib.source_remove(self._occluded_hide_timer)
             self._occluded_hide_timer = 0
+        self._cancel_occluded_reclaim()
+        if getattr(self, '_cold_reclaim_timer', 0):
+            GLib.source_remove(self._cold_reclaim_timer)
+            self._cold_reclaim_timer = 0
         if self._budget_down_timer:
             GLib.source_remove(self._budget_down_timer)
             self._budget_down_timer = 0

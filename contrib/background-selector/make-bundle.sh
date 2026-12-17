@@ -41,6 +41,10 @@ if [[ -x $root/build/omarchy-ambient-vdirect ]]; then
   install -Dm755 "$root/build/omarchy-ambient-vdirect" "$b/ambient/lib/omarchy-ambient/video/omarchy-ambient-vdirect"
   strip "$b/ambient/lib/omarchy-ambient/video/omarchy-ambient-vdirect" 2>/dev/null || true
 fi
+if [[ -x $root/build/omarchy-ambient-wpe ]]; then
+  install -Dm755 "$root/build/omarchy-ambient-wpe" "$b/ambient/lib/omarchy-ambient/web/omarchy-ambient-wpe"
+  strip "$b/ambient/lib/omarchy-ambient/web/omarchy-ambient-wpe" 2>/dev/null || true
+fi
 cp "$renderer" "$b/selector/omarchy-ttfx-layer"
 cp "$here/background_selector.py" "$here/catalog.json" "$here/run-preview.py" "$b/selector/"
 # The scenes the carousel offers; install.sh copies them beside the user's sources.

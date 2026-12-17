@@ -25,10 +25,11 @@ find_video_bin() {
   return 1
 }
 
-# omarchy-ambient-vdirect, the zero-GL engine (VAAPI surfaces straight to the
-# compositor, no libmpv or EGL in the process). It execs omarchy-ambient-video
-# by itself before its first frame whenever it cannot play the file (sound,
-# a codec or driver without VAAPI, a compositor that imports neither path).
+# omarchy-ambient-vdirect, the zero-mpv engine (VAAPI surfaces straight to the
+# compositor, EGL loaded only when that path is chosen, or software decode
+# into wl_shm, NVIDIA-only machines included). It execs omarchy-ambient-video
+# by itself before its first frame only when libmpv is needed: sound that is
+# not muted, PQ without ambient.so, or a codec nothing in vdirect decodes.
 # An explicit OMARCHY_AMBIENT_VIDEO_BIN pins that engine unless
 # OMARCHY_AMBIENT_VDIRECT_BIN is set too.
 find_vdirect_bin() {

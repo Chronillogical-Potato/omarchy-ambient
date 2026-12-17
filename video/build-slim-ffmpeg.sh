@@ -1,9 +1,13 @@
 #!/bin/bash
 # Builds the slim static FFmpeg that omarchy-ambient-vdirect can link instead
 # of the system's shared libav*: the file protocol, the MP4/Matroska/image
-# demuxers, H.264/HEVC/VP9/AV1 with their VAAPI hwaccels, the still-image decoders
-# of the crossfades, and swscale. Nothing else: no programs, no network, no
-# filters, no devices, no autodetected libraries (X11, GL and the rest).
+# demuxers, H.264/HEVC/VP9/AV1 with their VAAPI hwaccels (H.264, HEVC and VP9
+# also decode in software for the wl_shm path), GIF natively (no H.264
+# transcode), the still-image decoders of the crossfades, swscale, and the
+# built-in audio decoders plus swresample for a clip played with sound (no
+# external codec library: AAC, Opus, Vorbis, MP3, FLAC, PCM, AC-3/E-AC-3).
+# Nothing else: no programs, no network, no filters, no devices, no
+# autodetected libraries (X11, GL, PipeWire, PulseAudio and the rest).
 #
 #   video/build-slim-ffmpeg.sh --src ffmpeg-7.1.1.tar.xz      # a tarball or a source tree
 #   video/build-slim-ffmpeg.sh --fetch [version]              # downloads it (only when asked)
@@ -35,24 +39,33 @@ EOF
 
 # What omarchy-ambient-vdirect decodes, by FFmpeg's component names. The
 # image pipes are the png_pipe/jpeg_pipe/webp_pipe/ppm_pipe demuxers of the
-# still crossfades.
+# still crossfades; gif is the animated-GIF wallpaper, played by Path D. The
+# audio decoders are FFmpeg's own (no libopus, libvorbis or libmp3lame):
+# libswresample turns their output into the 48 kHz stereo float that
+# vdirect_audio.h streams to PipeWire (dlopened, never linked).
 configure_flags=(
   --disable-everything
   --disable-autodetect
   --disable-programs --disable-doc --disable-network --disable-debug
-  --disable-avdevice --disable-avfilter --disable-swresample
+  --disable-avdevice --disable-avfilter
   --disable-shared --enable-static --enable-pic
   --enable-protocol=file
-  --enable-demuxer=mov,matroska,image2,image_png_pipe,image_jpeg_pipe,image_webp_pipe,image_ppm_pipe
-  --enable-parser=h264,hevc,vp9,av1,png,mjpeg
-  --enable-decoder=h264,hevc,vp9,av1,png,mjpeg,webp,ppm
+  --enable-demuxer=mov,matroska,gif,apng,image2,image_png_pipe,image_jpeg_pipe,image_webp_pipe,image_ppm_pipe
+  --enable-parser=h264,hevc,vp9,vp8,av1,png,mjpeg,gif
+  --enable-parser=aac,opus,vorbis,mpegaudio,flac,ac3
+  --enable-decoder=h264,hevc,vp9,vp8,av1,png,mjpeg,webp,ppm,gif,apng
+  --enable-decoder=aac,opus,vorbis,mp3float,flac,pcm_s16le,pcm_s24le,pcm_f32le,ac3,eac3
   --enable-hwaccel=h264_vaapi,hevc_vaapi,vp9_vaapi,av1_vaapi
   --enable-vaapi
   --enable-zlib
   --enable-swscale
+  --enable-swresample
   --enable-small
   "--extra-cflags=-Os -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables"
 )
+if pkg-config --exists dav1d 2>/dev/null; then
+  configure_flags+=(--enable-libdav1d --enable-decoder=libdav1d)
+fi
 
 while (($#)); do
   case $1 in

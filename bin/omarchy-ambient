@@ -28,6 +28,7 @@ if [[ -d $root/sources ]]; then
   web_host=$root/web/host.py
   svg_host=$root/build/omarchy-ambient-svg
   gl_host=$root/build/omarchy-ambient-gl
+  wpe_host=$root/build/omarchy-ambient-wpe
   video_host=$root/build/omarchy-ambient-video
   vdirect_host=$root/build/omarchy-ambient-vdirect
 else
@@ -37,6 +38,7 @@ else
   web_host=$root/lib/omarchy-ambient/web/host.py
   svg_host=$root/lib/omarchy-ambient/svg/omarchy-ambient-svg
   gl_host=$root/lib/omarchy-ambient/gl/omarchy-ambient-gl
+  wpe_host=$root/lib/omarchy-ambient/web/omarchy-ambient-wpe
   video_host=$root/lib/omarchy-ambient/video/omarchy-ambient-video
   vdirect_host=$root/lib/omarchy-ambient/video/omarchy-ambient-vdirect
 fi
@@ -123,6 +125,14 @@ OWE_STOPPED=$RUN_DIR/owe-stopped
 OMARCHY_ICON=${OMARCHY_PATH:-/usr/share/omarchy}/icon.png
 # The first activity this soon after the screensaver starts doesn't end it.
 GRACE_MS=${OMARCHY_AMBIENT_GRACE_MS:-1000}
+# A web background's host runs in a scope of its own (web_scope), and a host
+# frozen this many seconds has its cold pages pushed to zram through that
+# scope's memory.reclaim (reclaim_paused). The two paths are named for tests.
+CGROUP_FS=${OMARCHY_AMBIENT_CGROUP_FS:-/sys/fs/cgroup}
+PROC_FS=${OMARCHY_AMBIENT_PROC_FS:-/proc}
+WEB_SCOPE_PREFIX=omarchy-ambient-web-
+WEB_RECLAIM_BYTES=268435456
+WEB_RECLAIM_DELAY=${OMARCHY_AMBIENT_RECLAIM_DELAY:-3}
 
 # Keys the supervisor reads itself; every other key in source.conf reaches the
 # source as OMARCHY_AMBIENT_SETTING_<KEY>.
@@ -139,8 +149,9 @@ fail() {
 
 # The first directory on the path that has the source wins, so a user's own
 # source replaces a bundled one with the same name. A source is a directory
-# with a source.conf, or an HTML scene without one: a directory with an
-# index.html, or a loose <id>.html, whose source directory is the one it is in.
+# with a source.conf, or a scene without one: a directory with an index.html,
+# a scene.svg or a fragment shader (dir_shader), or a loose <id>.html,
+# <id>.svg, <id>.frag or <id>.glsl, whose source directory is the one it is in.
 source_dir() {
   local dir dirs
   [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
@@ -153,20 +164,53 @@ source_dir() {
 }
 
 plain_scene() {
-  [[ ! -f $2/source.conf && ! -e $2/run && (-f $2/index.html || -f $2/scene.svg) ]]
+  [[ ! -f $2/source.conf && ! -e $2/run ]] || return 1
+  [[ -f $2/index.html || -f $2/scene.svg ]] || dir_shader "$2" >/dev/null
 }
 
 # A directory named for the scene is never a loose page's: its own
 # <id>.html or <id>.svg is one of its files.
 loose_scene() {
-  [[ ${2##*/} != "$1" && ! -e $2/$1 && (-f $2/$1.html || -f $2/$1.svg) ]]
+  [[ ${2##*/} != "$1" && ! -e $2/$1 && (-f $2/$1.html || -f $2/$1.svg || -f $2/$1.frag || -f $2/$1.glsl) ]]
+}
+
+# dir_shader <dir>: the fragment shader a scene's directory is drawn from:
+# shader.frag or shader.glsl, or the only *.frag or *.glsl of a directory
+# without a page. Beside a page, a shader under any other name is the page's
+# own (its script loads it), never the scene.
+dir_shader() {
+  local file found=()
+  for file in "$1/shader.frag" "$1/shader.glsl"; do
+    [[ -f $file ]] && echo "$file" && return 0
+  done
+  if compgen -G "$1/*.html" >/dev/null || compgen -G "$1/*.svg" >/dev/null; then
+    return 1
+  fi
+  for file in "$1"/*.frag "$1"/*.glsl; do
+    [[ -f $file ]] && found+=("$file")
+  done
+  ((${#found[@]} == 1)) && echo "${found[0]}"
+}
+
+# scene_shader <id> <dir>: the scene's fragment shader, for omarchy-ambient-gl
+# --shader: a loose <id>.frag or <id>.glsl, or its directory's (dir_shader).
+scene_shader() {
+  local file
+  if [[ ${2##*/} != "$1" && ! -e $2/$1 ]]; then
+    for file in "$2/$1.frag" "$2/$1.glsl"; do
+      [[ -f $file ]] && echo "$file" && return 0
+    done
+    return 1
+  fi
+  dir_shader "$2"
 }
 
 source_ids() {
   local dir dirs conf id
   IFS=: read -ra dirs <<<"$SOURCE_PATH"
   for dir in "${dirs[@]}"; do
-    for conf in "$dir"/*/source.conf "$dir"/*/index.html "$dir"/*/scene.svg "$dir"/*.html "$dir"/*.svg; do
+    for conf in "$dir"/*/source.conf "$dir"/*/index.html "$dir"/*/scene.svg "$dir"/*.html "$dir"/*.svg \
+      "$dir"/*/*.frag "$dir"/*/*.glsl "$dir"/*.frag "$dir"/*.glsl; do
       [[ -f $conf ]] || continue
       case $conf in
         */source.conf) id=$(basename "${conf%/source.conf}") ;;
@@ -174,26 +218,37 @@ source_ids() {
         */scene.svg) id=$(basename "${conf%/scene.svg}") && plain_scene "$id" "${conf%/scene.svg}" || continue ;;
         *.html) id=$(basename "${conf%.html}") && loose_scene "$id" "$dir" || continue ;;
         *.svg) id=$(basename "${conf%.svg}") && loose_scene "$id" "$dir" || continue ;;
+        *.frag | *.glsl)
+          if [[ ${conf%/*} == "$dir" ]]; then
+            id=$(basename "${conf%.*}") && loose_scene "$id" "$dir" || continue
+          else
+            id=$(basename "${conf%/*}") && plain_scene "$id" "${conf%/*}" || continue
+          fi
+          ;;
       esac
       [[ $id =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && echo "$id"
     done
   done | awk '!seen[$0]++'
 }
 
-# What an HTML or SVG scene without a source.conf is: its page, the name in the
-# page's <title>, 30 fps, and both places.
+# What an HTML, SVG or shader scene without a source.conf is: its page (a
+# shader alone has none), the name in the page's <title>, 30 fps, and both
+# places.
 scene_defaults() {
-  local page title
+  local page= title=
   if loose_scene "$1" "$2"; then
-    if [[ -f $2/$1.html ]]; then page=$1.html; else page=$1.svg; fi
+    if [[ -f $2/$1.html ]]; then page=$1.html; elif [[ -f $2/$1.svg ]]; then page=$1.svg; fi
   elif plain_scene "$1" "$2"; then
-    if [[ -f $2/index.html ]]; then page=index.html; else page=scene.svg; fi
+    if [[ -f $2/index.html ]]; then page=index.html; elif [[ -f $2/scene.svg ]]; then page=scene.svg; fi
   else
     return
   fi
-  title=$(sed -n 's/.*<title>[[:space:]]*\([^<]*[^<[:space:]]\)[[:space:]]*<\/title>.*/\1/Ip' "$2/$page" 2>/dev/null | head -n 1 |
-    sed "s/&lt;/</g; s/&gt;/>/g; s/&quot;/\"/g; s/&#39;/'/g; s/&amp;/\\&/g")
-  printf 'page=%s\nname=%s\nfps=30\nplacements=background screensaver\n' "$page" "${title:-$1}"
+  if [[ -n $page ]]; then
+    title=$(sed -n 's/.*<title>[[:space:]]*\([^<]*[^<[:space:]]\)[[:space:]]*<\/title>.*/\1/Ip' "$2/$page" 2>/dev/null | head -n 1 |
+      sed "s/&lt;/</g; s/&gt;/>/g; s/&quot;/\"/g; s/&#39;/'/g; s/&amp;/\\&/g")
+    printf 'page=%s\n' "$page"
+  fi
+  printf 'name=%s\nfps=30\nplacements=background screensaver\n' "${title:-$1}"
 }
 
 # key=value lines from the source's source.conf, then the user's
@@ -219,6 +274,9 @@ scene_page() {
   page=$(setting "$1" "$2" page)
   if [[ -n $page ]]; then
     echo "$page"
+  elif loose_scene "$1" "$2"; then
+    # A loose shader has no page: the directory's index.html is another scene's.
+    echo "$1.html"
   elif [[ -f $2/index.html ]]; then
     echo index.html
   elif [[ -f $2/scene.svg ]]; then
@@ -228,11 +286,18 @@ scene_page() {
   fi
 }
 
-# An HTML or SVG scene: a source with a page (index.html, scene.svg, or
-# another named by page=, or a url=) and no run of its own.
-web_source() {
+# A scene with a page: index.html, scene.svg, another named by page=, or a
+# url=, and no run of its own.
+page_source() {
   [[ ! -e $2/run ]] || return 1
   [[ -n $(setting "$1" "$2" url) || -f $2/$(scene_page "$1" "$2") ]]
+}
+
+# An HTML, SVG or shader scene: a source with a page (as page_source tells
+# one) or a fragment shader (scene_shader), and no run of its own.
+web_source() {
+  [[ ! -e $2/run ]] || return 1
+  [[ -n $(setting "$1" "$2" url) || -f $2/$(scene_page "$1" "$2") ]] || scene_shader "$1" "$2" >/dev/null
 }
 
 # Locates the native Wayland/EGL SVG renderer binary.
@@ -282,7 +347,7 @@ gl_scene() {
     { [[ -f $dir/scene.js && -f $builtin_sources/$id/scene.js ]] && cmp -s "$dir/scene.js" "$builtin_sources/$id/scene.js"; } ||
     return 1
   engine=$(setting "$id" "$dir" engine)
-  [[ ${engine,,} != web ]] || return 1
+  [[ ${engine,,} != web && ${engine,,} != webkitgtk ]] || return 1
   [[ -z $(setting "$id" "$dir" url) ]] || return 1
   page=$(scene_page "$id" "$dir")
   [[ ${page,,} == *.html && -f $dir/$page ]] || return 1
@@ -306,6 +371,148 @@ gl_command() {
   else
     gl_run+=(--fade-in "${OMARCHY_AMBIENT_FADE_MS:-300}")
   fi
+}
+
+# shader_ready <file>: omarchy-ambient-gl is here and draws the shader by
+# itself. One that reads iChannel textures or buffers fails this check.
+shader_ready() {
+  local bin
+  bin=$(gl_bin) || return 1
+  "$bin" --shader "$1" --check >/dev/null 2>&1
+}
+
+# shader_command <id> <dir> <output> [preview-rect [skew]]: fills gl_run with
+# omarchy-ambient-gl's command line for the scene's fragment shader.
+shader_command() {
+  local id=$1 dir=$2 output=$3 rect=${4:-} skew=${5:-0} bin shader fps
+  bin=$(gl_bin) || return 1
+  shader=$(scene_shader "$id" "$dir") || return 1
+  fps=$(setting "$id" "$dir" fps auto)
+  [[ $fps == auto || ($fps =~ ^[0-9]+$ && fps -ge 1 && fps -le 240) ]] || fps=auto
+  gl_run=("$bin" --shader "$shader" --name "$id")
+  [[ -z $output ]] || gl_run+=(--output "$output")
+  gl_run+=(--layer "${OMARCHY_AMBIENT_LAYER:-bottom}" --namespace "${OMARCHY_AMBIENT_NAMESPACE:-omarchy-ambient-$id}" --fps "$fps")
+  [[ ! ${OMARCHY_AMBIENT_ON_BATTERY:-} =~ ^(20fps|full|off)$ ]] || gl_run+=(--on-battery "$OMARCHY_AMBIENT_ON_BATTERY")
+  # --energy-saver=on lifts a rest rate of 0 to its default: --rest-fps follows it.
+  case ${OMARCHY_AMBIENT_ENERGY_SAVER:-} in
+    0 | off | false) gl_run+=(--energy-saver=off) ;;
+    ?*) gl_run+=(--energy-saver=on) ;;
+  esac
+  if [[ ${OMARCHY_AMBIENT_SETTING_REST_FPS:-} =~ ^[0-9]+$ ]] && ((OMARCHY_AMBIENT_SETTING_REST_FPS <= 240)); then
+    gl_run+=(--rest-fps "$OMARCHY_AMBIENT_SETTING_REST_FPS")
+  fi
+  [[ $placement != screensaver ]] || gl_run+=(--screensaver)
+  if [[ -n $rect ]]; then
+    gl_run+=(--preview "$skew" --preview-rect "$rect")
+  else
+    gl_run+=(--fade-in "${OMARCHY_AMBIENT_FADE_MS:-300}")
+  fi
+}
+
+# Locates omarchy-ambient-wpe, the WPE WebKit host of HTML scenes (no GTK).
+wpe_bin() {
+  if [[ -n ${OMARCHY_AMBIENT_WPE_BIN+x} ]]; then
+    [[ -n $OMARCHY_AMBIENT_WPE_BIN && -x $OMARCHY_AMBIENT_WPE_BIN ]] && echo "$OMARCHY_AMBIENT_WPE_BIN" && return 0
+    return 1
+  fi
+  local candidate
+  for candidate in ${OMARCHY_AMBIENT_LIB:+"$OMARCHY_AMBIENT_LIB/web/omarchy-ambient-wpe" "$OMARCHY_AMBIENT_LIB/omarchy-ambient-wpe"} \
+    "$wpe_host" "$HOME/.local/lib/omarchy-ambient/web/omarchy-ambient-wpe" /usr/lib/omarchy-ambient/web/omarchy-ambient-wpe \
+    /usr/local/lib/omarchy-ambient/web/omarchy-ambient-wpe "$root/build/omarchy-ambient-wpe"; do
+    [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
+  done
+  return 1
+}
+
+# web_wpe [host arguments]: prints omarchy-ambient-wpe when it draws this
+# launch in place of web/host.py: it is installed and its own --check passes
+# (libWPEWebKit is on this machine). Not for a scene with engine=webkitgtk
+# (or OMARCHY_AMBIENT_WEB_ENGINE=webkitgtk), and not for the selector's
+# preview or a poster, which are web/host.py's own.
+web_wpe() {
+  local engine=${OMARCHY_AMBIENT_SETTING_ENGINE:-} pref=${OMARCHY_AMBIENT_WEB_ENGINE:-auto} bin
+  [[ ${engine,,} != webkitgtk && $pref != webkitgtk ]] || return 1
+  # On NVIDIA-only hosts without a non-NVIDIA DRM render node, WPE falls back
+  # to software llvmpipe in WPEWebProcess (+40-110 MiB over WebKitGTK). Keep
+  # web/host.py + cgroup2 zram reclaim there unless WPE is explicitly asked.
+  if [[ -z ${OMARCHY_AMBIENT_WPE_BIN+x} && ${engine,,} != wpe && $pref != wpe ]] && declare -F drm_nvidia_only >/dev/null 2>&1 && drm_nvidia_only; then
+    return 1
+  fi
+  [[ " $* " != *" --preview "* && " $* " != *" --poster "* ]] || return 1
+  bin=$(wpe_bin) || return 1
+  "$bin" --check >/dev/null 2>&1 || return 1
+  echo "$bin"
+}
+
+# own_cgroup [pid]: puts the cgroup v2 path of the process (this one without
+# a pid) in cgroup_path, as /user.slice/..., with builtins alone.
+own_cgroup() {
+  local line
+  cgroup_path=
+  while IFS= read -r line; do
+    if [[ $line == 0::/* ]]; then
+      cgroup_path=${line#0::}
+      return 0
+    fi
+  done 2>/dev/null <"$PROC_FS/${1:-self}/cgroup"
+  return 1
+}
+
+# web_scope [host arguments]: fills web_scope with the systemd-run words that
+# run a web background's host in a transient scope of its own, holding the
+# host and the processes WebKit starts and nothing else: the one cgroup whose
+# memory.reclaim is ever written to (web_reclaim_file, and web/host.py for
+# itself). systemd-run --scope execs its command, so the host keeps this pid
+# and the supervisor's signals reach it as before. Bound to the supervisor's
+# unit, the scope ends with it however it ends.
+#
+# Fails, for the host to run as it always has, for a preview, a poster or the
+# screensaver, with OMARCHY_AMBIENT_NO_WEB_SCOPE=1, without a user manager to
+# ask (a test, a bare TTY), and when a scope like it cannot be started.
+web_scope() {
+  local output props=(-p MemoryAccounting=yes -p Delegate=yes)
+  web_scope=()
+  [[ ${OMARCHY_AMBIENT_NO_WEB_SCOPE:-0} != 1 ]] || return 1
+  [[ ${OMARCHY_AMBIENT_PLACEMENT:-} == background ]] || return 1
+  [[ " $* " != *" --preview "* && " $* " != *" --poster "* ]] || return 1
+  [[ -n ${XDG_RUNTIME_DIR:-} && (-S $XDG_RUNTIME_DIR/bus || -S $XDG_RUNTIME_DIR/systemd/private) ]] || return 1
+  command -v systemd-run >/dev/null || return 1
+  own_cgroup || return 1
+  [[ ${cgroup_path##*/} != "$WEB_SCOPE_PREFIX"* ]] || return 1
+  [[ $cgroup_path != */"$UNIT".service && $cgroup_path != */"$UNIT".service/* ]] || props+=(-p "BindsTo=$UNIT.service")
+  systemd-run --user --scope --quiet --collect --unit="omarchy-ambient-scope-probe-$$.scope" "${props[@]}" -- true >/dev/null 2>&1 || return 1
+  output=${OMARCHY_AMBIENT_OUTPUT:-all}
+  output=${output//[^A-Za-z0-9_.-]/_}
+  web_scope=(systemd-run --user --scope --quiet --collect --unit="$WEB_SCOPE_PREFIX$output-$$.scope" "${props[@]}" --)
+}
+
+# web_reclaim_file <pid>: puts in web_reclaim_path the memory.reclaim of the
+# scope a web background's host runs in: only a cgroup named as web_scope
+# names them, whose memory.reclaim can be written, with swap (zram) to reclaim
+# into. Never the session's cgroup, or one shared with other programs.
+web_reclaim_file() {
+  local file size _ header=true
+  web_reclaim_path=
+  own_cgroup "$1" || return 1
+  [[ ${cgroup_path##*/} == "$WEB_SCOPE_PREFIX"*.scope && $cgroup_path != *..* ]] || return 1
+  file=$CGROUP_FS$cgroup_path/memory.reclaim
+  [[ -f $file && -w $file ]] || return 1
+  while read -r _ _ size _; do
+    if $header; then
+      header=false
+    elif [[ $size =~ ^[1-9][0-9]*$ ]]; then
+      web_reclaim_path=$file
+      return 0
+    fi
+  done 2>/dev/null <"$PROC_FS/swaps"
+  return 1
+}
+
+# Signals everything the unit runs: its own cgroup, and the scopes its web
+# hosts were moved to (web_scope), which a kill of the unit does not reach.
+signal_unit() {
+  systemctl --user kill -s "$1" "$UNIT" 2>/dev/null || true
+  systemctl --user kill -s "$1" "$WEB_SCOPE_PREFIX*.scope" 2>/dev/null || true
 }
 
 # Locates the native Wayland/EGL video renderer binary (libmpv).
@@ -340,7 +547,9 @@ video_direct_bin() {
 }
 
 # True when every DRM render node on this machine is NVIDIA (0x10de) and the
-# user has not opted into nvidia-vaapi-driver: route directly to mpv/nvdec.
+# user has not opted into nvidia-vaapi-driver: vdirect then decodes in
+# software into wl_shm buffers (its Path D), never touching /dev/dri or
+# /dev/nvidia* (vdirect_env).
 drm_nvidia_only() {
   [[ -z ${OMARCHY_AMBIENT_ALLOW_NVIDIA_VAAPI:-} ]] || return 1
   local found=false f vend
@@ -353,12 +562,25 @@ drm_nvidia_only() {
   $found
 }
 
+# The presentation path vdirect is pinned to on this machine, if any:
+# software decode into wl_shm on NVIDIA-only machines. An explicit
+# OMARCHY_AMBIENT_VDIRECT_PATH wins.
+vdirect_path_env() {
+  if [[ -n ${OMARCHY_AMBIENT_VDIRECT_PATH:-} ]]; then
+    echo "$OMARCHY_AMBIENT_VDIRECT_PATH"
+  elif drm_nvidia_only; then
+    echo shm
+  fi
+}
+
 # The engine that plays a muted background clip, by OMARCHY_AMBIENT_VIDEO_BACKEND
-# (auto, the default: vdirect when installed; vdirect; mpv). vdirect hands over
-# to omarchy-ambient-video by itself when it cannot play a file.
+# (auto, the default: vdirect when installed, NVIDIA-only machines included;
+# vdirect; mpv). vdirect hands a clip to omarchy-ambient-video by itself only
+# when it needs libmpv: sound that is not muted, PQ without ambient.so, or a
+# codec nothing in vdirect decodes.
 video_play_bin() {
   local backend=${OMARCHY_AMBIENT_VIDEO_BACKEND:-auto}
-  if [[ $backend != mpv ]] && { [[ $backend == vdirect || -n ${OMARCHY_AMBIENT_VDIRECT_BIN+x} ]] || ! drm_nvidia_only; } && video_direct_bin; then
+  if [[ $backend != mpv ]] && video_direct_bin; then
     return 0
   fi
   video_bin
@@ -544,11 +766,13 @@ set_always_animate() {
 }
 
 # Classifies a scene source as "svg" (native omarchy-ambient-svg), "gl"
-# (native omarchy-ambient-gl) or "web" (WebKitGTK), or returns nothing for
-# sources with their own run script.
+# (native omarchy-ambient-gl), "shader" (its fragment shader, drawn by
+# omarchy-ambient-gl --shader) or "web" (WebKit), or returns nothing for
+# sources with their own run script. A shader omarchy-ambient-gl cannot draw
+# leaves the scene to its page; one without a page is "none".
 # Only runs at start/run/preview/check, never during list.
 scene_engine() {
-  local id=$1 dir=$2 page engine bin
+  local id=$1 dir=$2 page engine bin shader
   web_source "$id" "$dir" || return 1
   if [[ -n $(setting "$id" "$dir" url) ]]; then
     echo web
@@ -558,6 +782,17 @@ scene_engine() {
     echo gl
     return 0
   fi
+  if shader=$(scene_shader "$id" "$dir"); then
+    engine=$(setting "$id" "$dir" engine)
+    if ! page_source "$id" "$dir"; then
+      if shader_ready "$shader"; then echo shader; else echo none; fi
+      return 0
+    fi
+    if [[ ${engine,,} != web && ${engine,,} != webkitgtk && ${OMARCHY_AMBIENT_FORCE_WEB:-0} != 1 ]] && shader_ready "$shader"; then
+      echo shader
+      return 0
+    fi
+  fi
   page=$(scene_page "$id" "$dir")
   if [[ ${page,,} != *.svg ]]; then
     echo web
@@ -565,7 +800,7 @@ scene_engine() {
   fi
   engine=$(setting "$id" "$dir" engine)
   case ${engine,,} in
-    web)
+    web | webkitgtk)
       echo web
       return 0
       ;;
@@ -633,10 +868,18 @@ web_ready() {
 
 # A need is a command, or alternatives joined by | when any one will do.
 missing_needs() {
-  local need alternative met
-  if web_source "$1" "$2" && [[ $(scene_engine "$1" "$2") == web ]]; then
+  local need alternative met engine=
+  web_source "$1" "$2" && engine=$(scene_engine "$1" "$2")
+  if [[ $engine == web ]]; then
     command -v python3 >/dev/null || echo python3
     web_ready || echo webkit2gtk-4.1
+  elif [[ $engine == none ]]; then
+    # A shader alone, with nothing here that draws it.
+    if gl_bin >/dev/null; then
+      echo "a shader omarchy-ambient-gl draws by itself (no iChannel textures or buffers)"
+    else
+      echo omarchy-ambient-gl
+    fi
   fi
   for need in $(setting "$1" "$2" needs); do
     met=false
@@ -684,7 +927,7 @@ prepare_source() {
   missing=$(missing_needs "$id" "$dir")
   if [[ -n $missing ]]; then
     packages=$(setting "$id" "$dir" packages)
-    if [[ -z $packages ]] && web_source "$id" "$dir"; then packages="webkit2gtk-4.1 python-gobject"; fi
+    if [[ -z $packages ]] && page_source "$id" "$dir"; then packages="webkit2gtk-4.1 python-gobject"; fi
     if (($# > 0)) && [[ -n $packages ]] && command -v omarchy-launch-floating-terminal-with-presentation >/dev/null; then
       omarchy-launch-floating-terminal-with-presentation \
         "omarchy-pkg-add $packages && $(printf '%q ' "$self" "$@")" >/dev/null 2>&1 &
@@ -1177,7 +1420,8 @@ launch() {
       OMARCHY_AMBIENT_OUTPUT=${output#\*} OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
       OMARCHY_AMBIENT_SCALE=$scale OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_RUNTIME=$work OMARCHY_AMBIENT_CHOICE=$choice \
       setsid "${run[@]}" </dev/null 8>&- &
-  elif [[ ${scene_kind:-} == gl ]] && gl_command "$id" "$dir" "${output#\*}"; then
+  elif { [[ ${scene_kind:-} == gl ]] && gl_command "$id" "$dir" "${output#\*}"; } ||
+    { [[ ${scene_kind:-} == shader ]] && shader_command "$id" "$dir" "${output#\*}"; }; then
     OMARCHY_AMBIENT_FPS=$(setting "$id" "$dir" fps auto) \
       OMARCHY_AMBIENT_FADE_MS=${OMARCHY_AMBIENT_FADE_MS:-300} \
       OMARCHY_AMBIENT_OUTPUT=${output#\*} OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
@@ -1239,6 +1483,16 @@ restart() {
 
   if ((SECONDS - started[$output] < 10)); then
     failures[$output]=$((${failures[$output]:-0} + 1))
+    # A web host that dies right away is run plainer the next time: by
+    # web/host.py when omarchy-ambient-wpe may have drawn it, then outside a
+    # scope of its own.
+    if [[ ${scene_kind:-} == web ]]; then
+      if [[ ${OMARCHY_AMBIENT_WEB_ENGINE:-} != webkitgtk ]] && web_wpe >/dev/null; then
+        export OMARCHY_AMBIENT_WEB_ENGINE=webkitgtk
+      else
+        export OMARCHY_AMBIENT_NO_WEB_SCOPE=1
+      fi
+    fi
   else
     failures[$output]=0
   fi
@@ -1261,6 +1515,33 @@ pid_alive() {
   [[ -n $stat ]] || return 1
   stat=${stat##*\) }
   [[ ${stat:0:1} != [ZX] ]]
+}
+
+# reclaim_paused <output> <pid>: a web host just frozen, in a scope of its
+# own (web_reclaim_file), has its cold pages pushed to zram once it has been
+# frozen WEB_RECLAIM_DELAY seconds: the page keeps its state, nothing is
+# killed, and it wakes as it was. The host cannot do this for itself here: it
+# is stopped before its own timer runs. The write blocks while the kernel
+# compresses, so it is a subshell's, never the supervisor's; a pause that ends
+# sooner (a workspace passed through) costs nothing.
+reclaim_paused() {
+  local output=$1 pid=$2 work=$runtime/${1/\*/all} file token
+  [[ ${scene_kind:-} == web ]] || return 0
+  web_reclaim_file "$pid" || return 0
+  file=$web_reclaim_path
+  token=$EPOCHREALTIME
+  printf '%s\n' "$token" >"$work/.reclaim" 2>/dev/null || return 0
+  (
+    sleep "$WEB_RECLAIM_DELAY"
+    # Still this pause, still frozen, still that scope.
+    read -r now <"$work/.reclaim" && [[ $now == "$token" ]] || exit 0
+    IFS= read -r -d '' stat <"/proc/$pid/stat"
+    stat=${stat##*\) }
+    [[ ${stat:0:1} == T ]] || exit 0
+    web_reclaim_file "$pid" && [[ $web_reclaim_path == "$file" ]] || exit 0
+    # Fails with EAGAIN when less than this could be reclaimed: that is fine.
+    printf '%s' "$WEB_RECLAIM_BYTES" >"$file"
+  ) </dev/null >/dev/null 2>&1 3<&- 8>&- &
 }
 
 evaluate() {
@@ -1297,11 +1578,19 @@ evaluate() {
     pid=${program[$output]}
     if [[ $visible == *" $output "* || ($output == '*' && $visible != "  ") ]]; then
       seen[$output]=true
-      ${paused[$output]} && kill -CONT -- -"$pid" && paused[$output]=false && echo "resumed on $output"
+      if ${paused[$output]}; then
+        # A reclaim still waiting for this pause is called off first.
+        rm -f "$runtime/${output/\*/all}/.reclaim" 2>/dev/null
+        kill -CONT -- -"$pid" && paused[$output]=false && echo "resumed on $output"
+      fi
     else
       if ! ${paused[$output]}; then
         starting_covered "$output" && continue
-        kill -STOP -- -"$pid" && paused[$output]=true && seen[$output]=true && echo "paused on $output"
+        if kill -STOP -- -"$pid"; then
+          paused[$output]=true seen[$output]=true
+          echo "paused on $output"
+          reclaim_paused "$output" "$pid"
+        fi
       fi
     fi
   done
@@ -1376,8 +1665,14 @@ supervise() {
   if web_source "$id" "$dir"; then
     scene_kind=$(scene_engine "$id" "$dir")
     scene_file=$(scene_page "$id" "$dir")
+    if [[ $scene_kind == none ]]; then
+      echo "$id is a shader omarchy-ambient-gl cannot draw here, and it has no page" >&2
+      exit 1
+    fi
   fi
   export_source_env "$id" "$dir"
+  # web/host.py leaves a scene that keeps running unseen its memory.
+  export OMARCHY_AMBIENT_PAUSE=$pause
   # The scenes keep their frame rate on battery only when told to.
   export OMARCHY_AMBIENT_ON_BATTERY=$battery_mode TTFX_BG_ON_BATTERY=$battery_mode
   if energy_saver_off; then
@@ -1671,6 +1966,7 @@ start_unit() {
     -E PATH="$PATH" -E WAYLAND_DISPLAY -E HYPRLAND_INSTANCE_SIGNATURE -E OMARCHY_PATH -E OMARCHY_AMBIENT_PATH \
     -E OMARCHY_AMBIENT_FROM_STILL="$from_still" -E OMARCHY_AMBIENT_FADE_MS="${OMARCHY_AMBIENT_FADE_MS:-300}" \
     -E OMARCHY_AMBIENT_VIDEO_BACKEND="${OMARCHY_AMBIENT_VIDEO_BACKEND:-auto}" \
+    -E OMARCHY_AMBIENT_VDIRECT_PATH="$(vdirect_path_env)" \
     -E OMARCHY_AMBIENT_INTRO="$intro" \
     "$self" supervise "$id" "$choice" || rc=$?
   # Nothing took the handed-over owed: it is not left stopped.
@@ -2465,7 +2761,10 @@ check() {
     value=$(setting "$id" "$dir" fps auto)
     [[ $value == auto || ($value =~ ^[0-9]+$ && value -ge 1 && value -le 240) ]] || problems+=("fps is $value, not auto or 1 to 240")
     value=$(setting "$id" "$dir" engine auto)
-    [[ $value =~ ^(auto|native|web)$ ]] || problems+=("engine is $value, not auto, native or web")
+    [[ $value =~ ^(auto|native|web|webkitgtk)$ ]] || problems+=("engine is $value, not auto, native, web or webkitgtk")
+    if ! page_source "$id" "$dir" && value=$(scene_shader "$id" "$dir") && gl_bin >/dev/null && ! shader_ready "$value"; then
+      problems+=("${value##*/} is not a shader omarchy-ambient-gl draws by itself, and there is no page to fall back to")
+    fi
   elif [[ -n $(setting "$id" "$dir" page) && ! -e $dir/run ]]; then
     problems+=("page names $(setting "$id" "$dir" page), which is not in the directory")
   else
@@ -2949,14 +3248,14 @@ owe_compat_dispatch() {
       if [[ -S $VIDEO_SOCK ]]; then
         video_ipc '{"cmd":"pause"}' >/dev/null 2>&1 || fail "could not pause video background"
       elif systemctl --user -q is-active "$UNIT"; then
-        systemctl --user kill -s STOP "$UNIT" 2>/dev/null || true
+        signal_unit STOP
       fi
       ;;
     resume)
       if [[ -S $VIDEO_SOCK ]]; then
         video_ipc '{"cmd":"resume"}' >/dev/null 2>&1 || fail "could not resume video background"
       elif systemctl --user -q is-active "$UNIT"; then
-        systemctl --user kill -s CONT "$UNIT" 2>/dev/null || true
+        signal_unit CONT
       fi
       ;;
     always-animate) set_always_animate "${1:-status}" ;;
@@ -3060,14 +3359,14 @@ case $1 in
     if [[ -S $VIDEO_SOCK ]]; then
       video_ipc '{"cmd":"pause"}' >/dev/null 2>&1 || fail "could not pause video background"
     elif systemctl --user -q is-active "$UNIT"; then
-      systemctl --user kill -s STOP "$UNIT" 2>/dev/null || true
+      signal_unit STOP
     fi
     ;;
   resume)
     if [[ -S $VIDEO_SOCK ]]; then
       video_ipc '{"cmd":"resume"}' >/dev/null 2>&1 || fail "could not resume video background"
     elif systemctl --user -q is-active "$UNIT"; then
-      systemctl --user kill -s CONT "$UNIT" 2>/dev/null || true
+      signal_unit CONT
     fi
     ;;
   status)
@@ -3168,12 +3467,26 @@ case $1 in
     shift
     [[ -r $web_host ]] || fail "The HTML scene host is not installed with this omarchy-ambient"
     [[ -r $layer_lib ]] || fail "The layer library is not built; run make in $root"
+    # omarchy-ambient-wpe draws the scene when it is here and can run. It
+    # takes what web/host.py takes, but for the layer library: its layer
+    # surface is its own.
+    web_run=(python3 "$web_host")
+    web_preload=$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}
+    if wpe_exec=$(web_wpe "$@"); then
+      web_run=("$wpe_exec")
+      web_preload=${LD_PRELOAD:-}
+    fi
     # glibc reads its malloc limits when the process starts: two arenas and
     # early trimming have to be in the environment before Python is, or
     # WebKit's threads each keep an arena of their own.
-    MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2} MALLOC_TRIM_THRESHOLD_=${MALLOC_TRIM_THRESHOLD_:-65536} \
-      MALLOC_MMAP_THRESHOLD_=${MALLOC_MMAP_THRESHOLD_:-131072} \
-      LD_PRELOAD="$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}" OMARCHY_AMBIENT_LAYER_LIB=$layer_lib exec python3 "$web_host" "$@"
+    export MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2} MALLOC_TRIM_THRESHOLD_=${MALLOC_TRIM_THRESHOLD_:-65536} \
+      MALLOC_MMAP_THRESHOLD_=${MALLOC_MMAP_THRESHOLD_:-131072} OMARCHY_AMBIENT_LAYER_LIB=$layer_lib
+    # A background's host runs in a scope of its own, for memory.reclaim. The
+    # layer library is the host's alone: env sets it past systemd-run.
+    if web_scope "$@"; then
+      exec "${web_scope[@]}" env LD_PRELOAD="$web_preload" "${web_run[@]}" "$@"
+    fi
+    LD_PRELOAD="$web_preload" exec "${web_run[@]}" "$@"
     ;;
   # The selector's live preview of an HTML scene: a box at x,y,width,height
   # on the output, over the carousel, slanted by skew pixels like its slices.
@@ -3193,7 +3506,14 @@ case $1 in
       if [[ ${6,,} == *.gif ]]; then
         exit 3
       fi
-      vbin=$(video_bin) || { echo "omarchy-ambient-video is not installed" >&2; exit 2; }
+      # vdirect first (no libmpv; software decode into wl_shm on NVIDIA-only
+      # machines); omarchy-ambient-video only when vdirect is not installed.
+      if vbin=$(video_direct_bin); then
+        vpath=$(vdirect_path_env)
+        [[ -z $vpath ]] || export OMARCHY_AMBIENT_VDIRECT_PATH=$vpath
+      else
+        vbin=$(video_bin) || { echo "omarchy-ambient-video is not installed" >&2; exit 2; }
+      fi
       exec "$vbin" --output "$3" --preview "${5:-0}" --preview-rect "$4" --mute "$6"
     fi
     { dir=$(source_dir "$id") && web_source "$id" "$dir"; } || { echo "$id is not an HTML scene" >&2; exit 1; }
@@ -3210,10 +3530,15 @@ case $1 in
         OMARCHY_AMBIENT_FPS=$(setting "$id" "$dir" fps auto) \
         exec "$svg_exec" "$dir/$page" --preview "${5:-0}"
     fi
-    if [[ $engine == gl ]]; then
+    if [[ $engine == none ]]; then
+      echo "$id is a shader omarchy-ambient-gl cannot draw here, and it has no page" >&2
+      exit 2
+    fi
+    if [[ $engine == gl || $engine == shader ]]; then
       export_source_env "$id" "$dir"
       export OMARCHY_AMBIENT_LAYER=overlay OMARCHY_AMBIENT_KEYBOARD=none OMARCHY_AMBIENT_NAMESPACE=omarchy-ambient-selector-web
-      if gl_command "$id" "$dir" "$3" "$4" "${5:-0}"; then
+      if { [[ $engine == gl ]] && gl_command "$id" "$dir" "$3" "$4" "${5:-0}"; } ||
+        { [[ $engine == shader ]] && OMARCHY_AMBIENT_ON_BATTERY=20fps shader_command "$id" "$dir" "$3" "$4" "${5:-0}"; }; then
         OMARCHY_AMBIENT_OUTPUT=$3 OMARCHY_AMBIENT_RECT=$4 OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
           OMARCHY_AMBIENT_SCALE=1 OMARCHY_AMBIENT_ON_BATTERY=20fps \
           OMARCHY_AMBIENT_FPS=$(setting "$id" "$dir" fps auto) \

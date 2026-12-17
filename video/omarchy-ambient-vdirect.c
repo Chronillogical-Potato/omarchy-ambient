@@ -1,16 +1,29 @@
-// omarchy-ambient-vdirect: a zero-GL video wallpaper.
+// omarchy-ambient-vdirect: the video wallpaper engine without libmpv.
 //
-// One VAAPI decode feeds every output. The decoded surfaces go to the
-// compositor as linux-dmabuf wl_buffers, either as they are (NV12, when the
-// compositor samples NV12 on layer surfaces) or after one VideoProc pass to
-// BGRX (stock compositors on Intel/AMD). Crossfades use a wl_subsurface with
-// wp_alpha_modifier_v1. There is no EGL, GL, Mesa or libmpv in this process:
-// it links only wayland-client, libva, libva-drm and libav*.
+// One decode feeds every output, shown on the first rung of a ladder that
+// works here (vdirect_util.h, om_vd_choose_path2):
+//   A  VAAPI NV12/P010 surfaces as linux-dmabuf wl_buffers (ambient.so)
+//   A' the same on a stock compositor, validated with a create round trip
+//   B  one VideoProc pass to BGRX dmabufs (stock compositors on Intel/AMD)
+//   C  EGL/GLES2 sampling the NV12 dmabufs (vdirect_egl.h: libEGL is opened
+//      with dlopen only then, never linked)
+//   D  software decode into wl_shm buffers (vdirect_shm.h: NVIDIA, no
+//      VAAPI, GIF, or C failing), with no GPU device opened at all
+// Crossfades use a wl_subsurface with wp_alpha_modifier_v1. The binary links
+// wayland-client, libva, libva-drm and (static) libav* only.
+//
+// Sound (a clip with an audio track and no --mute) plays here too:
+// vdirect_audio.h decodes it with FFmpeg's own decoders, resamples it with
+// libswresample and streams it to PipeWire, whose library is opened with
+// dlopen only then. A muted or silent clip never loads any audio library.
 //
 // The command line and the JSON-lines control socket are those of
-// omarchy-ambient-video. Anything this engine cannot play before its first
-// frame (audio, a preview, a codec or driver without VAAPI, a compositor that
-// imports neither path) execs omarchy-ambient-video with the same arguments.
+// omarchy-ambient-video, --preview, --screensaver and --check included. Only
+// a clip nothing here can show (PQ without ambient.so, a codec without a
+// decoder, a container the slim FFmpeg cannot open) or whose sound has no
+// decoder here goes to omarchy-ambient-video; any other failure exits 75
+// unless OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK=1 allows the hand-over (a sound
+// that cannot reach PipeWire otherwise plays muted).
 
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -50,9 +63,11 @@
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 
+#include <linux/input-event-codes.h>
 #include <wayland-client.h>
 #include "alpha-modifier-v1-client.h"
 #include "fractional-scale-v1-client.h"
@@ -68,7 +83,12 @@
 #include "still_decode.h"
 #include "transcode.h"
 #include "vdirect_util.h"
+#include "vdirect_egl.h"
+#include "vdirect_shm.h"
+#include "vdirect_audio.h"
 
+_Static_assert(OM_VD_TRC_SMPTE2084 == (int)AVCOL_TRC_SMPTE2084 && OM_VD_TRC_ARIB_STD_B67 == (int)AVCOL_TRC_ARIB_STD_B67,
+               "OM_VD_TRC_* must match FFmpeg AVColorTransferCharacteristic");
 _Static_assert(OM_VD_COL_SPC_RGB == (int)AVCOL_SPC_RGB &&
                OM_VD_COL_SPC_BT709 == (int)AVCOL_SPC_BT709 &&
                OM_VD_COL_SPC_UNSPECIFIED == (int)AVCOL_SPC_UNSPECIFIED &&
@@ -150,6 +170,7 @@ typedef struct Output {
     bool rects_valid;
     OmVdYuvState yuv;
     bool yuv_synced;
+    OmVdEglWin egl;  // Path C's window on this surface
 
     struct Output* next;
 } Output;
@@ -192,6 +213,27 @@ struct App {
     bool muted, once, keep_open, low_ram, allow_4k, downscaled, no_fallback, loop;
     int user_fps;
     int backend_req;
+    bool layer_set;
+    // --screensaver: over everything, with the keyboard, never paused for
+    // occlusion or the battery; silent unless OMARCHY_AMBIENT_SETTING_AUDIO=on.
+    bool screensaver;
+    // --preview: the selector's slanted box on the overlay layer.
+    bool preview;
+    int preview_skew;
+    OmVdIRect preview_rect;
+    bool has_preview_rect;
+    struct wl_seat* seat;
+    struct wl_pointer* pointer;
+    // omarchy-ambient-video is what this clip needs (sound, PQ, a codec or
+    // container this engine has no decoder for): the hand-over is allowed.
+    bool mpv_wanted;
+    bool has_audio;
+    // The clip's sound (vdirect_audio.h): OM_VD_AUDIO_OFF without a track,
+    // MUTED, or PIPEWIRE. audio_failed: PipeWire could not be reached once,
+    // so later clips play muted without asking again.
+    OmVdAudio audio;
+    bool audio_failed;
+    bool pq;
     int battery_mode;
     const char* fallback_reason;
 
@@ -268,6 +310,16 @@ struct App {
 
     // Presentation
     int path;
+    bool nv12_stock;        // Path A' (NV12 on a compositor without ambient.so)
+    unsigned rungs_failed;  // OM_VD_RUNG_* this clip already failed on
+    bool hw_failed;         // VAAPI could not decode this clip
+    bool sw_decode;         // the decoder runs in software (Path D)
+    bool pool_for_vpp;      // the VAAPI pool was sized for VideoProc (one spare)
+    bool verify_ino;        // OMARCHY_AMBIENT_VDIRECT_VERIFY_INO=1
+    OmVdShmRing shm_ring;   // Path D
+    OmVdShmConv shm_conv;
+    OmVdEgl egl;            // Path C
+    bool egl_failed;
     OmVdCache cache;
     const void* cache_hw_frames;  // AVHWFramesContext* the cached VASurfaceIDs belong to
     VAConfigID vpp_cfg;
@@ -581,14 +633,16 @@ static bool find_fallback_bin(char* out, size_t out_sz) {
 }
 
 static void hypr_reset_all_yuv(App* app);
+static void audio_teardown(App* app);
 
 // Execs omarchy-ambient-video with the original arguments minus the options
 // only this engine knows. A cached copy this engine already made (a
 // display-sized downscale, a GIF's H.264 transcode) is what it gets to play,
 // so it never decodes raw 4K or transcodes again. Never returns.
-static void fallback_exec(App* app, const char* why) {
+static void handover_exec(App* app, const char* why) {
     fprintf(stderr, PROG ": %s; handing over to omarchy-ambient-video\n", why);
     hypr_reset_all_yuv(app);
+    audio_teardown(app);  // PipeWire's threads stop before the exec or exit
     if (app->no_fallback) exit(EXIT_FALLBACK);
     sigset_t none;
     sigemptyset(&none);
@@ -623,6 +677,27 @@ static void fallback_exec(App* app, const char* why) {
     execv(bin, argv);
     fprintf(stderr, PROG ": exec %s failed: %s\n", bin, strerror(errno));
     exit(EXIT_FALLBACK);
+}
+
+// libmpv plays only what this engine cannot: a clip with sound, PQ without
+// ambient.so, a codec or container it has no decoder for (app->mpv_wanted).
+// Anything else that fails before the first frame exits 75, unless
+// OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK=1 asks for the old hand-over.
+static bool mpv_handover_allowed(const App* app) {
+    const char* allow = getenv("OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK");
+    return app->mpv_wanted || (allow && strcmp(allow, "1") == 0);
+}
+
+static void fallback_exec(App* app, const char* why) {
+    if (!mpv_handover_allowed(app)) {
+        hypr_reset_all_yuv(app);
+        audio_teardown(app);
+        fprintf(stderr, PROG ": %s; not handing over to omarchy-ambient-video "
+                "(OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK=1 allows it)\n", why);
+        fflush(NULL);
+        exit(EXIT_FALLBACK);
+    }
+    handover_exec(app, why);
 }
 
 // Before the first frame any failure hands over; after it, the error is ours.
@@ -966,6 +1041,11 @@ static bool probe_power(const char* dir_path, bool* has_charger, bool* on_batter
 static int fps_cap(const App* app) {
     int cap = app->user_fps;
     if (app->on_battery && app->battery_mode == BAT_20FPS) cap = (cap > 0 && cap < 20) ? cap : 20;
+    if (app->preview) {
+        // The carousel's preview: 30 fps, 20 on battery, as omarchy-ambient-video's.
+        int pv = app->on_battery ? 20 : 30;
+        cap = (cap > 0 && cap < pv) ? cap : pv;
+    }
     return cap;
 }
 
@@ -1328,6 +1408,10 @@ static bool output_visible(const Output* o) {
 
 static void set_opaque(App* app, Output* o) {
     if (!o->region_dirty) return;
+    if (app->preview) {  // the slanted box blends over the carousel
+        o->region_dirty = false;
+        return;
+    }
     struct wl_region* r = wl_compositor_create_region(app->comp);
     wl_region_add(r, 0, 0, o->lw, o->lh);
     wl_surface_set_opaque_region(o->surface, r);
@@ -1400,7 +1484,9 @@ static bool want_frame_cb(const App* app) {
     return app->stalled || fps > FRAME_CB_MIN_FPS || !app->first_frame_shown || app->fade_kind != FADE_NONE;
 }
 
-static void commit_with_frame(Output* o) {
+// The frame callback of the next commit (wl_surface_commit, or Path C's
+// eglSwapBuffers).
+static void request_frame_cb(Output* o) {
     if (o->frame_cb) wl_callback_destroy(o->frame_cb);
     o->frame_cb = NULL;
     if (want_frame_cb(o->app)) {
@@ -1408,9 +1494,15 @@ static void commit_with_frame(Output* o) {
         wl_callback_add_listener(o->frame_cb, &frame_listener, o);
         o->frame_cb_since = now_mono();
     }
+}
+
+static void commit_with_frame(Output* o) {
+    request_frame_cb(o);
     wl_surface_commit(o->surface);
     o->mapped = true;
 }
+
+static bool egl_redraw(App* app, Output* o);
 
 static OmVdRect still_rect(App* app) {
     return (OmVdRect){ 0, 0, app->still.w, app->still.h };
@@ -1421,6 +1513,8 @@ static void show_current(App* app, Output* o) {
     if (!o->configured || o->closed) return;
     if (app->still_on_parent && app->still.buf) {
         attach_cropped(app, o, app->still.buf, app->still.w, app->still.h, still_rect(app), true, false);
+    } else if (app->path == OM_VD_PATH_EGL && app->first_frame_shown && egl_redraw(app, o)) {
+        return;  // the swap committed it
     } else if (app->current_buf) {
         attach_cropped(app, o, app->current_buf, app->current_buf_w, app->current_buf_h, app->current_content, true, true);
     } else if (app->fade_kind == FADE_FROM_STILL && app->still.buf) {
@@ -1559,16 +1653,27 @@ static void output_create_surfaces(App* app, Output* o) {
         o->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(app->fscale_mgr, o->surface);
         wp_fractional_scale_v1_add_listener(o->fscale, &fscale_listener, o);
     }
-    struct wl_region* empty = wl_compositor_create_region(app->comp);
-    wl_surface_set_input_region(o->surface, empty);
-    wl_region_destroy(empty);
+    if (!app->preview && !app->screensaver) {  // a preview takes the carousel's clicks, a screensaver all input
+        struct wl_region* empty = wl_compositor_create_region(app->comp);
+        wl_surface_set_input_region(o->surface, empty);
+        wl_region_destroy(empty);
+    }
     o->layer = zwlr_layer_shell_v1_get_layer_surface(app->layer_shell, o->surface, o->wl_output, app->layer, app->ns);
     zwlr_layer_surface_v1_add_listener(o->layer, &layer_listener, o);
-    zwlr_layer_surface_v1_set_anchor(o->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-                                                   ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-    zwlr_layer_surface_v1_set_size(o->layer, 0, 0);
+    if (app->preview && app->has_preview_rect) {
+        // The box at x,y of the output, on top of the carousel.
+        zwlr_layer_surface_v1_set_anchor(o->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+        zwlr_layer_surface_v1_set_margin(o->layer, app->preview_rect.y, 0, 0, app->preview_rect.x);
+        zwlr_layer_surface_v1_set_size(o->layer, (uint32_t)app->preview_rect.w, (uint32_t)app->preview_rect.h);
+    } else {
+        zwlr_layer_surface_v1_set_anchor(o->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                                       ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_size(o->layer, 0, 0);
+    }
     zwlr_layer_surface_v1_set_exclusive_zone(o->layer, -1);
-    zwlr_layer_surface_v1_set_keyboard_interactivity(o->layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(o->layer, app->screensaver
+                                                                   ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+                                                                   : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
     wl_surface_commit(o->surface);
     o->region_dirty = true;
 }
@@ -1576,6 +1681,7 @@ static void output_create_surfaces(App* app, Output* o) {
 static void output_destroy_surfaces(Output* o) {
     struct wl_buffer* prev_shown = o->shown;
     sub_destroy(o);
+    if (o->egl.win && o->app) om_vd_egl_win_destroy(&o->app->egl, &o->egl);
     if (o->frame_cb) wl_callback_destroy(o->frame_cb);
     o->frame_cb = NULL;
     if (o->fscale) wp_fractional_scale_v1_destroy(o->fscale);
@@ -1667,6 +1773,50 @@ static const struct zwp_linux_dmabuf_v1_listener dmabuf_listener = {
     .modifier = dmabuf_modifier,
 };
 
+// --preview: a left click on the box is the carousel's (printed on stdout).
+static void ptr_enter(void* d, struct wl_pointer* p, uint32_t serial, struct wl_surface* s, wl_fixed_t x, wl_fixed_t y) {}
+static void ptr_leave(void* d, struct wl_pointer* p, uint32_t serial, struct wl_surface* s) {}
+static void ptr_motion(void* d, struct wl_pointer* p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {}
+static void ptr_button(void* d, struct wl_pointer* p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state) {
+    App* app = d;
+    if (app->preview && button == BTN_LEFT && state == WL_POINTER_BUTTON_STATE_RELEASED) {
+        fputs("click\n", stdout);
+        fflush(stdout);
+    }
+}
+static void ptr_axis(void* d, struct wl_pointer* p, uint32_t t, uint32_t axis, wl_fixed_t v) {}
+static void ptr_frame(void* d, struct wl_pointer* p) {}
+static void ptr_axis_source(void* d, struct wl_pointer* p, uint32_t src) {}
+static void ptr_axis_stop(void* d, struct wl_pointer* p, uint32_t t, uint32_t axis) {}
+static void ptr_axis_discrete(void* d, struct wl_pointer* p, uint32_t axis, int32_t v) {}
+
+static const struct wl_pointer_listener pointer_listener = {
+    .enter = ptr_enter,
+    .leave = ptr_leave,
+    .motion = ptr_motion,
+    .button = ptr_button,
+    .axis = ptr_axis,
+    .frame = ptr_frame,
+    .axis_source = ptr_axis_source,
+    .axis_stop = ptr_axis_stop,
+    .axis_discrete = ptr_axis_discrete,
+};
+
+static void seat_caps(void* d, struct wl_seat* seat, uint32_t caps) {
+    App* app = d;
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !app->pointer) {
+        app->pointer = wl_seat_get_pointer(seat);
+        wl_pointer_add_listener(app->pointer, &pointer_listener, app);
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && app->pointer) {
+        wl_pointer_destroy(app->pointer);
+        app->pointer = NULL;
+    }
+}
+
+static void seat_name(void* d, struct wl_seat* seat, const char* name) {}
+
+static const struct wl_seat_listener seat_listener = { .capabilities = seat_caps, .name = seat_name };
+
 static void reg_global(void* data, struct wl_registry* reg, uint32_t name, const char* iface, uint32_t ver) {
     App* app = data;
 #define BIND(ptr, ifc, v) ptr = wl_registry_bind(reg, name, &ifc, ver < (v) ? ver : (v))
@@ -1680,6 +1830,11 @@ static void reg_global(void* data, struct wl_registry* reg, uint32_t name, const
     else if (!strcmp(iface, wp_alpha_modifier_v1_interface.name)) BIND(app->alpha_mgr, wp_alpha_modifier_v1_interface, 1);
     else if (!strcmp(iface, wp_single_pixel_buffer_manager_v1_interface.name))
         BIND(app->spb_mgr, wp_single_pixel_buffer_manager_v1_interface, 1);
+    else if (!strcmp(iface, wl_seat_interface.name) && app->preview && !app->seat) {
+        // Version 5 at most: no pointer events past axis_discrete.
+        BIND(app->seat, wl_seat_interface, 5);
+        wl_seat_add_listener(app->seat, &seat_listener, app);
+    }
     else if (!strcmp(iface, zwp_linux_dmabuf_v1_interface.name) && ver >= 3) {
         // Version 3 still sends format+modifier events: no feedback table to map.
         app->dmabuf = wl_registry_bind(reg, name, &zwp_linux_dmabuf_v1_interface, 3);
@@ -1768,6 +1923,12 @@ static void buffer_release(void* data, struct wl_buffer* buf) {
             if (app->stalled) app->tick_wanted = true;
         }
     }
+    for (int i = 0; i < OM_VD_SHM_SLOTS; i++) {
+        if (app->shm_ring.buf[i] == buf) {
+            om_vd_shm_ring_release(&app->shm_ring, buf);
+            if (app->stalled) app->tick_wanted = true;
+        }
+    }
     for (int i = 0; i < app->n_orphans; i++) {
         if (app->orphans[i] == buf) {
             if (!buffer_still_shown(app, buf)) {
@@ -1796,6 +1957,7 @@ static enum AVPixelFormat get_format(AVCodecContext* ctx, const enum AVPixelForm
         // out at once, so it needs one spare surface, not the compositor's.
         int level = ctx->level > 0 ? ctx->level : app->level;
         int extra = app->path == OM_VD_PATH_VPP ? 1 : app->extra_surfaces;
+        app->pool_for_vpp = app->path == OM_VD_PATH_VPP;
         int codec = pool_codec(ctx->codec_id);
         int want = app->slim_pool_failed ? 0
                    : om_vd_pool_size(codec, level, ctx->refs, ctx->has_b_frames, ctx->coded_width,
@@ -1953,8 +2115,23 @@ static bool va_can_encode_h264(App* app) {
     return ok;
 }
 
-static bool codec_supported(enum AVCodecID id) {
+// What VAAPI may decode (Paths A-C).
+static bool codec_hw_supported(enum AVCodecID id) {
     return id == AV_CODEC_ID_H264 || id == AV_CODEC_ID_HEVC || id == AV_CODEC_ID_VP9 || id == AV_CODEC_ID_AV1;
+}
+
+// What the slim FFmpeg decodes in software (Path D). AV1 requires libdav1d
+// explicitly because FFmpeg's built-in "av1" decoder is hwaccel-only.
+static bool codec_sw_supported(enum AVCodecID id) {
+    if (id == AV_CODEC_ID_AV1) return avcodec_find_decoder_by_name("libdav1d") != NULL;
+    if (id != AV_CODEC_ID_H264 && id != AV_CODEC_ID_HEVC && id != AV_CODEC_ID_VP9 && id != AV_CODEC_ID_VP8 &&
+        id != AV_CODEC_ID_GIF && id != AV_CODEC_ID_APNG && id != AV_CODEC_ID_MJPEG)
+        return false;
+    return avcodec_find_decoder(id) != NULL;
+}
+
+static bool codec_supported(enum AVCodecID id) {
+    return codec_hw_supported(id) || codec_sw_supported(id);
 }
 
 // What the container header said is enough to decode: no probing pass.
@@ -2002,8 +2179,9 @@ static const char* media_inspect(App* app, bool* has_audio) {
     if (has_audio) *has_audio = av_find_best_stream(app->fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) >= 0;
     AVStream* st = app->fmt->streams[app->vs];
     AVCodecParameters* par = st->codecpar;
-    if (!codec_supported(par->codec_id)) return "codec without a VAAPI path here";
+    if (!codec_supported(par->codec_id)) return "codec without a decoder here (VAAPI or software)";
     app->codec_id = par->codec_id;
+    app->pq = om_vd_is_pq_trc((int)par->color_trc);
     app->level = par->level;
     app->vid_w = par->width;
     app->vid_h = par->height;
@@ -2021,8 +2199,13 @@ static const char* media_inspect(App* app, bool* has_audio) {
     return NULL;
 }
 
-// A GIF by its first bytes: the slim FFmpeg has no GIF demuxer, and VAAPI no
-// GIF decoder, so it plays from a cached H.264 transcode instead.
+// A GIF by its first bytes. It plays natively (Path D) when the FFmpeg this
+// engine links has the GIF demuxer and decoder; otherwise from a cached
+// H.264 transcode, as before.
+static bool gif_native(void) {
+    return av_find_input_format("gif") && avcodec_find_decoder(AV_CODEC_ID_GIF);
+}
+
 static bool path_is_gif(const char* path) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
@@ -2111,17 +2294,47 @@ static const char* decoder_open(App* app, double seek_raw) {
         const char* err = media_open(app, NULL);
         if (err) return err;
     }
-    if (!app->hw_dev && !open_hw_device(app)) return "no usable VAAPI render node";
-    const AVCodec* codec = avcodec_find_decoder(app->codec_id);
+    if (!app->sw_decode && !app->hw_dev && !open_hw_device(app)) return "no usable VAAPI render node";
+    if (app->sw_decode && !codec_sw_supported(app->codec_id)) return "no software decoder for this codec";
+    const AVCodec* codec = NULL;
+    if (app->codec_id == AV_CODEC_ID_AV1) {
+        // FFmpeg registers libdav1d ahead of the built-in "av1" decoder, and
+        // libdav1d has no VAAPI hwaccel hooks: select by name so HW and SW
+        // paths never shadow each other.
+        codec = avcodec_find_decoder_by_name(app->sw_decode ? "libdav1d" : "av1");
+    } else {
+        codec = avcodec_find_decoder(app->codec_id);
+    }
     if (!codec) return "no decoder";
     app->dec = avcodec_alloc_context3(codec);
     if (!app->dec) return "out of memory";
     avcodec_parameters_to_context(app->dec, app->fmt->streams[app->vs]->codecpar);
-    app->dec->hw_device_ctx = av_buffer_ref(app->hw_dev);
-    app->dec->get_format = get_format;
     app->dec->opaque = app;
-    app->dec->thread_count = 1;
     app->dec->pkt_timebase = app->tb;
+    if (app->sw_decode) {
+        // Path D: keep memory lean. Above 1080p, FF_THREAD_FRAME multiplies
+        // a 16-ref 4K DPB (+16 MiB per extra thread); slice threading adds
+        // zero extra picture buffers. At <=1080p, two threads keep 30/60fps
+        // comfortable with half the frame-thread RAM.
+        int thr = om_vd_sw_threads(sysconf(_SC_NPROCESSORS_ONLN));
+        if (app->codec_id == AV_CODEC_ID_AV1) {
+            app->dec->thread_count = thr > 2 ? 2 : thr;
+            av_opt_set(app->dec->priv_data, "max_frame_delay", "1", 0);
+        } else if ((int64_t)app->vid_w * app->vid_h > 1920LL * 1080LL) {
+            app->dec->thread_count = thr;
+            app->dec->thread_type = FF_THREAD_SLICE;
+        } else {
+            app->dec->thread_count = thr > 2 ? 2 : thr;
+            app->dec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+        }
+        app->pool_size = 0;
+        app->slim_pool_used = false;
+        app->pool_for_vpp = false;
+    } else {
+        app->dec->hw_device_ctx = av_buffer_ref(app->hw_dev);
+        app->dec->get_format = get_format;
+        app->dec->thread_count = 1;
+    }
     if (avcodec_open2(app->dec, codec, NULL) < 0) return "cannot open decoder";
     app->pkt = av_packet_alloc();
     if (!app->pkt) return "out of memory";
@@ -2146,13 +2359,116 @@ static const char* decoder_open(App* app, double seek_raw) {
 // re-open, and the presentation clock keeps running. A small file whose
 // whole pass was kept in memory (pc_*) replays from there instead: no seek
 // and no read per loop.
+// ------------------------------------------------------------------ Audio
+
+static bool decode_wanted(const App* app);
+
+static void audio_teardown(App* app) {
+    om_vd_audio_shutdown(&app->audio);
+}
+
+static void audio_give_up(App* app, const char* why) {
+    fprintf(stderr, PROG ": %s; playing muted from here\n", why);
+    om_vd_audio_stop(&app->audio, OM_VD_AUDIO_MUTED);
+}
+
+// The sound of the clip now open (app->video_path, app->has_audio), opened
+// and connected corked, or muted. --mute (and a clip without a track) never
+// reaches vdirect_audio.h's dlopen. Before any surface (may_hand_over), a
+// track nothing here decodes goes to omarchy-ambient-video with the clip,
+// and one PipeWire cannot take does when OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK=1;
+// otherwise (always with --no-fallback, and for a clip loaded later) the
+// clip plays muted, said once on stderr.
+static void audio_open_clip(App* app, double seek_raw, bool may_hand_over) {
+    OmVdAudio* a = &app->audio;
+    if (!app->has_audio || app->muted || app->audio_failed) {
+        // A clip loaded after one with sound: its stream, thread and ring go.
+        if (a->live || a->dec || a->ring_ready) om_vd_audio_shutdown(a);
+        a->state = app->has_audio ? OM_VD_AUDIO_MUTED : OM_VD_AUDIO_OFF;
+        return;
+    }
+    int kind = OM_VD_AUDIO_ERR_NONE;
+    if (om_vd_audio_start(a, app->video_path, seek_raw, &kind)) return;
+    char why[224];
+    snprintf(why, sizeof(why), "the sound cannot play here (%s)", a->err);
+    if (may_hand_over && !app->no_fallback) {
+        if (kind == OM_VD_AUDIO_ERR_CODEC) {
+            app->mpv_wanted = true;  // libmpv may decode what this FFmpeg cannot
+            fallback_exec(app, why);
+        }
+        const char* allow = getenv("OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK");
+        if (allow && !strcmp(allow, "1")) fallback_exec(app, why);
+    }
+    if (kind == OM_VD_AUDIO_ERR_OUTPUT) app->audio_failed = true;  // not asked again for a later clip
+    fprintf(stderr, PROG ": %s; playing muted\n", why);
+    a->state = OM_VD_AUDIO_MUTED;
+}
+
+// A pass boundary: the video's loop clock wrapped (offset = the old pass's
+// end) and its demuxer went back to the start; the audio's follows. What the
+// ring holds past the old pass's end would sound over the new pass: flushed.
+static void audio_rewind(App* app) {
+    OmVdAudio* a = &app->audio;
+    if (a->state != OM_VD_AUDIO_PIPEWIRE || !a->dec) return;
+    if (a->active && a->ring_ready) {
+        double heard_until = now_mono() + (double)om_vd_aring_pending(&a->ring) / OM_VD_AUDIO_RATE +
+                             om_vd_audio_latency(a);
+        if (heard_until > app->clock_base + app->lclock.offset + OM_VD_AUDIO_TOLERANCE_S) om_vd_aring_flush(&a->ring);
+    }
+    if (!om_vd_audio_decoder_rewind(a)) audio_give_up(app, "the audio could not rewind");
+}
+
+// The decoder goes (an unload, a still): the stream is corked, the audio
+// demuxer closed with it; audio_reload reopens it where the video resumes.
+static void audio_unload(App* app) {
+    if (app->audio.state != OM_VD_AUDIO_PIPEWIRE) return;
+    om_vd_audio_set_active(&app->audio, false);
+    om_vd_audio_decoder_close(&app->audio);
+}
+
+static void audio_reload(App* app, double seek_raw) {
+    OmVdAudio* a = &app->audio;
+    if (a->state != OM_VD_AUDIO_PIPEWIRE || a->dec) return;
+    if (!om_vd_audio_decoder_open(a, app->video_path, seek_raw, NULL)) audio_give_up(app, a->err);
+}
+
+// Keeps the ring ahead of the ear while the video plays, and the stream
+// corked (ring flushed) whenever it does not: paused, occluded, on the
+// battery poster, held on a still or its last frame, or unloaded.
+static void audio_pump(App* app) {
+    OmVdAudio* a = &app->audio;
+    if (a->state != OM_VD_AUDIO_PIPEWIRE) return;
+    bool play = a->dec && app->dec && !app->unloaded && decode_wanted(app) && app->first_frame_shown && !app->quit;
+    if (!play) {
+        om_vd_audio_set_active(a, false);
+        return;
+    }
+    if (app->need_rebase) return;  // the clock is re-anchored with the next frame
+    double first = app->lclock.have_first ? app->lclock.first : app->start_time;
+    if (!om_vd_audio_fill(a, now_mono(), app->clock_base, app->lclock.offset, first, om_vd_audio_latency(a))) {
+        audio_give_up(app, "the audio could not be decoded");
+        return;
+    }
+    om_vd_audio_set_active(a, true);
+}
+
+// While sound plays, the frame timer wakes at least every 100 ms, so the
+// ring (OM_VD_AUDIO_TARGET_S ahead) never runs dry between slow frames.
+static double audio_wake(const App* app, double now, double due) {
+    if (app->audio.state != OM_VD_AUDIO_PIPEWIRE || !app->audio.active) return due;
+    return due - now > 0.1 ? now + 0.1 : due;
+}
+
 static void destroy_video_buffers_ex(App* app, bool keep_latched, bool keep_vpp);
+static void egl_drop_holds(App* app, bool keep_latched);
+static void shm_ring_drop(App* app);
 
 // Rewinds a looping stream to its first packet after draining EOF.
 // When `hard_reopen` is true (a normal seek or packet-cache pass produced zero
 // frames), abandons the packet cache and reopens the container cleanly so a
 // broken seek index or truncated cache never stalls infinite loops.
 static bool loop_rewind(App* app, bool hard_reopen) {
+    audio_rewind(app);
     if (hard_reopen) {
         pc_abandon(app);
         if (app->fmt) avformat_close_input(&app->fmt);
@@ -2181,7 +2497,7 @@ static bool loop_rewind(App* app, bool hard_reopen) {
     // under the exact same numeric VASurfaceIDs. Drop cached wl_buffer
     // wrappers (keeping the currently shown frame latched as an orphan) so the
     // next loop never re-attaches stale dma-bufs from the previous pass.
-    if (app->cache.count > 0) destroy_video_buffers_ex(app, true, true);
+    if (app->cache.count > 0 || app->egl.n_cache > 0) destroy_video_buffers_ex(app, true, true);
     avcodec_flush_buffers(app->dec);
     app->demux_eof = false;
     app->draining = false;
@@ -2501,6 +2817,13 @@ static void destroy_video_buffers_ex(App* app, bool keep_latched, bool keep_vpp)
     }
     memset(&app->cache, 0, sizeof(app->cache));
     app->cache_hw_frames = NULL;
+    // Path C: the images of the old surfaces go (after the GPU is done with
+    // them); the frame on screen stays held for redraws until the next one.
+    if (app->egl.ready) om_vd_egl_cache_clear(&app->egl);
+    if (!keep_vpp) {
+        egl_drop_holds(app, keep_latched);
+        shm_ring_drop(app);
+    }
     bool cur_vpp = false;
     if (keep_vpp && app->vpp_ready) {
         for (int i = 0; i < VPP_RING; i++) cur_vpp |= app->current_buf && app->vpp_buf[i] == app->current_buf;
@@ -2512,6 +2835,37 @@ static void destroy_video_buffers_ex(App* app, bool keep_latched, bool keep_vpp)
 
 static void destroy_video_buffers(App* app, bool keep_latched) {
     destroy_video_buffers_ex(app, keep_latched, false);
+}
+
+static void egl_release(void* frame, void* ud) {
+    AVFrame* f = frame;
+    frame_put((App*)ud, &f);
+}
+
+// Path C's held frames go back to the pool; keep_latched keeps the one on
+// screen (a redraw on reconfigure samples it).
+static void egl_drop_holds(App* app, bool keep_latched) {
+    if (!app->egl.ready) {
+        for (int i = 0; i < app->egl.n_holds; i++) egl_release(app->egl.holds[i].frame, app);
+        app->egl.n_holds = 0;
+        return;
+    }
+    om_vd_egl_reap(&app->egl, !keep_latched, egl_release, app);
+}
+
+// A ring buffer still on some surface becomes an orphan, destroyed at its release.
+static bool shm_keep(struct wl_buffer* b, void* ud) {
+    App* app = ud;
+    bool shown = false;
+    for (Output* o = app->outputs; o; o = o->next) shown |= o->shown == b && o->surface;
+    if (b == app->current_buf) app->current_buf = NULL;
+    if (!shown || app->n_orphans >= MAX_ORPHANS) return false;
+    app->orphans[app->n_orphans++] = b;
+    return true;
+}
+
+static void shm_ring_drop(App* app) {
+    if (om_vd_shm_ring_ready(&app->shm_ring)) om_vd_shm_ring_destroy(&app->shm_ring, shm_keep, app);
 }
 
 // The VideoProc ring goes (its buffer on screen an orphan until replaced).
@@ -2551,17 +2905,229 @@ static int present_buffer(App* app, struct wl_buffer* buf, int bw, int bh, OmVdR
 
 static void start_fade(App* app, int kind, int ms);
 
+// An output's size in buffer pixels (fractional scale first).
+static void output_px(const Output* o, int* w, int* h) {
+    double s = o->frac120 ? o->frac120 / 120.0 : (o->scale > 0 ? o->scale : 1);
+    *w = (int)lround(o->lw * s);
+    *h = (int)lround(o->lh * s);
+}
+
+// The preview's mask in buffer pixels of a box bw pixels wide.
+static void preview_mask_px(const App* app, int bw, float* skew, float* inset) {
+    double s = app->preview_rect.w > 0 ? (double)bw / app->preview_rect.w : 1.0;
+    *skew = (float)(om_vd_clamp_skew(app->preview_skew) * s);
+    *inset = (float)(2.0 * s);
+}
+
+static uint64_t fd_ino(int fd) {
+    struct stat st;
+    return fd >= 0 && fstat(fd, &st) == 0 ? (uint64_t)st.st_ino : 0;
+}
+
+// Path D: the software frame converted into the free slot of the shm ring,
+// sized for the largest output (cover-preserving, never above the video's
+// own size), or for the preview's box and masked to it.
+static int present_shm(App* app, AVFrame* f, OmVdRect content) {
+    double now = now_mono();
+    bool any = false;
+    Output* first = NULL;
+    for (Output* o = app->outputs; o; o = o->next) {
+        if (!can_present(o, now)) continue;
+        any = true;
+        if (!first) first = o;
+    }
+    if (!any) return 0;  // nothing converts for no output
+    int tw = 0, th = 0;
+    OmVdRect crop = content;
+    if (app->preview) {
+        output_px(first, &tw, &th);
+        crop = om_vd_cover_crop((int)content.x, (int)content.y, (int)lround(content.w), (int)lround(content.h), tw, th);
+    } else {
+        int ow = 0, oh = 0;
+        largest_output_px(app, &ow, &oh);
+        om_vd_shm_target((int)lround(content.w), (int)lround(content.h), ow, oh, &tw, &th);
+    }
+    if (tw <= 0 || th <= 0) return 0;
+    OmVdShmRing* r = &app->shm_ring;
+    if (!om_vd_shm_ring_ready(r) || r->w != tw || r->h != th) {
+        shm_ring_drop(app);
+        if (!om_vd_shm_ring_init(r, app->shm, tw, th, app->preview, &buffer_listener, app)) {
+            snprintf(app->diag, sizeof(app->diag), "shm: a %dx%d wl_shm ring could not be made", tw, th);
+            return -1;
+        }
+    }
+    int slot = om_vd_shm_ring_pick(r, app->current_buf);
+    if (slot < 0) return 0;  // both slots are on screen: wait for a release
+    float skew = 0, inset = 0;
+    if (app->preview) preview_mask_px(app, tw, &skew, &inset);
+    if (!om_vd_shm_convert(&app->shm_conv, f, crop, om_vd_shm_ring_pixels(r, slot), r->stride, tw, th, app->preview,
+                           skew, inset)) {
+        const char* fn = av_get_pix_fmt_name((enum AVPixelFormat)f->format);
+        snprintf(app->diag, sizeof(app->diag), "shm: swscale %s %dx%d -> %dx%d failed", fn ? fn : "?", f->width,
+                 f->height, tw, th);
+        return -1;
+    }
+    int n = present_buffer(app, r->buf[slot], tw, th, (OmVdRect){ 0, 0, tw, th });
+    if (n <= 0) return n;
+    om_vd_shm_ring_mark(r, slot, now_mono());
+    frame_put(app, &app->last_frame);
+    app->last_frame = f;  // the converted copy is on screen; snapshots read this one
+    return n;
+}
+
+// A decoded VAAPI surface as two dmabuf planes for EGL. The descriptor's fds
+// stay open until the caller closes it.
+static bool egl_dmabuf_of(App* app, VASurfaceID sid, VADRMPRIMESurfaceDescriptor* d, OmVdEglDmabuf* out) {
+    if (!export_surface(app, sid, d, NULL)) {
+        snprintf(app->diag, sizeof(app->diag), "export: vaExportSurfaceHandle refused decoded surface %u",
+                 (unsigned)sid);
+        return false;
+    }
+    PlaneLayout pl;
+    if (!desc_layout(d, &pl, 0) || pl.n != 2 || (pl.fmt != DRMF_NV12 && pl.fmt != DRMF_P010)) {
+        snprintf(app->diag, sizeof(app->diag), "egl: decoded surface %u is not a two-plane NV12/P010 export",
+                 (unsigned)sid);
+        close_desc(d);
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->fourcc = pl.fmt;
+    out->w = (int)d->width;
+    out->h = (int)d->height;
+    for (int i = 0; i < 2; i++) {
+        out->fd[i] = d->objects[pl.obj[i]].fd;
+        out->offset[i] = pl.offset[i];
+        out->pitch[i] = pl.pitch[i];
+    }
+    out->mod = d->objects[pl.obj[0]].drm_format_modifier;
+    return true;
+}
+
+// The EGL image of a decoded surface, imported once per pool surface. A
+// recreated pool (hw_frames_ctx change) drops the old ones first.
+static OmVdEglImage* egl_image_for(App* app, const AVFrame* f) {
+    VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
+    const void* hw_frames = f->hw_frames_ctx ? (const void*)f->hw_frames_ctx->data : NULL;
+    if (app->egl.n_cache > 0 && hw_frames != app->egl.cache_owner) om_vd_egl_cache_clear(&app->egl);
+    app->egl.cache_owner = hw_frames;
+    OmVdEglImage* im = om_vd_egl_cache_find(&app->egl, sid);
+    if (im && app->verify_ino) {
+        // OMARCHY_AMBIENT_VDIRECT_VERIFY_INO=1: the same VASurfaceID must still
+        // be the same dma-buf, or the cache is stale (re-imported here).
+        VADRMPRIMESurfaceDescriptor d;
+        if (export_surface(app, sid, &d, NULL)) {
+            uint64_t ino = d.num_objects ? fd_ino(d.objects[0].fd) : 0;
+            close_desc(&d);
+            if (ino && ino != im->ino) {
+                fprintf(stderr, PROG ": verify-ino: surface %u changed dma-buf (%" PRIu64 " -> %" PRIu64 ")\n",
+                        (unsigned)sid, im->ino, ino);
+                om_vd_egl_cache_drop(&app->egl, sid);
+                im = NULL;
+            }
+        }
+    }
+    if (im) return im;
+    VADRMPRIMESurfaceDescriptor d;
+    OmVdEglDmabuf db;
+    if (!egl_dmabuf_of(app, sid, &d, &db)) return NULL;
+    uint64_t ino = fd_ino(db.fd[0]);
+    im = om_vd_egl_import(&app->egl, sid, &db, ino, (int)f->colorspace, (int)f->color_range, app->diag,
+                          sizeof(app->diag));
+    close_desc(&d);  // EGL holds its own references
+    return im;
+}
+
+// Draws the image on one output's EGL window and swaps (attach + commit).
+static bool egl_draw_output(App* app, Output* o, const OmVdEglImage* im, const AVFrame* f, OmVdRect content) {
+    int bw = 0, bh = 0;
+    output_px(o, &bw, &bh);
+    if (!om_vd_egl_win_ensure(&app->egl, &o->egl, o->surface, bw, bh)) {
+        snprintf(app->diag, sizeof(app->diag), "egl: no %dx%d window surface", bw, bh);
+        return false;
+    }
+    const int32_t whole[4] = { wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1),
+                               wl_fixed_from_int(-1) };
+    set_viewport(o, whole, o->lw, o->lh);
+    set_opaque(app, o);
+    OmVdEglDraw d = { content, (int)f->colorspace, (int)f->color_range, app->preview, 0, 0 };
+    if (app->preview) preview_mask_px(app, o->egl.w, &d.skew_px, &d.inset_px);
+    if (!om_vd_egl_draw(&app->egl, &o->egl, im, &d)) {
+        snprintf(app->diag, sizeof(app->diag), "egl: draw failed (EGL error 0x%x)",
+                 app->egl.GetError ? (unsigned)app->egl.GetError() : 0u);
+        return false;
+    }
+    request_frame_cb(o);
+    if (!om_vd_egl_swap(&app->egl, &o->egl)) {
+        snprintf(app->diag, sizeof(app->diag), "egl: swap failed (EGL error 0x%x)",
+                 app->egl.GetError ? (unsigned)app->egl.GetError() : 0u);
+        return false;
+    }
+    o->shown = NULL;  // EGL's own buffers
+    o->video_shown = true;
+    o->mapped = true;
+    return true;
+}
+
+// Path C: GLES2 samples the NV12/P010 surface itself; the frame stays held
+// until the GPU has read it (a fence), the newest one for redraws.
+static int present_egl(App* app, AVFrame* f, OmVdRect content) {
+    double now = now_mono();
+    bool any = false;
+    for (Output* o = app->outputs; o; o = o->next) any |= can_present(o, now);
+    if (!any) return 0;
+    OmVdEglImage* im = egl_image_for(app, f);
+    if (!im) return -1;
+    int n = 0;
+    for (Output* o = app->outputs; o; o = o->next) {
+        if (!can_present(o, now)) continue;
+        if (app->fade_kind == FADE_FROM_STILL && !o->sub_surface && o->shown == app->still.buf && app->still.buf)
+            sub_create(app, o, 1.0);
+        if (!egl_draw_output(app, o, im, f, content)) {
+            if (o->frame_cb) wl_callback_destroy(o->frame_cb);
+            o->frame_cb = NULL;
+            if (n == 0) return -1;
+            continue;
+        }
+        n++;
+    }
+    if (n <= 0) return n;
+    om_vd_egl_hold(&app->egl, f, egl_release, app);
+    om_vd_egl_reap(&app->egl, false, egl_release, app);
+    app->current_buf = NULL;
+    app->current_content = content;
+    frame_put(app, &app->last_frame);
+    return n;
+}
+
+// Path C on an output that was (re)configured: the frame on screen again.
+static bool egl_redraw(App* app, Output* o) {
+    AVFrame* f = om_vd_egl_newest(&app->egl);
+    if (!f || !app->egl.ready || !o->surface || app->unloaded || !app->va) return false;
+    OmVdEglImage* im = egl_image_for(app, f);
+    if (!im) return false;
+    OmVdRect content = om_vd_visible_rect(f->width, f->height, f->crop_left, f->crop_top);
+    return egl_draw_output(app, o, im, f, content);
+}
+
 // Shows a decoded frame. Takes the frame when it returns > 0.
 static int present_frame(App* app, AVFrame* f) {
+    OmVdRect content = om_vd_visible_rect(f->width, f->height, f->crop_left, f->crop_top);
+    int n;
+    if (app->path == OM_VD_PATH_SHM) {
+        n = present_shm(app, f, content);
+        if (n <= 0) return n;
+        goto shown;
+    }
     VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
     VAStatus sst = vaSyncSurface(app->va, sid);
     if (sst != VA_STATUS_SUCCESS) {
         snprintf(app->diag, sizeof(app->diag), "sync: decoded surface %u: %s", (unsigned)sid, vaErrorStr(sst));
         return -1;
     }
-    OmVdRect content = om_vd_visible_rect(f->width, f->height, f->crop_left, f->crop_top);
-    int n;
-    if (app->path == OM_VD_PATH_VPP) {
+    if (app->path == OM_VD_PATH_EGL) {
+        n = present_egl(app, f, content);
+        if (n <= 0) return n;
+    } else if (app->path == OM_VD_PATH_VPP) {
         // The free slot used longest ago: a slot the compositor released a
         // moment ago may still be read by its GPU.
         bool cur[VPP_RING];
@@ -2594,6 +3160,22 @@ static int present_frame(App* app, AVFrame* f) {
             destroy_video_buffers_ex(app, true, true);
         app->cache_hw_frames = hw_frames;
         OmVdCacheEntry* e = om_vd_cache_find(&app->cache, sid);
+        if (e && app->verify_ino) {
+            // OMARCHY_AMBIENT_VDIRECT_VERIFY_INO=1: a cached wrapper must still
+            // be the surface's dma-buf (bac04d5's stale-cache class of bug).
+            VADRMPRIMESurfaceDescriptor vd;
+            if (export_surface(app, sid, &vd, NULL)) {
+                uint64_t ino = vd.num_objects ? fd_ino(vd.objects[0].fd) : 0;
+                close_desc(&vd);
+                if (ino && e->ino && ino != e->ino) {
+                    fprintf(stderr, PROG ": verify-ino: surface %u changed dma-buf (%" PRIu64 " -> %" PRIu64 ")\n",
+                            (unsigned)sid, e->ino, ino);
+                    destroy_video_buffers_ex(app, true, true);
+                    app->cache_hw_frames = hw_frames;
+                    e = NULL;
+                }
+            }
+        }
         if (!e) {
             // First sight of this pool surface: export it once, wrap it once.
             VADRMPRIMESurfaceDescriptor d;
@@ -2604,6 +3186,7 @@ static int present_frame(App* app, AVFrame* f) {
             }
             int bw = (int)d.width, bh = (int)d.height;
             om_vd_dmabuf_dims((int)d.width, (int)d.height, content, &bw, &bh);
+            uint64_t ino = d.num_objects ? fd_ino(d.objects[0].fd) : 0;
             struct wl_buffer* buf = desc_to_buffer(app, &d, bw, bh, 0, NULL, NULL);
             if (bw > app->coded_w) app->coded_w = bw;
             if (bh > app->coded_h) app->coded_h = bh;
@@ -2626,6 +3209,7 @@ static int present_frame(App* app, AVFrame* f) {
                 wl_buffer_destroy(buf);
                 return 0;  // every wrapper is on screen: skip this frame
             }
+            e->ino = ino;
         }
         // Buffers are the surfaces' own (coded) size; the viewport crops the picture.
         int bw = app->coded_w > 0 ? app->coded_w : f->width, bh = app->coded_h > 0 ? app->coded_h : f->height;
@@ -2639,6 +3223,7 @@ static int present_frame(App* app, AVFrame* f) {
         // no clone per frame.
         frame_put(app, &app->last_frame);
     }
+shown:
     app->presented++;
     if (!app->first_frame_shown) {
         app->first_frame_shown = true;
@@ -2660,7 +3245,9 @@ static void decoder_unload(App* app) {
     if (!app->dec || app->unloaded) return;
     app->saved_raw = app->last_raw;
     destroy_video_buffers(app, true);  // the last frame stays on screen, held by the compositor
+    egl_drop_holds(app, false);        // Path C's copy is on screen: no surface of the pool stays pinned
     decoder_close(app);
+    audio_unload(app);
     if (app->hw_dev) av_buffer_unref(&app->hw_dev);
     app->va = NULL;
     app->unloaded = true;
@@ -2677,6 +3264,7 @@ static bool decoder_reload(App* app) {
         app->unloaded = true;
         return false;
     }
+    audio_reload(app, app->saved_raw);
     app->need_rebase = true;
     return true;
 }
@@ -2769,6 +3357,7 @@ static void finish_to_still(App* app) {
     // The still is on screen: nothing of the video needs to stay.
     destroy_video_buffers(app, false);
     decoder_close(app);
+    audio_unload(app);
     if (app->hw_dev) av_buffer_unref(&app->hw_dev);
     app->va = NULL;
     app->unloaded = true;
@@ -2854,7 +3443,7 @@ static void resume_from_still(App* app) {
 // ------------------------------------------------------------------ Video clock
 
 static int held_frames(const App* app) {
-    return om_vd_cache_held(&app->cache) + (app->pending ? 1 : 0) + app->retiring.n;
+    return om_vd_cache_held(&app->cache) + (app->pending ? 1 : 0) + app->retiring.n + app->egl.n_holds;
 }
 
 static const char* media_prepare(App* app, const char* path, char* play, size_t play_sz, bool* gif,
@@ -2904,7 +3493,9 @@ static void handle_eof(App* app) {
     else app->quit = true;
 }
 
-static void video_tick(App* app) {
+static const char* setup_path(App* app);
+
+static void video_tick_frames(App* app) {
     if (!app->dec || app->unloaded || !decode_wanted(app) || app->quit) return;
     for (int guard = 0; guard < 256; guard++) {
         if (!app->pending) {
@@ -2973,17 +3564,21 @@ static void video_tick(App* app) {
         }
         double due = app->clock_base + app->pending_pts;
         if (due - now > 0.002) {
-            arm_frame(app, due);
+            arm_frame(app, audio_wake(app, now, due));
             return;
         }
         if (now - due > 0.25) app->clock_base = now - app->pending_pts;  // late: re-anchor, never burst
         int n = present_frame(app, app->pending);
         if (n < 0) {
-            if (!app->first_frame_shown && app->path == OM_VD_PATH_NV12 && app->backend_req == OM_VD_REQ_AUTO &&
-                vpp_init(app, true)) {
-                app->path = OM_VD_PATH_VPP;  // NV12 import refused: BGRX instead
-                hypr_sync_yuv(app);
-                continue;
+            if (!app->first_frame_shown && app->backend_req == OM_VD_REQ_AUTO) {
+                // This rung refused frame 1: the next one down the ladder.
+                fprintf(stderr, PROG ": the %s path failed on frame 1 (%s); trying the next\n",
+                        om_vd_status_path_name(app->path, app->nv12_stock), app->diag[0] ? app->diag : "unknown");
+                app->rungs_failed |= om_vd_rung_bit(app->path, app->nv12_stock);
+                const char* err = setup_path(app);
+                if (!err) continue;
+                fail_or_fallback(app, err);
+                return;
             }
             char why[352];
             snprintf(why, sizeof(why), "the decoded surface could not be shown (%.255s)",
@@ -3013,6 +3608,12 @@ static void video_tick(App* app) {
     }
 }
 
+// The frames that are due, then the sound that goes with them.
+static void video_tick(App* app) {
+    video_tick_frames(app);
+    audio_pump(app);
+}
+
 // Whether the Wayland socket wakes the loop by itself this iteration
 // (om_vd_wl_wake_wanted): in steady playback only the frame timer does, and
 // the socket is read then, before the frame.
@@ -3029,6 +3630,8 @@ static bool wl_wake_wanted(const App* app) {
         for (int i = 0; i < VPP_RING; i++) cur[i] = app->vpp_buf[i] && app->vpp_buf[i] == app->current_buf;
         blocked = om_vd_lru_free_slot(app->vpp_busy, app->vpp_since, cur, VPP_RING) < 0;
     }
+    if (app->path == OM_VD_PATH_SHM && om_vd_shm_ring_ready(&app->shm_ring))
+        blocked = om_vd_shm_ring_pick(&app->shm_ring, app->current_buf) < 0;
     static int eager = -1;  // OMARCHY_AMBIENT_VDIRECT_EAGER_WL: every event wakes the loop, as before
     if (eager < 0) eager = getenv("OMARCHY_AMBIENT_VDIRECT_EAGER_WL") != NULL;
     return eager ||
@@ -3047,6 +3650,8 @@ static void housekeeping(App* app) {
     for (int i = 0; i < VPP_RING; i++)
         if (app->vpp_busy[i] && app->vpp_buf[i] != app->current_buf && now - app->vpp_since[i] > RELEASE_WATCHDOG_S)
             app->vpp_busy[i] = false;
+    om_vd_shm_ring_expire(&app->shm_ring, now, RELEASE_WATCHDOG_S, app->current_buf);
+    if (app->egl.n_holds > 1) om_vd_egl_reap(&app->egl, false, egl_release, app);
     for (Output* o = app->outputs; o; o = o->next)
         if (o->configured && !o->mapped && !o->closed) show_current(app, o);
     if (app->has_charger && (app->on_battery || app->uevent_fd < 0)) refresh_battery(app, now, false);
@@ -3085,6 +3690,13 @@ static double house_next(const App* app, double now) {
     for (int i = 0; i < VPP_RING; i++)
         if (app->vpp_busy[i] && app->vpp_buf[i] != app->current_buf && (blocked || now - app->vpp_since[i] >= 0.25))
             HOUSE_AT(app->vpp_since[i] + RELEASE_WATCHDOG_S + 0.01);
+    for (int i = 0; i < OM_VD_SHM_SLOTS; i++)
+        if (app->shm_ring.busy[i] && app->shm_ring.buf[i] != app->current_buf &&
+            (blocked || now - app->shm_ring.since[i] >= 0.25))
+            HOUSE_AT(app->shm_ring.since[i] + RELEASE_WATCHDOG_S + 0.01);
+    // Path C's older frames wait on their fences: reaped at the next frame,
+    // or here while nothing is decoded.
+    if (app->egl.n_holds > 1 && !decode_wanted(app)) HOUSE_AT(now + 0.25);
     bool any_off = false;
     for (const Output* o = app->outputs; o; o = o->next) {
         if (o->configured && !o->mapped && !o->closed) HOUSE_AT(o->configured_at + 0.35);
@@ -3207,6 +3819,7 @@ static bool snapshot_still(App* app, const char* path, int dw, int dh) {
 // last one VideoProc converted.
 static const AVFrame* shown_frame(App* app) {
     if (app->last_frame) return app->last_frame;
+    if (app->path == OM_VD_PATH_EGL && om_vd_egl_newest(&app->egl)) return om_vd_egl_newest(&app->egl);
     OmVdCacheEntry* e = om_vd_cache_find_buffer(&app->cache, app->current_buf);
     return e && e->frame ? (const AVFrame*)e->frame : NULL;
 }
@@ -3241,7 +3854,9 @@ static bool snapshot(App* app, const char* path) {
     AVFrame* sw = av_frame_alloc();
     if (!sw) return false;
     bool ok = false;
-    if (av_hwframe_transfer_data(sw, shown, 0) >= 0) {
+    // A software frame (Path D) is read as it is.
+    int tr = shown->hw_frames_ctx ? av_hwframe_transfer_data(sw, shown, 0) : av_frame_ref(sw, shown);
+    if (tr >= 0) {
         uint8_t* rgb = malloc((size_t)dw * (size_t)dh * 3);
         int vw = shown->width, vh = shown->height;
         const uint8_t* planes[4] = { sw->data[0], sw->data[1], sw->data[2], sw->data[3] };
@@ -3315,8 +3930,8 @@ static void status_json(App* app, char* out, size_t out_sz) {
              "\"outputs\":%d,\"visible_outputs\":%d,\"frames\":%" PRIu64 ",\"device\":\"%s\","
              "\"in_intro\":%s,\"intro\":\"%s\",\"pc_bytes\":%zu,\"pc_budget\":%zu,\"pc_complete\":%s,"
              "\"retire_slots\":%d,\"extra_surfaces\":%d,\"yuv_matrix\":\"%s\",\"yuv_range\":\"%s\","
-             "\"hdr_output\":%s,\"hdr_yuv_cm\":%s}",
-             om_vd_path_name(app->path), media, app->first_frame_shown || app->still_on_parent ? "true" : "false",
+             "\"hdr_output\":%s,\"hdr_yuv_cm\":%s,\"decoder\":\"%s\",\"preview\":%s,\"audio\":\"%s\"}",
+             om_vd_status_path_name(app->path, app->nv12_stock), media, app->first_frame_shown || app->still_on_parent ? "true" : "false",
              paused ? "true" : "false", app->user_paused ? "true" : "false",
              app->still_paused || (app->battery_paused && app->battery_mode == BAT_POSTER) ? "true" : "false",
              app->occluded ? "true" : "false", app->occluded ? "true" : "false", app->unloaded ? "true" : "false",
@@ -3327,7 +3942,9 @@ static void status_json(App* app, char* out, size_t out_sz) {
              app->in_intro ? "true" : "false", intro, app->pc_bytes, app->pc_budget,
              app->pc_complete ? "true" : "false", om_vd_retire_cap(&app->retiring), app->extra_surfaces,
              app->yuv_matrix[0] ? app->yuv_matrix : "auto", app->yuv_range[0] ? app->yuv_range : "auto",
-             app->hdr_output ? "true" : "false", app->hdr_yuv_cm != 0 ? "true" : "false");
+             app->hdr_output ? "true" : "false", app->hdr_yuv_cm != 0 ? "true" : "false",
+             app->sw_decode ? "software" : "vaapi", app->preview ? "true" : "false",
+             om_vd_audio_state_name(app->audio.state));
 }
 
 // Ends a crossfade in flight, and lets go of a held still, for a load.
@@ -3615,16 +4232,54 @@ static int run_probe(App* app) {
     _exit(lay ? 0 : 1);  // no driver teardown: see app_cleanup
 }
 
+// --check <video>: whether this engine plays the file, without a display or
+// a GPU: the container opens and its video codec has a decoder here
+// (VAAPI's codecs are named by id, no device is opened). One summary line on
+// stdout; 0 when it plays, 1 otherwise (the reason on stderr).
+static int run_check(App* app) {
+    if (path_is_gif(app->video_path) && !gif_native()) {
+        if (access(app->video_path, R_OK) != 0) {
+            fprintf(stderr, PROG ": check: %s: cannot open media\n", app->video_path);
+            return 1;
+        }
+        printf("ok codec=gif decode=software (cached H.264 copy) audio=none\n");
+        return 0;
+    }
+    bool has_audio = false;
+    const char* err = media_open(app, &has_audio);
+    if (err) {
+        fprintf(stderr, PROG ": check: %s: %s\n", app->video_path, err);
+        return 1;
+    }
+    char acodec[32] = "none";
+    bool audio_ok = !has_audio || om_vd_audio_codec_ok(app->fmt, acodec, sizeof(acodec));
+    bool hw = codec_hw_supported(app->codec_id), sw = codec_sw_supported(app->codec_id);
+    printf("ok codec=%s size=%dx%d fps=%.3f decode=%s%s audio=%s%s\n", avcodec_get_name(app->codec_id), app->vid_w,
+           app->vid_h, app->vid_fps, hw && sw ? "vaapi,software" : hw ? "vaapi" : "software", app->pq ? " hdr=pq" : "",
+           acodec, audio_ok ? "" : "(no decoder: libmpv)");
+    fflush(stdout);
+    avformat_close_input(&app->fmt);
+    return 0;
+}
+
 // ------------------------------------------------------------------ Main
 
 static void usage(FILE* f) {
     fprintf(f,
             "Usage: " PROG " [options] <video>\n"
-            "Zero-GL VAAPI video wallpaper (wayland-client + libva + libav only).\n\n"
+            "Video wallpaper, screensaver and carousel preview without libmpv: VAAPI dmabufs (NV12, VideoProc),\n"
+            "EGL loaded on demand, or software decode into wl_shm; sound through PipeWire (loaded on demand).\n\n"
             "  --output <name|all>       Output to cover (default: all)\n"
             "  --layer <background|bottom|top|overlay>\n"
             "  --namespace <ns>          Layer-shell namespace\n"
-            "  --mute                    No audio (a file with audio and no --mute plays in omarchy-ambient-video)\n"
+            "  --mute                    No audio: no audio library is ever loaded (without it, a clip's sound\n"
+            "                            plays through PipeWire, or muted when PipeWire is not there)\n"
+            "  --screensaver             Overlay layer with the keyboard, never paused for occlusion or battery;\n"
+            "                            muted unless OMARCHY_AMBIENT_SETTING_AUDIO=on\n"
+            "  --preview [<skew>]        The selector's live preview: a slanted box on the overlay layer;\n"
+            "                            a left click prints \"click\", stdin EOF exits\n"
+            "  --preview-rect x,y,w,h    The box on the output, in logical pixels\n"
+            "  --preview-skew <N>        Its slant in pixels (also --preview's argument)\n"
             "  --loop | --once           Loop (default) or play once\n"
             "  --keep-open               With --once: hold the last frame\n"
             "  --fps <N>                 Cap the frame rate (an integer divisor of the video's)\n"
@@ -3638,10 +4293,26 @@ static void usage(FILE* f) {
             "  --socket <path>           JSON-lines control socket (status, snapshot, fade-to-still,\n"
             "                            pause, resume, load, quit)\n"
             "  --low-ram                 Fewer spare decode surfaces (automatic with 2.5 GiB of RAM or less)\n"
-            "  --backend <auto|nv12|vpp> Presentation path (env OMARCHY_AMBIENT_VDIRECT_PATH)\n"
+            "  --backend <auto|nv12|vpp|egl|shm>\n"
+            "                            Presentation path (env OMARCHY_AMBIENT_VDIRECT_PATH)\n"
+            "  --hwdec <no|auto|vaapi>   omarchy-ambient-video's option: no = --backend shm, others = auto\n"
             "  --no-fallback             Exit 75 instead of running omarchy-ambient-video\n"
+            "                            (which runs only for PQ, a video or audio codec nothing here decodes,\n"
+            "                            or with OMARCHY_AMBIENT_ALLOW_MPV_FALLBACK=1); a sound that cannot\n"
+            "                            play here then plays muted\n"
+            "  --check <video>           Whether this engine plays the file (no display, no GPU): one line, exit 0/1\n"
             "  --probe <video>           Decode and export one frame headlessly; print JSON\n"
             "  -h, --help\n");
+}
+
+// --hwdec, omarchy-ambient-video's option, as a backend request: software
+// decoding ("no") is Path D; any hardware or automatic choice is the ladder.
+static int om_vd_hwdec_backend(const char* v) {
+    if (!v) return OM_VD_REQ_AUTO;
+    const char* sw[] = { "no", "none", "sw", "software", "false", "0", "off" };
+    for (size_t i = 0; i < sizeof(sw) / sizeof(sw[0]); i++)
+        if (!strcasecmp(v, sw[i])) return OM_VD_REQ_SHM;
+    return OM_VD_REQ_AUTO;
 }
 
 static uint32_t parse_layer(const char* s) {
@@ -3688,53 +4359,71 @@ static void exit_interrupted(App* app) {
 // (hardware VAAPI encode first, ~9 MiB PSS and 0 swap on playback). An
 // intro is a one-shot clip here, whatever the loop after it is. NULL, or
 // why the container that was open could not be opened again.
+// The selector's --preview never starts a transcode (its box must come up
+// at once), but takes a copy the wallpaper already left in the cache: a 4K
+// clip previews from its display-sized H.264 at no cost.
+static const char* adopt_downscaled(App* app, const char* cached) {
+    avformat_close_input(&app->fmt);
+    char prev[PATH_MAX];
+    copy_path(prev, sizeof(prev), app->play_path);
+    snprintf(app->play_path, sizeof(app->play_path), "%s", cached);
+    const char* reopen_err = media_open(app, NULL);
+    if (!reopen_err) {
+        app->downscaled = true;
+        return NULL;
+    }
+    avformat_close_input(&app->fmt);
+    copy_path(app->play_path, sizeof(app->play_path), prev);
+    return media_open(app, NULL) != NULL ? reopen_err : NULL;
+}
+
 static const char* maybe_downscale(App* app) {
     if (getenv("OMARCHY_AMBIENT_VDIRECT_NO_DOWNSCALE")) return NULL;
     bool once = app->once || app->in_intro;
     int ow = 0, oh = 0, tw = 0, th = 0;
     largest_output_px(app, &ow, &oh);
-    bool want = om_vd_should_downscale(app->low_ram, app->allow_4k, once, app->vid_w, app->vid_h, ow, oh, &tw, &th);
+    if (app->preview) {
+        char cached[PATH_MAX], src[PATH_MAX];
+        copy_path(src, sizeof(src), app->play_path[0] ? app->play_path : app->video_path);
+        if (app->allow_4k || !om_vd_downscale_size(app->vid_w, app->vid_h, ow, oh, &tw, &th) ||
+            !om_transcode_downscale_cache_path(src, tw, th, cached, sizeof(cached)) || !om_file_is_ready(cached))
+            return NULL;
+        return adopt_downscaled(app, cached);
+    }
+    if (app->allow_4k || !om_vd_downscale_size(app->vid_w, app->vid_h, ow, oh, &tw, &th)) return NULL;
+    bool sw_only = app->backend_req == OM_VD_BACKEND_SHM || app->hw_failed ||
+                   !codec_hw_supported(app->codec_id) || (!app->hw_dev && !open_hw_device(app));
+    bool want = om_vd_should_downscale(app->low_ram || sw_only, app->allow_4k, once, app->vid_w, app->vid_h, ow, oh, &tw, &th);
     char cached[PATH_MAX];
     // The source: the GIF's transcode when there is one, else the file.
     char src[PATH_MAX];
     copy_path(src, sizeof(src), app->play_path[0] ? app->play_path : app->video_path);
-    if (!want && app->low_ram && !app->allow_4k && once && om_vd_downscale_size(app->vid_w, app->vid_h, ow, oh, &tw, &th) &&
+    if (!want && (app->low_ram || sw_only) && !app->allow_4k && once && om_vd_downscale_size(app->vid_w, app->vid_h, ow, oh, &tw, &th) &&
         om_transcode_downscale_cache_path(src, tw, th, cached, sizeof(cached)) && om_file_is_ready(cached)) {
         want = true;  // already cached for this intro: free 0 ms hit
     }
     if (!want) return NULL;
     // h264_vaapi only where the driver encodes H.264: a decode-only one
-    // would fail it after an ffmpeg fork, before libx264 runs.
-    const char* va_hint = (app->hw_dev || open_hw_device(app)) && va_can_encode_h264(app) ? app->va_node : NULL;
+    // would fail it after an ffmpeg fork, before libx264 runs. On explicit
+    // SHM (NVIDIA-only) or after VAAPI failure, never touch VAAPI/DRM.
+    const char* va_hint = (app->backend_req != OM_VD_BACKEND_SHM && !app->hw_failed && (app->hw_dev || open_hw_device(app)) && va_can_encode_h264(app)) ? app->va_node : NULL;
     bool stopped = false;
     if (om_transcode_prepare_downscale_stop(src, tw, th, va_hint, app->sfd, &stopped, cached, sizeof(cached))) {
-        avformat_close_input(&app->fmt);
-        char prev[PATH_MAX];
-        copy_path(prev, sizeof(prev), app->play_path);
-        snprintf(app->play_path, sizeof(app->play_path), "%s", cached);
-        const char* reopen_err = media_open(app, NULL);
-        if (!reopen_err) {
-            app->downscaled = true;
-        } else {
-            avformat_close_input(&app->fmt);
-            copy_path(app->play_path, sizeof(app->play_path), prev);
-            if (media_open(app, NULL) != NULL) return reopen_err;
-        }
+        return adopt_downscaled(app, cached);
     } else if (stopped) {
         exit_interrupted(app);
     }
     return NULL;
 }
 
-// Decodes frame 1 and makes sure the compositor takes it (NV12 import, or
-// VideoProc when NV12 is refused or the clip's color needs its conversion),
-// then leaves it pending for video_tick. NULL, or why not.
-static const char* prime_first_frame(App* app, bool vpp_ok) {
-    static char why[352];
+// Decodes frame 1 into `pending` (and its colours into the YUV hint, a
+// PQ/HLG transfer into app->pq). NULL, or why not.
+static const char* prime_decode(App* app) {
+    if (app->pending) return NULL;
     AVFrame* f = NULL;
     double raw = 0, dur = 0;
     int r = decode_next(app, &f, &raw, &dur);
-    if (r != 1 && app->slim_pool_used) {
+    if (r != 1 && !app->sw_decode && app->slim_pool_used) {
         fprintf(stderr, PROG ": frame 1 failed with the right-sized pool (%d surfaces: %s); the library's pool\n",
                 app->pool_size, r < 0 ? av_err2str(r) : "no frame");
         app->slim_pool_failed = true;
@@ -3742,55 +4431,11 @@ static const char* prime_first_frame(App* app, bool vpp_ok) {
         const char* err = decoder_open(app, 0);
         r = err ? -1 : decode_next(app, &f, &raw, &dur);
     }
-    if (r != 1) return "VAAPI could not decode the first frame";
-    VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
-    vaSyncSurface(app->va, sid);
+    if (r != 1) return app->sw_decode ? "the first frame could not be decoded" : "VAAPI could not decode the first frame";
+    if (!app->sw_decode) vaSyncSurface(app->va, (VASurfaceID)(uintptr_t)f->data[3]);
     OmVdRect vis = om_vd_visible_rect(f->width, f->height, f->crop_left, f->crop_top);
     app_update_yuv_hint(app, f->colorspace, f->color_range, (int)vis.w, (int)vis.h);
-    enum AVPixelFormat sw_fmt = frame_sw_format(f);
-    if (app->vpp_ready && app->vpp_sw_valid && sw_fmt != AV_PIX_FMT_NONE && app->vpp_sw_fmt != sw_fmt) {
-        // 8-bit NV12 <-> 10-bit P010: rebuild the VideoProc context for the new surface format.
-        vpp_drop_ring(app);
-        if (app->path == OM_VD_PATH_VPP && !vpp_init(app, true)) {
-            frame_put(app, &f);
-            return "VideoProc re-init failed";
-        }
-    }
-    // Without `ambient yuv` overrides, Hyprland samples NV12 as BT.709 narrow
-    // (BT.601 below 720p), so a full-range or BT.2020 clip converts in
-    // VideoProc; with `yuv_overrides` it stays zero-copy NV12/P010.
-    bool bt2020 = f->colorspace == AVCOL_SPC_BT2020_NCL || f->colorspace == AVCOL_SPC_BT2020_CL;
-    if (app->path == OM_VD_PATH_NV12 &&
-        om_vd_prefer_vpp_for_yuv(app->backend_req, f->color_range == AVCOL_RANGE_JPEG, bt2020, vpp_ok,
-                                 app->yuv_overrides) &&
-        vpp_init(app, true))
-        app->path = OM_VD_PATH_VPP;
-    if (app->path == OM_VD_PATH_NV12) {
-        VADRMPRIMESurfaceDescriptor d;
-        struct wl_buffer* buf = NULL;
-        if (export_surface(app, sid, &d, NULL)) {
-            int bw = (int)d.width, bh = (int)d.height;
-            om_vd_dmabuf_dims((int)d.width, (int)d.height, vis, &bw, &bh);
-            buf = desc_to_buffer(app, &d, bw, bh, 0, NULL, NULL);
-            app->coded_w = bw;
-            app->coded_h = bh;
-            close_desc(&d);
-        }
-        if (buf) {
-            om_vd_cache_add(&app->cache, sid, buf);
-        } else if (app->backend_req == OM_VD_REQ_AUTO && vpp_ok && vpp_init(app, true)) {
-            fprintf(stderr, PROG ": %s; converting with VideoProc instead\n", app->diag);
-            app->path = OM_VD_PATH_VPP;
-        } else {
-            snprintf(why, sizeof(why), "the compositor did not import the decoded surface (%.255s)", app->diag);
-            frame_put(app, &f);
-            return why;
-        }
-    }
-    if (app->path == OM_VD_PATH_VPP && !app->vpp_sw_valid && sw_fmt != AV_PIX_FMT_NONE) {
-        app->vpp_sw_fmt = sw_fmt;
-        app->vpp_sw_valid = true;
-    }
+    if (om_vd_is_pq_trc((int)f->color_trc)) app->pq = true;
     app->pending = f;
     app->pending_raw = raw;
     app->pending_dur = dur;
@@ -3799,9 +4444,192 @@ static const char* prime_first_frame(App* app, bool vpp_ok) {
     return NULL;
 }
 
+// What the ladder (om_vd_choose_path2) knows of this machine and clip.
+// Colours come from frame 1 once it is decoded, from the container before.
+static void path_inputs(App* app, OmVdPathIn* in) {
+    memset(in, 0, sizeof(*in));
+    in->req = app->backend_req;
+    bool hw_codec = codec_hw_supported(app->codec_id);
+    if (hw_codec && !app->hw_failed && app->backend_req != OM_VD_REQ_SHM && !app->hw_dev && !open_hw_device(app))
+        app->hw_failed = true;  // no VAAPI device (never NVIDIA's): asked once per clip
+    in->hw_ok = hw_codec && !app->hw_failed && app->backend_req != OM_VD_REQ_SHM && app->hw_dev && app->va;
+    const AVFrame* f = app->pending;
+    int cs = f ? (int)f->colorspace : app->yuv_colorspace;
+    int range = f ? (int)f->color_range : app->yuv_color_range;
+    int h = f ? f->height : app->vid_h;
+    bool full = range == AVCOL_RANGE_JPEG;
+    bool bt2020 = cs == AVCOL_SPC_BT2020_NCL || cs == AVCOL_SPC_BT2020_CL;
+    in->nv12_ext = app->nv12_ext;
+    in->compositor_nv12 =
+        app->dmabuf && (fmt_advertised(app, DRMF_NV12) || (app->nv12_ext && app->yuv_create_immed));
+    in->hdr_out = app->hdr_output;
+    in->hdr_yuv_cm = app->hdr_yuv_cm;
+    in->pq = app->pq;
+    in->preview = app->preview;
+    in->vpp_ok = in->hw_ok && app->dmabuf && fmt_advertised(app, DRMF_XRGB8888) && vpp_supported(app);
+    in->prefer_vpp_for_yuv = om_vd_prefer_vpp_for_yuv(app->backend_req, full, bt2020, in->vpp_ok, app->yuv_overrides);
+    in->stock_color_ok = om_vd_stock_nv12_color_ok(cs, range, h);
+    in->egl_ok = in->hw_ok && !app->egl_failed && !getenv("OMARCHY_AMBIENT_VDIRECT_NO_EGL");
+    in->shm_ok = app->shm != NULL;
+    in->sw_ok = codec_sw_supported(app->codec_id);
+    in->has_audio = app->has_audio;
+    // Sound plays here (vdirect_audio.h) or the clip plays muted: never a
+    // reason to leave the ladder for libmpv any more.
+    in->muted = true;
+}
+
+// Why no rung is left; PQ and a codec nothing here decodes are what
+// omarchy-ambient-video is for (app->mpv_wanted).
+static const char* path_none_reason(App* app, const OmVdPathIn* in, char* why, size_t why_sz) {
+    if (app->backend_req == OM_VD_REQ_AUTO) {
+        if (in->pq) {
+            app->mpv_wanted = true;
+            return "a PQ/HLG (HDR) clip needs ambient.so's NV12 path";
+        }
+        if (!in->hw_ok && !in->sw_ok) {
+            app->mpv_wanted = true;
+            snprintf(why, why_sz, "no decoder for %s here (VAAPI or software)", avcodec_get_name(app->codec_id));
+            return why;
+        }
+        snprintf(why, why_sz, "no presentation path left (%.300s)", app->diag[0] ? app->diag : "none applies");
+        return why;
+    }
+    snprintf(why, why_sz, "the %s backend is unavailable here (%.300s)", om_vd_path_name(app->backend_req),
+             app->diag[0] ? app->diag : "not supported");
+    return why;
+}
+
+// Makes the compositor (or EGL) take frame 1 on path p. False, with
+// app->diag, when this rung cannot show the clip.
+static bool path_prepare(App* app, int p) {
+    AVFrame* f = app->pending;
+    app->diag[0] = '\0';
+    if (!f) return false;
+    switch (p) {
+        case OM_VD_PATH_NV12: {
+            VASurfaceID sid = (VASurfaceID)(uintptr_t)f->data[3];
+            if (om_vd_cache_find(&app->cache, sid)) return true;
+            OmVdRect vis = om_vd_visible_rect(f->width, f->height, f->crop_left, f->crop_top);
+            VADRMPRIMESurfaceDescriptor d;
+            if (!export_surface(app, sid, &d, NULL)) {
+                snprintf(app->diag, sizeof(app->diag), "export: vaExportSurfaceHandle refused decoded surface %u",
+                         (unsigned)sid);
+                return false;
+            }
+            int bw = (int)d.width, bh = (int)d.height;
+            om_vd_dmabuf_dims((int)d.width, (int)d.height, vis, &bw, &bh);
+            uint64_t ino = d.num_objects ? fd_ino(d.objects[0].fd) : 0;
+            // A' on a stock compositor: desc_to_buffer validates the pair
+            // with a create/created round trip before any create_immed.
+            struct wl_buffer* buf = desc_to_buffer(app, &d, bw, bh, 0, NULL, NULL);
+            close_desc(&d);
+            if (!buf) return false;
+            app->coded_w = bw;
+            app->coded_h = bh;
+            app->cache_hw_frames = f->hw_frames_ctx ? (const void*)f->hw_frames_ctx->data : NULL;
+            OmVdCacheEntry* e = om_vd_cache_add(&app->cache, sid, buf);
+            if (e) e->ino = ino;
+            else wl_buffer_destroy(buf);
+            return true;
+        }
+        case OM_VD_PATH_VPP: {
+            enum AVPixelFormat sw = frame_sw_format(f);
+            // 8-bit NV12 <-> 10-bit P010: a VideoProc context for the new surface format.
+            if (app->vpp_ready && app->vpp_sw_valid && sw != AV_PIX_FMT_NONE && app->vpp_sw_fmt != sw)
+                vpp_drop_ring(app);
+            if (!vpp_init(app, true)) {
+                if (!app->diag[0]) snprintf(app->diag, sizeof(app->diag), "VideoProc BGRX surfaces could not be shown");
+                return false;
+            }
+            if (!app->vpp_sw_valid && sw != AV_PIX_FMT_NONE) {
+                app->vpp_sw_fmt = sw;
+                app->vpp_sw_valid = true;
+            }
+            return true;
+        }
+        case OM_VD_PATH_EGL:
+            // libEGL and libwayland-egl are loaded here, never before.
+            if (!om_vd_egl_init(&app->egl, app->dpy, app->va_node, app->preview, app->diag, sizeof(app->diag))) {
+                app->egl_failed = true;
+                return false;
+            }
+            // An import now when a context can be current without a window;
+            // otherwise frame 1's draw is the test (video_tick demotes).
+            if (app->egl.has_surfaceless && !egl_image_for(app, f)) return false;
+            return true;
+        case OM_VD_PATH_SHM:
+            if (!app->shm) snprintf(app->diag, sizeof(app->diag), "shm: the compositor lacks wl_shm");
+            return app->shm != NULL;
+        default: return false;
+    }
+}
+
+// Walks the ladder for the open clip: chooses a rung, opens the decoder it
+// needs (VAAPI with a pool sized for it, or software for Path D), decodes
+// frame 1, chooses again with frame 1's own colours, and makes the rung take
+// it; a rung that cannot is marked failed and the next one tried. Frame 1 is
+// left pending. NULL, or why nothing here can play the clip.
+static const char* setup_path(App* app) {
+    static char why[400];
+    for (int guard = 0; guard < 16; guard++) {
+        OmVdPathIn in;
+        path_inputs(app, &in);
+        bool stock = false;
+        int p = om_vd_choose_path2(&in, app->rungs_failed, &stock);
+        if (p == OM_VD_PATH_NONE) return path_none_reason(app, &in, why, sizeof(why));
+        bool want_sw = p == OM_VD_PATH_SHM;
+        if (!app->dec || app->sw_decode != want_sw || (app->pool_for_vpp && p != OM_VD_PATH_VPP)) {
+            destroy_video_buffers_ex(app, true, p == OM_VD_PATH_VPP);
+            if (app->dec) decoder_close(app);
+            if (want_sw && app->hw_dev) {
+                // Every VAAPI rung failed: the device goes, software from here.
+                av_buffer_unref(&app->hw_dev);
+                app->va = NULL;
+                app->hw_failed = true;
+            }
+            app->sw_decode = want_sw;
+            app->path = p;  // get_format sizes the pool for it
+            app->nv12_stock = stock;
+            const char* err = decoder_open(app, 0);
+            if (!err) err = prime_decode(app);
+            if (err) {
+                snprintf(app->diag, sizeof(app->diag), "%s", err);
+                if (want_sw) app->rungs_failed |= OM_VD_RUNG_SHM;
+                else app->hw_failed = true;  // VAAPI cannot decode this clip: software, if anything
+                decoder_close(app);
+            }
+            continue;  // chosen again with frame 1's colours
+        }
+        if (!app->pending) {
+            const char* err = prime_decode(app);
+            if (err) {
+                snprintf(app->diag, sizeof(app->diag), "%s", err);
+                if (want_sw) app->rungs_failed |= OM_VD_RUNG_SHM;
+                else app->hw_failed = true;
+                decoder_close(app);
+            }
+            continue;
+        }
+        if (p != app->path || stock != app->nv12_stock) destroy_video_buffers_ex(app, true, p == OM_VD_PATH_VPP);
+        app->path = p;
+        app->nv12_stock = stock;
+        if (!path_prepare(app, p)) {
+            fprintf(stderr, PROG ": the %s path is unavailable (%s)%s\n", om_vd_status_path_name(p, stock),
+                    app->diag[0] ? app->diag : "unknown", app->backend_req == OM_VD_REQ_AUTO ? "; trying the next" : "");
+            app->rungs_failed |= om_vd_rung_bit(p, stock);
+            continue;
+        }
+        if (p != OM_VD_PATH_VPP && app->vpp_ready) vpp_drop_ring(app);
+        hypr_sync_yuv(app);
+        return NULL;
+    }
+    return "the presentation path did not settle";
+}
+
 // A clip about to replace the one playing, checked without touching it: a
 // GIF gets (or finds) its cached H.264 copy (play; "" otherwise), and the
-// container must hold a video stream VAAPI decodes here, silent or muted.
+// container must hold a video stream decoded here (its sound plays here
+// too, or the clip plays muted: media_swap).
 // keep: where the container goes when it is good, opened and probed, for
 // media_swap to take instead of opening the file again (closed otherwise).
 static const char* media_prepare(App* app, const char* path, char* play, size_t play_sz, bool* gif,
@@ -3809,7 +4637,7 @@ static const char* media_prepare(App* app, const char* path, char* play, size_t 
     if (keep) *keep = NULL;
     play[0] = '\0';
     *gif = path_is_gif(path);
-    if (*gif) {
+    if (*gif && !gif_native()) {
         bool stopped = false;
         if (!om_transcode_prepare_gif_interruptible(path, app->sfd, &stopped, play, play_sz)) {
             if (stopped) exit_interrupted(app);
@@ -3831,9 +4659,8 @@ static const char* media_prepare(App* app, const char* path, char* play, size_t 
     }
     int vs = err ? -1 : av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (!err && vs < 0) err = "no video stream";
-    if (!err && !codec_supported(fmt->streams[vs]->codecpar->codec_id)) err = "codec without a VAAPI path here";
-    if (!err && !app->muted && av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) >= 0)
-        err = "the video has sound and --mute was not given";
+    if (!err && !codec_supported(fmt->streams[vs]->codecpar->codec_id))
+        err = "codec without a decoder here (VAAPI or software)";
     if (!err && keep) *keep = fmt;
     else avformat_close_input(&fmt);
     return err;
@@ -3854,6 +4681,7 @@ static const char* media_swap(App* app, const char* path, const char* play, bool
     destroy_video_buffers_ex(app, true, app->vpp_ready);
     for (Output* o = app->outputs; o; o = o->next) o->video_shown = false;  // frame 1 is damaged in full
     decoder_close(app);
+    audio_unload(app);
     app->fmt = prepared;
     arm_frame(app, 0);
     malloc_trim(0);
@@ -3870,16 +4698,13 @@ static const char* media_swap(App* app, const char* path, const char* play, bool
     app->frame_index = 0;
     app->last_raw = app->last_pts = 0;
     om_vd_loop_init(&app->lclock);
-    const char* err = media_open(app, NULL);
+    app->rungs_failed = 0;
+    app->hw_failed = false;
+    app->pq = false;
+    bool has_audio = false;
+    const char* err = media_open(app, &has_audio);
+    app->has_audio = has_audio;
     if (!err) err = maybe_downscale(app);
-    if (!err && !app->hw_dev && !open_hw_device(app)) err = "no usable VAAPI render node";
-    bool nv12_dmabuf_ok = fmt_advertised(app, DRMF_NV12) || (app->nv12_ext && app->yuv_create_immed);
-    bool vpp_ok = fmt_advertised(app, DRMF_XRGB8888) && vpp_supported(app);
-    if (!err) {
-        int next_path = om_vd_choose_path(app->backend_req, app->nv12_ext, nv12_dmabuf_ok, vpp_ok);
-        if (next_path == OM_VD_PATH_NONE) err = "no presentation path available";
-        else app->path = next_path;
-    }
     if (!err && app->vpp_ready) {
         int ow = 0, oh = 0, tw = 0, th = 0;
         largest_output_px(app, &ow, &oh);
@@ -3889,13 +4714,9 @@ static const char* media_swap(App* app, const char* path, const char* play, bool
         bool depth_changed = old_depth > 0 && new_depth > 0 && old_depth != new_depth;
         if (tw != app->vpp_w || th != app->vpp_h || depth_changed) vpp_drop_ring(app);
     }
-    if (!err) err = decoder_open(app, 0);
+    if (!err) err = setup_path(app);
     if (err) return err;
-    if (app->path == OM_VD_PATH_VPP && !vpp_init(app, true)) return "VideoProc re-init failed";
-    err = prime_first_frame(app, vpp_ok);
-    if (err) return err;
-    if (app->path != OM_VD_PATH_VPP && app->vpp_ready) vpp_drop_ring(app);
-    hypr_sync_yuv(app);
+    audio_open_clip(app, 0, false);  // surfaces exist: a sound that cannot play here is muted
     app->divisor = om_vd_frame_divisor(app->vid_fps, fps_cap(app));
     app->tick_wanted = true;
     return NULL;
@@ -3934,7 +4755,8 @@ int main(int argc, char** argv) {
     int fps = 0;
     if (parse_int(env_or("OMARCHY_AMBIENT_SETTING_FPS", ""), &fps) && fps > 0) app->user_fps = fps;
 
-    bool probe = false;
+    bool probe = false, check = false, backend_set = false;
+    int hwdec_req = -1;        // --hwdec, unless --backend says otherwise
     const char* defer = NULL;  // an option only omarchy-ambient-video has
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
@@ -3946,6 +4768,7 @@ int main(int argc, char** argv) {
             snprintf(app->output_filter, sizeof(app->output_filter), "%s", argv[++i]);
         } else if (!strcmp(a, "--layer") && has) {
             app->layer = parse_layer(argv[++i]);
+            app->layer_set = true;
         } else if (!strcmp(a, "--namespace") && has) {
             snprintf(app->ns, sizeof(app->ns), "%s", argv[++i]);
         } else if (!strcmp(a, "--mute")) {
@@ -3988,20 +4811,46 @@ int main(int argc, char** argv) {
         } else if (!strcmp(a, "--backend") && has) {
             int b = om_vd_parse_backend(argv[++i]);
             if (b < 0) {
-                fprintf(stderr, PROG ": invalid --backend %s (auto, nv12 or vpp)\n", argv[i]);
+                fprintf(stderr, PROG ": invalid --backend %s (auto, nv12, vpp, egl or shm)\n", argv[i]);
                 return 2;
             }
             app->backend_req = b;
+            backend_set = true;
+        } else if (!strcmp(a, "--hwdec") && has) {
+            hwdec_req = om_vd_hwdec_backend(argv[++i]);
+        } else if (!strcmp(a, "--screensaver")) {
+            app->screensaver = true;
+        } else if (!strcmp(a, "--check")) {
+            check = true;
+            if (has && argv[i + 1][0] != '-' && !app->video_path[0]) {
+                snprintf(app->video_path, sizeof(app->video_path), "%s", argv[++i]);
+                app->video_arg = i;
+            }
         } else if (!strcmp(a, "--allow-4k")) {
             app->allow_4k = true;
-        } else if (!strcmp(a, "--preview") || !strcmp(a, "--screensaver") || !strcmp(a, "--check") ||
-                   !strcmp(a, "--prepare-gif") || !strcmp(a, "--extract-poster")) {
-            defer = a;
-            if (!strcmp(a, "--preview") && has) {
-                int sk;
-                if (parse_int(argv[i + 1], &sk)) i++;
+        } else if (!strcmp(a, "--preview")) {
+            app->preview = true;
+            int sk;
+            if (has && parse_int(argv[i + 1], &sk)) {
+                app->preview_skew = om_vd_clamp_skew(sk);
+                i++;
             }
-        } else if ((!strcmp(a, "--preview-rect") || !strcmp(a, "--poster") || !strcmp(a, "--hwdec")) && has) {
+        } else if (!strcmp(a, "--preview-skew") && has) {
+            int sk;
+            if (!parse_int(argv[++i], &sk)) {
+                fprintf(stderr, PROG ": invalid --preview-skew %s\n", argv[i]);
+                return 2;
+            }
+            app->preview_skew = om_vd_clamp_skew(sk);
+        } else if (!strcmp(a, "--preview-rect") && has) {
+            if (!om_vd_parse_rect(argv[++i], &app->preview_rect)) {
+                fprintf(stderr, PROG ": invalid --preview-rect %s (x,y,w,h)\n", argv[i]);
+                return 2;
+            }
+            app->has_preview_rect = true;
+        } else if (!strcmp(a, "--prepare-gif") || !strcmp(a, "--extract-poster")) {
+            defer = a;
+        } else if (!strcmp(a, "--poster") && has) {
             defer = a;
             i++;
         } else if (a[0] == '-' && a[1]) {
@@ -4019,7 +4868,30 @@ int main(int argc, char** argv) {
     if (defer) {
         char why[96];
         snprintf(why, sizeof(why), "%s is omarchy-ambient-video's", defer);
+        app->mpv_wanted = true;  // a tool mode of the other engine, not a playback failure
         fallback_exec(app, why);
+    }
+    if (hwdec_req >= 0 && !backend_set) app->backend_req = hwdec_req;
+    const char* vi = getenv("OMARCHY_AMBIENT_VDIRECT_VERIFY_INO");
+    app->verify_ino = vi && !strcmp(vi, "1");
+    if (app->screensaver && !app->preview) {
+        // Over everything (overlay, the keyboard to itself), on AC or battery
+        // alike, never paused for occlusion (no Hyprland caps), and silent
+        // unless the source asks for sound (OMARCHY_AMBIENT_SETTING_AUDIO=on).
+        if (!app->layer_set) app->layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+        app->battery_mode = BAT_FULL;
+        if (!om_vd_audio_setting_on(getenv("OMARCHY_AMBIENT_SETTING_AUDIO"))) app->muted = true;
+    }
+    if (app->preview) {
+        // The carousel's box: silent, looping, over everything, on AC or
+        // battery alike (fps_cap: 30, 20 on battery), at the file's own size.
+        app->muted = true;
+        app->loop = true;
+        app->once = false;
+        app->keep_open = false;
+        app->to_still[0] = app->from_still[0] = '\0';
+        app->battery_mode = BAT_FULL;
+        if (!app->layer_set) app->layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
     }
     if (!app->video_path[0]) {
         usage(stderr);
@@ -4039,6 +4911,7 @@ int main(int argc, char** argv) {
         app->pc_budget = (size_t)pc_mib * 1024u * 1024u;
     av_log_set_level(getenv("OMARCHY_AMBIENT_VDIRECT_DEBUG") ? AV_LOG_VERBOSE : AV_LOG_FATAL);
 
+    if (check) return run_check(app);
     if (probe) return run_probe(app);
 
     // --intro: the intro plays first, as a one-shot clip, and the video is
@@ -4061,10 +4934,14 @@ int main(int argc, char** argv) {
     bool has_audio = false;
     const char* err = NULL;
     app->is_gif = path_is_gif(app->video_path);
-    if (!app->is_gif) {
+    bool gif_transcode = app->is_gif && !gif_native();
+    if (!gif_transcode) {
         err = media_open(app, &has_audio);
-        if (err) fallback_exec(app, err);
-        if (has_audio && !app->muted) fallback_exec(app, "the video has sound and --mute was not given");
+        if (err) {
+            app->mpv_wanted = true;  // a container or codec the slim FFmpeg lacks
+            fallback_exec(app, err);
+        }
+        app->has_audio = has_audio;
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -4077,6 +4954,10 @@ int main(int argc, char** argv) {
     // Also the stop signal of the transcodes below: SIGTERM during a cold 4K
     // or GIF transcode kills ffmpeg at once.
     app->sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+    // Sound plays here (PipeWire, dlopened now and only now); a muted or
+    // silent clip touches no audio library at all. After the mask above:
+    // PipeWire's threads inherit it, so SIGTERM still reaches signalfd.
+    audio_open_clip(app, 0, true);
 
     app->dpy = wl_display_connect(NULL);
     if (!app->dpy) {
@@ -4086,50 +4967,39 @@ int main(int argc, char** argv) {
     wl_registry_add_listener(app->reg, &reg_listener, app);
     wl_display_roundtrip(app->dpy);
     wl_display_roundtrip(app->dpy);  // dmabuf formats, output names and modes
-    if (!app->comp || !app->layer_shell || !app->viewporter || !app->dmabuf) {
-        fallback_exec(app, "the compositor lacks layer-shell, viewporter or linux-dmabuf");
+    if (!app->comp || !app->layer_shell || !app->viewporter || (!app->dmabuf && !app->shm)) {
+        fallback_exec(app, "the compositor lacks layer-shell, viewporter, or both linux-dmabuf and wl_shm");
     }
 
-    hypr_paths(app);
-    hypr_query_caps(app);
-    // A GIF plays from the same cached H.264 copy omarchy-ambient-video makes
-    // (shared cache key): zero GL, no libmpv.
-    if (app->is_gif) {
+    // The preview is the selector's and the screensaver covers everything:
+    // neither takes Hyprland's caps, overrides or occlusion.
+    if (!app->preview && !app->screensaver) {
+        hypr_paths(app);
+        hypr_query_caps(app);
+    }
+    // Without the GIF demuxer and decoder, a GIF plays from the same cached
+    // H.264 copy omarchy-ambient-video makes (shared cache key).
+    if (gif_transcode) {
         char cached[PATH_MAX];
         bool stopped = false;
         if (!om_transcode_prepare_gif_interruptible(app->video_path, app->sfd, &stopped, cached, sizeof(cached))) {
             if (stopped) exit_interrupted(app);
+            app->mpv_wanted = true;
             fallback_exec(app, "the GIF could not be transcoded");
         }
         snprintf(app->play_path, sizeof(app->play_path), "%s", cached);
         err = media_open(app, NULL);
         if (err) {
             app->play_path[0] = '\0';  // the other engine starts from the GIF itself
+            app->mpv_wanted = true;
             fallback_exec(app, err);
         }
     }
-    err = maybe_downscale(app);
+    err = maybe_downscale(app);  // the preview only reuses a cached copy
     if (err) fallback_exec(app, err);
-    err = decoder_open(app, 0);
-    if (err) {
-        fallback_exec(app, err);
-    }
-    bool nv12_dmabuf_ok = fmt_advertised(app, DRMF_NV12) || (app->nv12_ext && app->yuv_create_immed);
-    bool vpp_ok = fmt_advertised(app, DRMF_XRGB8888) && vpp_supported(app);
-    app->path = om_vd_choose_path(app->backend_req, app->nv12_ext, nv12_dmabuf_ok, vpp_ok);
-    if (app->path == OM_VD_PATH_NONE) {
-        fallback_exec(app, app->backend_req == OM_VD_REQ_NV12 ? "the compositor lists no NV12 dmabuf format"
-                           : app->backend_req == OM_VD_REQ_VPP ? "VAAPI VideoProc to BGRX is unavailable"
-                           : "neither NV12 sampling (nv12_ext) nor VAAPI VideoProc is available");
-    }
-    if (app->path == OM_VD_PATH_VPP && !vpp_init(app, true)) {
-        char why[352];
-        snprintf(why, sizeof(why), "VideoProc BGRX surfaces could not be shown (%.255s)",
-                 app->diag[0] ? app->diag : "no surfaces");
-        fallback_exec(app, why);
-    }
-    // Decode and import frame 1 now: a refusal still hands over cleanly.
-    err = prime_first_frame(app, vpp_ok);
+    // The ladder: decode and present frame 1 now, so a refusal moves down a
+    // rung (or exits) before any surface exists.
+    err = setup_path(app);
     if (err) fallback_exec(app, err);
     app->divisor = om_vd_frame_divisor(app->vid_fps, fps_cap(app));
     if (app->from_still[0] && access(app->from_still, R_OK) == 0 && still_load(app, app->from_still))
@@ -4164,7 +5034,9 @@ int main(int argc, char** argv) {
     int fd_wl = wl_display_get_fd(app->dpy);
     app->tick_wanted = true;
     house_schedule(app);
-    enum { PF_WL, PF_FRAME, PF_HOUSE, PF_FADE, PF_SIG, PF_IPC, PF_HYPR, PF_UEVENT, PF_FIXED };
+    enum { PF_WL, PF_FRAME, PF_HOUSE, PF_FADE, PF_SIG, PF_IPC, PF_HYPR, PF_UEVENT, PF_STDIN, PF_FIXED };
+    // The preview lives as long as the selector holds its stdin open.
+    int fd_stdin = app->preview ? STDIN_FILENO : -1;
     while (!app->quit) {
         while (wl_display_prepare_read(app->dpy) != 0) wl_display_dispatch_pending(app->dpy);
         // The one flush of the iteration: everything video_tick, the fades
@@ -4177,8 +5049,8 @@ int main(int argc, char** argv) {
         // Only descriptors that exist are polled; slot[] maps them back.
         struct pollfd pfd[PF_FIXED + MAX_IPC_CLIENTS];
         int slot[PF_FIXED + MAX_IPC_CLIENTS];
-        int fds[PF_FIXED] = { fd_wl, app->tfd_frame, app->tfd_house, app->tfd_fade, app->sfd, app->ipc_fd, app->hypr_fd,
-                              app->uevent_fd };
+        int fds[PF_FIXED] = { fd_wl,         app->tfd_frame, app->tfd_house,  app->tfd_fade, app->sfd,
+                              app->ipc_fd,   app->hypr_fd,   app->uevent_fd, fd_stdin };
         // Steady playback sleeps through buffer releases (one wakeup per
         // frame, not two): the socket is still polled for a hang-up, and read
         // below whenever anything else wakes the loop.
@@ -4244,6 +5116,11 @@ int main(int argc, char** argv) {
             app->house_wanted = true;
         }
         if (rev[PF_UEVENT] & POLLIN) uevent_drain(app);
+        if (rev[PF_STDIN] & (POLLIN | POLLHUP | POLLERR)) {
+            char sink[256];
+            ssize_t r = read(STDIN_FILENO, sink, sizeof(sink));
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) app->quit = true;
+        }
         if (rev[PF_IPC] & POLLIN) ipc_accept(app);
         if (rev[PF_HYPR] & (POLLIN | POLLHUP | POLLERR)) hypr_drain(app);
         for (int i = 0; i < MAX_IPC_CLIENTS; i++) {
