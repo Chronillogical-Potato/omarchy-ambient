@@ -113,10 +113,10 @@ $(LAYER): $(SOURCES) $(call protocol_headers,$(LAYER_XML))
 $(DISMISS): $(DISMISS_SOURCES) $(call protocol_headers,$(DISMISS_XML))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(DISMISS_SOURCES) $(LDLIBS)
 
-$(SVG): $(SVG_SOURCES) svg/theme.h svg/layers.h video/drm_dpms.h $(call protocol_headers,$(SVG_XML))
+$(SVG): $(SVG_SOURCES) svg/theme.h svg/layers.h svg/fps_hud.h video/drm_dpms.h $(call protocol_headers,$(SVG_XML))
 	$(CC) $(CFLAGS) -Wextra -Ivideo $(shell pkg-config --cflags $(SVG_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(SVG_SOURCES) $(shell pkg-config --libs $(SVG_DEPS)) -lm
 
-$(GL): $(GL_SOURCES) svg/theme.h video/drm_dpms.h $(call protocol_headers,$(GL_XML))
+$(GL): $(GL_SOURCES) svg/theme.h svg/fps_hud.h video/drm_dpms.h $(call protocol_headers,$(GL_XML))
 	$(CC) $(CFLAGS) -Wextra -Isvg -Ivideo $(shell pkg-config --cflags $(GL_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(GL_SOURCES) $(shell pkg-config --libs $(GL_DEPS)) -lm
 
 ifeq ($(HAVE_VIDEO),yes)

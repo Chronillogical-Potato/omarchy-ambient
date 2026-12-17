@@ -691,6 +691,7 @@ Item {
     if (root.backgroundsMode) {
       pickingForRead.running = true
       fpsCounterRead.running = true
+      energySaverRead.running = true
       readPathProc.running = true
       currentTabProc.running = true
     }
@@ -927,6 +928,7 @@ Item {
   readonly property string fpsLabel: fpsLimit !== autoFps ? fpsLimit + " fps"
     : "auto" + (learnedFps > 0 ? " (" + learnedFps + " fps)" : "")
   property bool fpsCounter: false
+  property bool energySaver: true
   // ASCII, HTML, GL and parallax scenes take the same resolution and frame
   // rate limit: the others draw at a lower scale where ASCII ones draw a
   // coarser grid.
@@ -934,6 +936,10 @@ Item {
   function toggleFpsCounter() {
     root.fpsCounter=!root.fpsCounter
     Quickshell.execDetached([root.scriptPath("bin/select"),"--fps-counter"])
+  }
+  function toggleEnergySaver() {
+    root.energySaver=!root.energySaver
+    Quickshell.execDetached([root.scriptPath("bin/select"),"--energy-saver"])
   }
   function stepResolution(delta) {
     const item=root.currentItems[root.selectedIndex]
@@ -1208,6 +1214,14 @@ Item {
   }
 
   Process {
+    id: energySaverRead
+    command: [root.scriptPath("bin/select"),"--energy-saver-get"]
+    stdout: StdioCollector {
+      onStreamFinished: root.energySaver=this.text.trim()!=="0"
+    }
+  }
+
+  Process {
     id: resolutionRead
     stdout: StdioCollector {
       onStreamFinished: {
@@ -1355,6 +1369,7 @@ Item {
     if (!root.backgroundsMode) return false
     if (key >= Qt.Key_1 && key <= Qt.Key_9) { root.switchCategory(key - Qt.Key_1); return true }
     if (key === Qt.Key_F) { root.toggleFpsCounter(); return true }
+    if (key === Qt.Key_E) { root.toggleEnergySaver(); return true }
     if (root.amigaActive() && key === Qt.Key_L) { root.toggleAmigaLoop(); return true }
     if (root.amigaActive() && key === Qt.Key_M) { root.toggleAmigaMute(); return true }
     if (key === Qt.Key_Plus || key === Qt.Key_Equal || key === Qt.Key_Asterisk) {
@@ -1383,7 +1398,10 @@ Item {
       list.push({ text: (!tiles && !many ? "↑ ↓" : "shift ↑ ↓") + " resolution " + root.resolutionLabel, color: fg })
       list.push({ text: "+ − limit " + root.fpsLabel + " · shift ×2", color: fg })
     }
-    if (root.backgroundsMode) list.push({ text: "F fps " + (root.fpsCounter ? "on" : "off"), color: root.fpsCounter ? on : off })
+    if (root.backgroundsMode) {
+      list.push({ text: "F fps " + (root.fpsCounter ? "on" : "off"), color: root.fpsCounter ? on : off })
+      list.push({ text: "E energy " + (root.energySaver ? "on" : "off"), color: root.energySaver ? on : off })
+    }
     if (root.amigaActive()) {
       list.push({ text: "L loop " + (root.amigaLoop ? "on" : "off"), color: root.amigaLoop ? on : off })
       list.push({ text: "M mute " + (root.amigaMute ? "on" : "off"), color: root.amigaMute ? off : on })
@@ -1556,10 +1574,10 @@ Item {
           Rectangle {
             anchors.fill: parent
             radius: height / 2
-            opacity: root.morph
-            color: Util.alpha(tab.active ? root.selectedBorder : root.dimColor, tab.active ? 0.22 : 0.6)
+            opacity: Math.max(tab.active ? 0.92 : 0.72, root.morph)
+            color: Util.alpha(tab.active ? root.selectedBorder : root.dimColor, tab.active ? 0.24 : 0.78)
             border.width: 1
-            border.color: tab.active ? root.selectedBorder : Util.alpha(root.foreground, 0.12)
+            border.color: tab.active ? root.selectedBorder : Util.alpha(root.foreground, 0.16)
           }
           Row {
             anchors.centerIn: parent
@@ -1729,22 +1747,31 @@ Item {
               }
             }
 
-            // The tile's name, under it in the grid.
-            Text {
-              visible: card.m > 0
+            // The tile's name, in a dark pill under it so underlying window text never bleeds through.
+            Rectangle {
+              visible: card.m > 0 && !!card.itemData && tileName.text !== ""
               opacity: card.m
-              y: parent.height + 5
-              width: parent.width
-              textFormat: Text.PlainText
-              text: card.itemData ? (card.applied ? "● " : "") + card.itemData.name : ""
-              color: card.selected || card.applied ? root.selectedBorder : root.foreground
-              style: Text.Outline
-              styleColor: Util.alpha(root.dimColor, 0.7)
-              font.family: Style.fontFamily
-              font.pixelSize: Style.font.body
-              font.weight: card.selected ? Font.DemiBold : Font.Normal
-              horizontalAlignment: Text.AlignHCenter
-              elide: Text.ElideRight
+              y: parent.height + 4
+              anchors.horizontalCenter: parent.horizontalCenter
+              width: Math.min(parent.width, tileName.implicitWidth + 18)
+              height: 22
+              radius: 11
+              color: Util.alpha(root.dimColor, card.selected ? 0.92 : 0.82)
+              border.width: 1
+              border.color: card.selected ? Util.alpha(root.selectedBorder, 0.85) : Util.alpha(root.foreground, 0.16)
+              Text {
+                id: tileName
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, parent.width - 14)
+                textFormat: Text.PlainText
+                text: card.itemData ? (card.applied ? "● " : "") + card.itemData.name : ""
+                color: card.selected || card.applied ? root.selectedBorder : root.foreground
+                font.family: Style.fontFamily
+                font.pixelSize: Style.font.body
+                font.weight: card.selected ? Font.DemiBold : Font.Normal
+                horizontalAlignment: Text.AlignHCenter
+                elide: Text.ElideRight
+              }
             }
 
             MouseArea {
@@ -1993,24 +2020,31 @@ Item {
 
       // ---- selected item name, under the hero: the live preview window
       // covers the slice once it draws, so a name inside it would vanish.
-      Text {
-        visible: root.showLabels && opacity > 0
+      Rectangle {
+        visible: root.showLabels && opacity > 0 && heroLabel.text !== ""
         opacity: (1 - root.morph) * root.bandOpen
-        x: root.heroRect.x + 20
-        y: root.carouselTop + root.expandedHeight
-        width: root.expandedWidth - 40
-        height: root.labelH
-        textFormat: Text.PlainText
-        text: root.visibleCount === 0 ? "" : root.selectedItem ? root.selectedItem.name : ""
-        color: root.foreground
-        style: Text.Outline
-        styleColor: Util.alpha(root.dimColor, 0.7)
-        font.family: Style.fontFamily
-        font.pixelSize: Style.font.heading
-        font.weight: Font.DemiBold
-        horizontalAlignment: Text.AlignHCenter
-        verticalAlignment: Text.AlignVCenter
-        elide: Text.ElideRight
+        x: Math.round(root.heroRect.x + (root.expandedWidth - width) / 2)
+        y: root.carouselTop + root.expandedHeight + 4
+        width: Math.min(root.expandedWidth - 40, heroLabel.implicitWidth + 24)
+        height: 26
+        radius: 13
+        color: Util.alpha(root.dimColor, 0.86)
+        border.width: 1
+        border.color: Util.alpha(root.foreground, 0.16)
+        Text {
+          id: heroLabel
+          anchors.centerIn: parent
+          width: Math.min(implicitWidth, parent.width - 18)
+          textFormat: Text.PlainText
+          text: root.visibleCount === 0 ? "" : root.selectedItem ? root.selectedItem.name : ""
+          color: root.foreground
+          font.family: Style.fontFamily
+          font.pixelSize: Style.font.heading
+          font.weight: Font.DemiBold
+          horizontalAlignment: Text.AlignHCenter
+          verticalAlignment: Text.AlignVCenter
+          elide: Text.ElideRight
+        }
       }
 
       // ---- nothing to show

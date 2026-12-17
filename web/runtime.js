@@ -187,16 +187,17 @@
       if (!on) { this.node?.remove(); this.node = null; return }
       if (!this.node) {
         this.node = document.createElement('div')
-        this.node.style.cssText = 'position:fixed;left:12px;top:10px;z-index:2147483647;pointer-events:none;' +
-          'font:12px/1.4 monospace;padding:2px 6px;border-radius:4px;' +
-          `color:${config.theme.foreground || '#fff'};background:${config.theme.background || '#000'}c0`
+        this.node.style.cssText = 'position:fixed;left:12px;bottom:10px;z-index:2147483647;pointer-events:none;' +
+          'font:bold 12px/1.4 monospace;padding:3px 8px;border-radius:4px;' +
+          'color:#eeeeee;background:rgba(8,10,14,0.82);border:1px solid rgba(255,255,255,0.18)'
         ;(document.body || document.documentElement).appendChild(this.node)
       }
       this.update()
     },
     update() {
       if (!this.node) return
-      this.node.textContent = `${Math.round(meter.fps)} fps · limit ${cap > 0 ? cap : 'auto'}${onBattery && config.batteryMode === '20fps' ? ' on battery' : ''} · scale ${factor().toFixed(2)}`
+      const fpsLabel = meter.fps > 0 ? Math.round(meter.fps) : '--'
+      this.node.textContent = `FPS ${fpsLabel} · limit ${cap > 0 ? cap : 'auto'}${onBattery && config.batteryMode === '20fps' ? ' on battery' : ''} · scale ${factor().toFixed(2)}`
     },
   }
 

@@ -62,6 +62,9 @@ SCREENSAVER_CONF=$CONFIG_DIR/screensaver.conf
 BACKGROUND_CONF=$CONFIG_DIR/background.conf
 # What every live background does on battery, from Background > On Battery.
 BATTERY_CONF=$CONFIG_DIR/battery.conf
+# Energy saver (on by default): lowers FPS when unfocused/behind windows or on battery.
+# Set to "off" (omarchy-ambient energy-saver off) for full FPS at all times.
+ENERGY_SAVER_CONF=$CONFIG_DIR/energy-saver
 # Process names (one per line) that pause any live background while running.
 BLOCKLIST_CONF=$CONFIG_DIR/blocklist
 # Runtime control flag bypassing automatic occlusion/battery/blocklist pauses.
@@ -733,7 +736,64 @@ battery_choice() {
 }
 
 battery_mode() {
+  if declare -F energy_saver_off >/dev/null 2>&1 && energy_saver_off; then
+    echo full
+    return
+  fi
   battery_choice || battery_mode_named "$(setting "$1" "$2" on_battery)" || echo 20fps
+}
+
+energy_saver_choice() {
+  local val=
+  [[ -r ${ENERGY_SAVER_CONF:-} ]] && val=$(tr -d '[:space:]' <"$ENERGY_SAVER_CONF" 2>/dev/null || true)
+  case ${val,,} in
+    off | 0 | false | no) echo off ;;
+    *) echo on ;;
+  esac
+}
+
+energy_saver_off() {
+  [[ $(energy_saver_choice) == off ]]
+}
+
+apply_plugin_energy_saver() {
+  hyprland_ambient_view >/dev/null 2>&1 || return 0
+  if energy_saver_off; then
+    hyprctl keyword plugin:ambient:blur_fps 0 >/dev/null 2>&1 || true
+    hyprctl keyword plugin:ambient:blur_fps_rest 0 >/dev/null 2>&1 || true
+  else
+    hyprctl keyword plugin:ambient:blur_fps 15 >/dev/null 2>&1 || true
+    hyprctl keyword plugin:ambient:blur_fps_rest 3 >/dev/null 2>&1 || true
+  fi
+}
+
+set_energy_saver() {
+  local mode=${1:-status} cur temp id choice
+  cur=$(energy_saver_choice)
+  case ${mode,,} in
+    status | --get | '')
+      echo "$cur"
+      return 0
+      ;;
+    toggle)
+      if [[ $cur == on ]]; then mode=off; else mode=on; fi
+      ;;
+    on | true | 1) mode=on ;;
+    off | false | 0) mode=off ;;
+    *)
+      echo "Usage: omarchy-ambient energy-saver [on|off|toggle|status]" >&2
+      exit 1
+      ;;
+  esac
+  mkdir -p "$CONFIG_DIR"
+  temp=$(mktemp "$ENERGY_SAVER_CONF.XXXXXX")
+  printf '%s\n' "$mode" >"$temp"
+  mv -f "$temp" "$ENERGY_SAVER_CONF"
+  apply_plugin_energy_saver
+  if [[ $mode != "$cur" ]] && systemctl --user -q is-active "$UNIT" && read -r id choice 2>/dev/null <"$LIVE_FILE" && [[ -n $id ]]; then
+    "$self" start "$id" "$choice"
+  fi
+  echo "$mode"
 }
 
 # A running background starts again to take the new choice: the scene reads
@@ -1300,6 +1360,12 @@ supervise() {
   export_source_env "$id" "$dir"
   # The scenes keep their frame rate on battery only when told to.
   export OMARCHY_AMBIENT_ON_BATTERY=$battery_mode TTFX_BG_ON_BATTERY=$battery_mode
+  if energy_saver_off; then
+    export OMARCHY_AMBIENT_ENERGY_SAVER=0 OMARCHY_AMBIENT_SETTING_REST_FPS=0 TTFX_BG_REST_FPS=0
+  else
+    export OMARCHY_AMBIENT_ENERGY_SAVER=1
+  fi
+  apply_plugin_energy_saver >/dev/null 2>&1 || true
   runtime=$(mktemp -d -t omarchy-ambient.XXXXXX)
   mkdir -p "$RUN_DIR"
 
@@ -2301,8 +2367,10 @@ status_verbose() {
   fi
   web_source "$id" "$dir" && engine=$(scene_engine "$id" "$dir")
   on_battery && on_battery=yes
-  printf 'source=%s\nchoice=%s\nengine=%s\ncompositor=%s\n%sbattery_mode=%s\non_battery=%s\n' \
-    "$id" "$choice" "$engine" "$compositor" "$skipped" "$(battery_mode "$id" "$dir")" "$on_battery"
+  local es_line=
+  energy_saver_off && es_line=$'energy_saver=off\n'
+  printf 'source=%s\nchoice=%s\nengine=%s\ncompositor=%s\n%sbattery_mode=%s\n%son_battery=%s\n' \
+    "$id" "$choice" "$engine" "$compositor" "$skipped" "$(battery_mode "$id" "$dir")" "$es_line" "$on_battery"
 
   # The supervisor's programs, by the output each was started for.
   main=$(systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null)
@@ -2912,7 +2980,7 @@ EOF
   esac
 }
 
-usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
+usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
 
 case $1 in
   list)
@@ -2937,6 +3005,9 @@ case $1 in
     ;;
   always-animate)
     set_always_animate "${2:-status}"
+    ;;
+  energy-saver)
+    set_energy_saver "${2:-status}"
     ;;
   restore)
     restore_background

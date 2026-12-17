@@ -850,6 +850,19 @@ class CliVerbsSnapshotsAndListScript(unittest.TestCase):
    self.assertEqual(amiga_out[0].split('\t')[10],'amiga')
    m.main(['--apply','amiga','14651-Demo'])
    run.assert_called_once_with(m.AMBIENT,'start','amiga','14651-Demo')
+   run.reset_mock()
+
+   es_out=[]
+   with patch('builtins.print',side_effect=lambda s:es_out.append(s)):
+    m.main(['--energy-saver-get'])
+   self.assertEqual(es_out,['1'])
+   (self.ambient_cfg/'energy-saver').write_text('off\n')
+   es_out.clear()
+   with patch('builtins.print',side_effect=lambda s:es_out.append(s)):
+    m.main(['--energy-saver-get'])
+   self.assertEqual(es_out,['0'])
+   m.main(['--energy-saver'])
+   run.assert_called_once_with(m.AMBIENT,'energy-saver','toggle')
 
   with patch('os.execvp') as execvp:
    m.main(['--preview-video',str(self.vid),'DP-1','10,20,768,475','28'])

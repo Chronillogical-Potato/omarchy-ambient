@@ -1651,6 +1651,18 @@ def toggle_fps_counter():
         FPS_COUNTER.touch()
 
 
+def energy_saver_enabled():
+    path = CONFIG / 'energy-saver'
+    try:
+        return path.read_text().strip().lower() not in ('off', '0', 'false', 'no')
+    except OSError:
+        return True
+
+
+def toggle_energy_saver():
+    run(AMBIENT, 'energy-saver', 'toggle')
+
+
 def active_category():
     source = capture(AMBIENT, 'status').split(maxsplit=1)
     source = source[0] if source else 'none'
@@ -2234,6 +2246,12 @@ def main(args):
         return
     if args == ['--fps-counter-get']:
         print('1' if FPS_COUNTER.exists() else '0')
+        return
+    if args == ['--energy-saver']:
+        toggle_energy_saver()
+        return
+    if args == ['--energy-saver-get']:
+        print('1' if energy_saver_enabled() else '0')
         return
     if args == ['--tune-revert']:
         revert_tuning()

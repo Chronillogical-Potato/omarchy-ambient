@@ -10,6 +10,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include "../svg/fps_hud.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -292,6 +293,7 @@ typedef struct {
 
     // Governor & timing
     GpuGovernor gov;
+    OmFpsHud fps_hud;
     int timer_fd;
     bool frame_pending;
     bool need_redraw;
@@ -2821,6 +2823,8 @@ static void render_frame(App* app, double now) {
         glBindVertexArray(0);
     }
 
+    om_fps_hud_draw(&app->fps_hud, now_monotonic(), app->buf_w, app->buf_h, app->logical_w, app->is_preview);
+
     if (!app->frame_cb) {
         app->frame_cb = wl_surface_frame(app->surface);
         wl_callback_add_listener(app->frame_cb, &frame_listener, app);
@@ -2970,6 +2974,11 @@ int main(int argc, char** argv) {
         app.user_fps = 0;
     }
     app.rest_fps = parse_rest_fps_str(getenv("OMARCHY_AMBIENT_SETTING_REST_FPS"), 10, &app.has_custom_rest_fps);
+    const char* env_es = getenv("OMARCHY_AMBIENT_ENERGY_SAVER");
+    if (env_es && (!strcmp(env_es, "0") || !strcasecmp(env_es, "off") || !strcasecmp(env_es, "false"))) {
+        app.rest_fps = 0;
+        app.has_custom_rest_fps = true;
+    }
     app.fade_in_ms = resolve_initial_fade_ms(getenv("OMARCHY_AMBIENT_FADE_MS"));
 
     const char* bat_mode = env_or("OMARCHY_AMBIENT_ON_BATTERY", "20fps");
@@ -3425,6 +3434,7 @@ int main(int argc, char** argv) {
     if (app.frame_cb) wl_callback_destroy(app.frame_cb);
 
     if (app.egl_dpy != EGL_NO_DISPLAY) {
+        om_fps_hud_cleanup(&app.fps_hud);
         if (app.vbo_octa) glDeleteBuffers(1, &app.vbo_octa);
         if (app.vbo_inst_color) glDeleteBuffers(1, &app.vbo_inst_color);
         if (app.vbo_inst_mat) glDeleteBuffers(1, &app.vbo_inst_mat);

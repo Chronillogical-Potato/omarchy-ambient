@@ -240,6 +240,7 @@ def _read_platform_profile(path=None):
         return None
     return value if value else None
 BATTERY_MODE = env('OMARCHY_AMBIENT_ON_BATTERY') or '20fps'
+ENERGY_SAVER = (env('OMARCHY_AMBIENT_ENERGY_SAVER') or '').lower() not in ('0', 'off', 'false')
 AUTO_AC_FPS = RAM_PROFILE['auto_ac_fps']
 BATTERY_FPS = 20
 POWER_SAVER_FPS = 15
@@ -697,8 +698,9 @@ class Scene:
         self.preview = skew is not None
         self.placement = env('OMARCHY_AMBIENT_PLACEMENT') or 'background'
         self.output = env('OMARCHY_AMBIENT_OUTPUT') or ''
+        self.energy_saver = ENERGY_SAVER
         self.fps = parse_fps(SETTINGS.get('fps'))
-        self.rest_fps = parse_rest_fps(SETTINGS.get('rest_fps'))
+        self.rest_fps = 0 if not self.energy_saver else parse_rest_fps(SETTINGS.get('rest_fps'))
         if self.preview:
             self.fps = min(self.fps, PREVIEW_FPS) if self.fps else PREVIEW_FPS
         self.resolution_setting = (SETTINGS.get('resolution') or 'auto').strip()
@@ -908,12 +910,14 @@ class Scene:
         }
 
     def is_resting(self):
-        return self.cursor_over_window
+        return self.cursor_over_window if getattr(self, 'energy_saver', True) else False
 
     def is_occluded(self):
         return self.occluded
 
     def _target_pixel_budget(self):
+        if not getattr(self, 'energy_saver', True):
+            return min(PIXEL_BUDGET_HIGH, PIXEL_BUDGET_AC)
         if self.visible_pct > 50.0:
             budget = PIXEL_BUDGET_HIGH
         elif self.visible_pct > 20.0:
@@ -967,11 +971,12 @@ class Scene:
 
         if self.battery:
             limit(BATTERY_FPS)
-        if self.power_saver:
-            limit(POWER_SAVER_BATTERY_FPS if self.battery else POWER_SAVER_FPS)
-        rest_fps = getattr(self, 'rest_fps', REST_AC_FPS)
-        if self.cursor_over_window and rest_fps > 0:
-            limit(min(rest_fps, REST_BATTERY_FPS) if self.battery else rest_fps)
+        if getattr(self, 'energy_saver', True):
+            if self.power_saver:
+                limit(POWER_SAVER_BATTERY_FPS if self.battery else POWER_SAVER_FPS)
+            rest_fps = getattr(self, 'rest_fps', REST_AC_FPS)
+            if self.cursor_over_window and rest_fps > 0:
+                limit(min(rest_fps, REST_BATTERY_FPS) if self.battery else rest_fps)
         return cap
 
     def _allowed_governor_levels(self):

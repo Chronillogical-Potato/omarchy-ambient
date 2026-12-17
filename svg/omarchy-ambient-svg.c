@@ -11,6 +11,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include "fps_hud.h"
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -274,6 +275,7 @@ typedef struct {
     // Governor
     GpuMeter gpu_meter;
     FpsGovernor gov;
+    OmFpsHud fps_hud;
     bool gov_log;
     int fps_class;        // what the last compute_target_fps answered for
     bool blend_on;        // GL_BLEND as last set
@@ -2786,7 +2788,9 @@ static void render_frame(App* app) {
 
     glViewport(0, 0, app->buf_w, app->buf_h);
 
-    bool force_full = app->need_full_redraw || app->fading_in;
+    double hud_now = now_monotonic();
+    bool hud_on = om_fps_hud_poll(&app->fps_hud, hud_now, app->is_preview);
+    bool force_full = app->need_full_redraw || app->fading_in || om_fps_hud_needs_full_frame(&app->fps_hud);
     bool use_scissor = (!app->is_preview && !app->is_screensaver &&
                         app->hypr_plugin_active && !force_full &&
                         !app->opaque_rects_overflow &&
@@ -2851,6 +2855,11 @@ static void render_frame(App* app) {
     } else {
         glDisable(GL_SCISSOR_TEST);
         draw_scene_pass(app);
+    }
+
+    if (hud_on) {
+        om_fps_hud_draw(&app->fps_hud, hud_now, app->buf_w, app->buf_h, app->logical_w, app->is_preview);
+        app->blend_on = true;
     }
 
     if (!app->frame_cb) {
@@ -2984,6 +2993,11 @@ int main(int argc, char** argv) {
     const char* env_fps = env_or("OMARCHY_AMBIENT_FPS", env_or("OMARCHY_AMBIENT_SETTING_FPS", "auto"));
     app.user_fps = parse_fps_str(env_fps);
     app.rest_fps = parse_rest_fps_str(getenv("OMARCHY_AMBIENT_SETTING_REST_FPS"), 10, &app.has_custom_rest_fps);
+    const char* env_es = getenv("OMARCHY_AMBIENT_ENERGY_SAVER");
+    if (env_es && (!strcmp(env_es, "0") || !strcasecmp(env_es, "off") || !strcasecmp(env_es, "false"))) {
+        app.rest_fps = 0;
+        app.has_custom_rest_fps = true;
+    }
 
     snprintf(app.from_still_path, sizeof(app.from_still_path), "%s",
              env_or("OMARCHY_AMBIENT_FROM_STILL", ""));
@@ -3431,6 +3445,7 @@ int main(int argc, char** argv) {
     if (app.frame_cb) wl_callback_destroy(app.frame_cb);
 
     if (app.egl_dpy != EGL_NO_DISPLAY) {
+        om_fps_hud_cleanup(&app.fps_hud);
         release_still_texture(&app);
         for (int i = 0; i < app.layer_count; i++) {
             if (app.layers[i].tex) glDeleteTextures(1, &app.layers[i].tex);
