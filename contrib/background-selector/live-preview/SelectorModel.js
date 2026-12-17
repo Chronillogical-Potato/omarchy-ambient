@@ -2,19 +2,20 @@
 // filtering, windowing, grid geometry, scrolling and pointer scrubbing.
 // Nothing here touches QML, so tests/selector-model-test.mjs runs it in node.
 
-var CATEGORY_ORDER = ["images", "parallax", "videos", "animated", "web"]
+var CATEGORY_ORDER = ["images", "parallax", "videos", "animated", "web", "amiga"]
 var SCREENSAVER_CATEGORIES = ["parallax", "animated", "web"]
 var CATEGORY_META = {
   images: { label: "Images", icon: "\u{F0E09}" },
   parallax: { label: "Parallax", icon: "\u{F0563}" },
   videos: { label: "Videos", icon: "\u{F0567}" },
   animated: { label: "Animated", icon: "\u{F040C}" },
-  web: { label: "Web", icon: "\u{F059F}" }
+  web: { label: "Web", icon: "\u{F059F}" },
+  amiga: { label: "Amiga", icon: "\u{F0297}" }
 }
 // A row without a category column (older selectors) is filed by its kind.
 var KIND_CATEGORY = {
   image: "images", parallax: "parallax", video: "videos", gl: "animated",
-  audio: "animated", amiga: "animated", retro: "animated", web: "web"
+  audio: "animated", amiga: "amiga", retro: "animated", web: "web"
 }
 
 var HERO_WIDTH = 768
@@ -502,9 +503,9 @@ function normalizeViewMode(text, fallback) {
 }
 
 // Which live preview the selected item gets, and how long the selection must
-// rest first. Only the carousel previews, and only while nothing is moving:
-// "web" is `select --preview-web`, "video" is `select --preview-video`,
-// "cells" the ASCII stream painted natively.
+// rest first. Both carousel and tiles preview over the selected card while
+// nothing is moving: "web" is `select --preview-web`, "video" is
+// `select --preview-video`, "cells" the ASCII stream painted natively.
 var TUNABLE_KINDS = { parallax: true, gl: true, audio: true, web: true }
 
 // The kinds whose resolution and frame rate limit the selector can set.
@@ -515,8 +516,10 @@ function tunable(item) {
 function previewPlan(item, state) {
   var none = { mode: "none", settleMs: 0 }
   state = state || {}
-  if (!item || !state.opened || state.viewMode !== "carousel") return none
+  if (!item || !state.opened) return none
+  if (state.viewMode !== "carousel" && state.viewMode !== "tiles") return none
   if (state.morphing || state.catSwapping || state.filterFocused) return none
+  if (state.viewMode === "tiles" && (state.scrolling || state.selectedInView === false)) return none
   if (item.kind === "audio") return { mode: "cells", settleMs: 0 }
   if (item.kind === "gl" || item.kind === "parallax") return { mode: "web", settleMs: 180 }
   if (item.kind === "web") return { mode: "web", settleMs: 400 }
@@ -524,13 +527,14 @@ function previewPlan(item, state) {
   return none
 }
 
-// Whether the ASCII daemon should be alive: only while the carousel's selected
-// item is an ASCII scene, and never beside a previewer that has yet to end.
-// It outlives the moments previewPlan pauses for (a category swap, the filter),
-// so walking a run of ASCII scenes does not restart it.
+// Whether the ASCII daemon should be alive: while the selected item in
+// carousel or tiles is an ASCII scene, and never beside a previewer that has
+// yet to end. It outlives the moments previewPlan pauses for (a category swap,
+// scrolling, the filter), so walking a run of ASCII scenes does not restart it.
 function cellsDaemonWanted(item, state) {
   state = state || {}
-  return !!item && item.kind === "audio" && !!state.opened && state.viewMode === "carousel" && !state.previewBusy
+  var viewOk = state.viewMode === "carousel" || state.viewMode === "tiles"
+  return !!item && item.kind === "audio" && !!state.opened && viewOk && !state.previewBusy
 }
 
 // The tile's opacity from where it sits against the grid's viewport: 1 inside,

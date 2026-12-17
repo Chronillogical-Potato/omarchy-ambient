@@ -75,7 +75,8 @@ WEB_POSTERS = WEB_CACHE / 'posters'
 
 SOURCE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*$')
 GL_SCENES = ('crystal-drift', 'signal-field')
-FIVE_CATEGORIES = ('images', 'parallax', 'videos', 'animated', 'web')
+BG_CATEGORIES = ('images', 'parallax', 'videos', 'animated', 'web', 'amiga')
+FIVE_CATEGORIES = BG_CATEGORIES
 # Matches bin/omarchy-ambient scene_engine(): SVGs using scripting, SMIL, CSS keyframes,
 # foreignObject, xml-stylesheet, or inline event handlers require WebKitGTK ('web').
 SVG_WEB_RE = re.compile(
@@ -929,6 +930,11 @@ def _discover_animated(catalog, gl_items):
             'applied': i['id'],
             'category': 'animated',
         })
+    return out
+
+
+def _discover_amiga():
+    out = []
     demos_root = DATA / 'amiga/demos'
     if demos_root.is_dir():
         js = _mod('json')
@@ -956,7 +962,7 @@ def _discover_animated(catalog, gl_items):
                 'poster': str(demo_poster),
                 'media': '',
                 'applied': demo_dir.name,
-                'category': 'animated',
+                'category': 'amiga',
             })
     return out
 
@@ -967,17 +973,7 @@ def choices(category):
             catalog = _mod('json').loads(CATALOG.read_text())
             return catalog + web_scenes(catalog)
         if category == 'amiga':
-            out = []
-            demos_root = DATA / 'amiga/demos'
-            if demos_root.is_dir():
-                js = _mod('json')
-                for p in sorted(demos_root.glob('*/config.json')):
-                    try:
-                        title = js.loads(p.read_text()).get('title', p.parent.name)
-                    except (ValueError, OSError):
-                        continue
-                    out.append({'id': p.parent.name, 'label': title, 'source': 'amiga', 'choice': p.parent.name})
-            return out
+            return _discover_amiga()
         if category == 'theme':
             theme_file = H / '.local/state/omarchy/current/theme.name'
             theme = theme_file.read_text().strip() if theme_file.exists() else ''
@@ -1016,6 +1012,7 @@ def choices(category):
                 + _discover_videos()
                 + _discover_animated(catalog, gl_items)
                 + web_items
+                + _discover_amiga()
             )
         raise ValueError('unknown category')
 
@@ -1665,7 +1662,7 @@ def active_category():
 
 
 def current_tab():
-    """Return active 5-category tab name: images|parallax|videos|animated|web."""
+    """Return active category tab name: images|parallax|videos|animated|web|amiga."""
     with _ScanScope():
         if for_screensaver():
             source = capture(AMBIENT, 'screensaver', '--get').strip()
@@ -1683,7 +1680,9 @@ def current_tab():
         source = state[0] if state else 'none'
         if source == 'video':
             return 'videos'
-        if source in ('amiga', 'screensaver', 'ttfx'):
+        if source == 'amiga':
+            return 'amiga'
+        if source in ('screensaver', 'ttfx'):
             return 'animated'
         if source and source != 'none':
             catalog_sources = {i['source'] for i in _mod('json').loads(CATALOG.read_text())}
@@ -1786,7 +1785,7 @@ def apply_category_item(category, item_id, tuning=None):
     if category in ('videos', 'video'):
         apply('videos', {'path': item_id})
         return
-    if category not in ('parallax', 'animated', 'web', 'all'):
+    if category not in ('parallax', 'animated', 'web', 'amiga', 'all'):
         raise ValueError(f'unknown category: {category}')
     item = next((i for i in choices(category) if i['id'] == item_id), None)
     if item is None:
@@ -2158,8 +2157,8 @@ def main(args):
 
     if args and args[0] == '--preview-list':
         rest = [a for a in args[1:] if a != '--tuning']
-        if len(rest) != 1 or rest[0] not in ('all', *FIVE_CATEGORIES):
-            raise ValueError('usage: omarchy-ambient-select --preview-list [all|images|parallax|videos|animated|web] [--tuning]')
+        if len(rest) != 1 or rest[0] not in ('all', *BG_CATEGORIES):
+            raise ValueError('usage: omarchy-ambient-select --preview-list [all|images|parallax|videos|animated|web|amiga] [--tuning]')
         tsv = format_preview_list_11(rest[0])
         if tsv:
             print(tsv)

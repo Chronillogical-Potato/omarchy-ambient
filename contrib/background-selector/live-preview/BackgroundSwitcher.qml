@@ -163,7 +163,7 @@ Item {
       root.syncWindow()
       return
     }
-    if (mode === "tiles" && root.previewBusy) morphGate.restart()
+    if (root.previewBusy) morphGate.restart()
     else root.startMorph()
   }
   function toggleViewMode() {
@@ -189,7 +189,6 @@ Item {
   readonly property int headerH: 34
   readonly property int catSpacing: 8
   readonly property int labelH: 28
-  readonly property int tabW: 136
   readonly property int tabGap: 6
   // The hero keeps Omarchy's image picker proportions and shrinks only where
   // the screen cannot hold it with every category header.
@@ -215,6 +214,8 @@ Item {
   readonly property rect heroRect: Qt.rect(Math.round((panelW - expandedWidth) / 2), carouselTop, expandedWidth, expandedHeight)
   // Tiles: the headers in a strip on the top bar, the grid under it.
   readonly property var layout: SelectorModel.gridLayout(panelW, panelH, { top: barY + barH + 18, bottom: 96 })
+  readonly property int tabW: Math.min(136, Math.max(108,
+    Math.floor((panelW - 2 * layout.gridLeft - 360 - Math.max(0, catCount - 1) * tabGap) / Math.max(1, catCount))))
   readonly property int totalRows: SelectorModel.rowsFor(visibleCount, layout.cols)
   readonly property int tabsLeft: Math.round((panelW - (catCount * tabW + Math.max(0, catCount - 1) * tabGap)) / 2)
 
@@ -232,6 +233,22 @@ Item {
   onGridFirstChanged: root.queueSync()
   onGridLastChanged: root.queueSync()
   readonly property var scrollThumb: SelectorModel.scrollIndicator(scrollY, totalRows, layout, layout.viewportH)
+  // Active card preview box: hero slice in carousel, selected tile in tiles.
+  readonly property var selectedGridR: SelectorModel.gridRect(Math.max(0, root.selectedPos), root.layout)
+  readonly property real selectedTileY: root.layout.viewportTop + selectedGridR.y - root.scrollY
+  readonly property bool gridScrolling: Math.abs(root.scrollY - root.scrollTarget) > 0.5
+  readonly property bool selectedTileInView: root.visibleCount > 0 && root.selectedPos >= 0
+    && selectedTileY >= root.layout.viewportTop - 1
+    && selectedTileY + selectedGridR.height <= root.layout.viewportTop + root.layout.viewportH + 1
+  readonly property rect previewRect: root.viewMode === "tiles"
+    ? Qt.rect(Math.round(selectedGridR.x), Math.round(selectedTileY), Math.round(selectedGridR.width), Math.round(selectedGridR.height))
+    : root.heroRect
+  // In tiles mode inset external previewers by the 3px selection stroke so the
+  // tile's accent border remains visible framing the live video/GL/web preview.
+  readonly property rect externalPreviewRect: root.viewMode === "tiles" && previewRect.width > 12 && previewRect.height > 12
+    ? Qt.rect(previewRect.x + 3, previewRect.y + 3, previewRect.width - 6, previewRect.height - 6)
+    : previewRect
+  readonly property int previewSkew: root.viewMode === "tiles" ? 0 : root.skewOffset
 
   function jumpScroll(y) {
     root.scrollAnimated = false
@@ -386,7 +403,7 @@ Item {
     try {
       root.liveNative = Qt.createQmlObject('import QtQuick; import "' + Qt.resolvedUrl("native/AmbientCells")
         + '" as Native; Native.CellPreview { anchors.fill: parent }', livePreviewHost, "ambient-cells")
-      root.liveNative.skew = Qt.binding(function() { return root.skewOffset })
+      root.liveNative.skew = Qt.binding(function() { return root.previewSkew })
       // The slice's own stroke is under the live window: the native view
       // draws it again along its slanted edge, with no Shape over it.
       if (root.liveNative.borderWidth !== undefined) {
@@ -1078,7 +1095,9 @@ Item {
   readonly property var previewPlan: SelectorModel.previewPlan(root.selectedItem, {
     opened: root.opened && root.itemsLoaded && root.backgroundsMode && !root.deleteConfirmOpen && root.visibleCount > 0,
     viewMode: root.viewMode, morphing: root.morphing, catSwapping: root.catSwapping,
-    filterFocused: root.filterFocused, memTotalKb: root.memTotalKb
+    filterFocused: root.filterFocused, memTotalKb: root.memTotalKb,
+    scrolling: root.viewMode === "tiles" && root.gridScrolling,
+    selectedInView: root.viewMode !== "tiles" || root.selectedTileInView
   })
   readonly property bool cellsPreview: previewPlan.mode === "cells"
   // The live view is built only once the painter is known and its first level
@@ -1091,9 +1110,14 @@ Item {
     if (root.sharedNativeView() && root.previewLevel === 1 && root.previewPaints.length === 0) root.previewLevel = 0
     root.nativeSettled = true
   }
-  // "<mode>\t<what to preview>", or "" when no process is wanted.
-  readonly property string externalWanted: previewPlan.mode === "web" ? "web\t" + root.selectedItem.id
-    : previewPlan.mode === "video" ? "video\t" + root.selectedItem.media : ""
+  // "<mode>\t<what to preview>\t<x,y,w,h>\t<skew>", or "" when no process is wanted.
+  readonly property string externalWanted: {
+    if (previewPlan.mode !== "web" && previewPlan.mode !== "video") return ""
+    const target = previewPlan.mode === "video" ? root.selectedItem.media : root.selectedItem.id
+    if (!target) return ""
+    const box = root.externalPreviewRect
+    return previewPlan.mode + "\t" + target + "\t" + [box.x, box.y, box.width, box.height].join(",") + "\t" + root.previewSkew
+  }
   // A previewer was started and has not ended yet.
   property bool previewBusy: false
   // The selection settled on a scene while the last previewer was still ending.
@@ -1113,9 +1137,8 @@ Item {
     if (root.previewBusy) { root.previewQueued = true; return }
     root.previewQueued = false
     const wanted = root.externalWanted.split("\t")
-    const box = root.heroRect
     previewProc.command = [root.scriptPath("bin/select"), wanted[0] === "video" ? "--preview-video" : "--preview-web",
-      wanted[1], panel.screen.name, [box.x, box.y, box.width, box.height].join(","), String(root.skewOffset)]
+      wanted[1], panel.screen.name, wanted[2], wanted[3]]
     root.previewBusy = true
     previewProc.running = true
   }
@@ -1246,6 +1269,7 @@ Item {
     const cat = root.activeCategoryId
     // A scene dropped into ~/Wallpapers/Web shows up while the selector is open.
     if (cat === "web") return Quickshell.env("OMARCHY_AMBIENT_WEB_DIR") || home + "/Wallpapers/Web"
+    if (cat === "amiga") return home + "/.local/share/omarchy-ambient/amiga/demos"
     if (cat === "parallax") return home + "/Wallpapers/Animated"
     if (cat === "videos") return home + "/Wallpapers/Videos"
     if (cat === "images") return home + "/Wallpapers/Images"
@@ -1767,20 +1791,21 @@ Item {
       Loader {
         id: fxLiveLoader
         active: root.cellsPreview && root.nativeSettled
-        x: root.heroRect.x
-        y: root.heroRect.y
-        width: root.heroRect.width
-        height: root.heroRect.height
+        x: root.previewRect.x
+        y: root.previewRect.y
+        width: root.previewRect.width
+        height: root.previewRect.height
         z: 150
         sourceComponent: Item {
           id: fxLive
           anchors.fill: parent
 
-          // A level names the columns it aims for; the hero's size gives the
-          // grid that covers it in whole cells.
+          // A level names the columns for the carousel hero; scale proportionally
+          // for tiles so ASCII glyphs stay the same legible size in both views.
           readonly property var fxLevel: root.previewLevels[root.previewLevel]
           readonly property real fxDpr: Screen.devicePixelRatio
-          readonly property var fxGrid: PreviewGrid.cover(root.expandedWidth, root.expandedHeight, fxLevel.cols, fxDpr)
+          readonly property int fxTargetCols: Math.max(48, Math.round(fxLevel.cols * root.previewRect.width / Math.max(1, root.expandedWidth)))
+          readonly property var fxGrid: PreviewGrid.cover(root.previewRect.width, root.previewRect.height, fxTargetCols, fxDpr)
           readonly property int fxCols: fxGrid.cols
           readonly property int fxRows: fxGrid.rows
           readonly property string fxSession: fxCols + "x" + fxRows + "@" + fxLevel.fps
@@ -1889,6 +1914,9 @@ Item {
                 fxLive.fxSync()
               }
             }
+            function onPreviewRectChanged() {
+              if (fxLive.nativeView && fxLive.lastCells) Qt.callLater(fxLive.prepareNative)
+            }
             function onFxCellsChanged() {
               var d = root.fxCells[fxLive.fxName]
               if (d === fxLive.lastCells) return
@@ -1915,8 +1943,8 @@ Item {
                 root.paintWindow += 1
                 var ctx = getContext("2d")
                 ctx.reset()
-                // Cut to the slice's slant: the canvas sits over the card.
-                var k = Math.abs(root.skewOffset), right = root.skewOffset >= 0
+                // Cut to the card's slant (0 in tiles): the canvas sits over the card.
+                var k = Math.abs(root.previewSkew), right = root.previewSkew >= 0
                 ctx.beginPath()
                 ctx.moveTo(right ? k : 0, 0)
                 ctx.lineTo(right ? width : width - k, 0)

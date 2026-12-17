@@ -44,7 +44,7 @@ const BACKGROUNDS = [
   row("video", "/v/city.mp4", "City Loop", "/c/city.jpg", "/v/city.mp4", "/v/city.mp4", "0", "0", "0", "0", "videos"),
   row("gl", "crystal-drift", "Crystal Drift", "/c/crystal.jpg", "", "crystal-drift", "0", "0", "0", "0", "animated"),
   row("audio", "neon-city", "Neon City", "/c/neon.jpg", "", "neon-city", "2", "60", "48", "1", "animated"),
-  row("amiga", "amiga", "Amiga Demos", "/c/amiga.jpg", "", "amiga", "0", "0", "0", "0", "animated"),
+  row("amiga", "amiga", "Amiga Demos", "/c/amiga.jpg", "", "amiga", "0", "0", "0", "0", "amiga"),
   row("web", "ocean", "Ocean Waves", "/c/ocean.jpg", "/s/ocean/index.html", "ocean", "-1", "30", "30", "0", "web")
 ].join("\n") + "\n"
 
@@ -69,13 +69,14 @@ test("backgrounds: 11 columns parse into items with every field", () => {
   assert.deepEqual(items.map(item => item.index), [0, 1, 2, 3, 4, 5, 6, 7, 8])
 })
 
-test("backgrounds: grouped by the 5 categories in their fixed order", () => {
+test("backgrounds: grouped by the 6 categories in their fixed order", () => {
   const { categories, byCategory } = M.parseBackgroundRows(BACKGROUNDS)
-  assert.deepEqual(categories.map(c => c.id), ["images", "parallax", "videos", "animated", "web"])
-  assert.deepEqual(categories.map(c => c.label), ["Images", "Parallax", "Videos", "Animated", "Web"])
-  assert.deepEqual(categories.map(c => c.count), [2, 1, 2, 3, 1])
-  assert.deepEqual(categories.map(c => c.icon), ["\u{F0E09}", "\u{F0563}", "\u{F0567}", "\u{F040C}", "\u{F059F}"])
-  assert.deepEqual(byCategory.animated, [5, 6, 7])
+  assert.deepEqual(categories.map(c => c.id), ["images", "parallax", "videos", "animated", "web", "amiga"])
+  assert.deepEqual(categories.map(c => c.label), ["Images", "Parallax", "Videos", "Animated", "Web", "Amiga"])
+  assert.deepEqual(categories.map(c => c.count), [2, 1, 2, 2, 1, 1])
+  assert.deepEqual(categories.map(c => c.icon), ["\u{F0E09}", "\u{F0563}", "\u{F0567}", "\u{F040C}", "\u{F059F}", "\u{F0297}"])
+  assert.deepEqual(byCategory.animated, [5, 6])
+  assert.deepEqual(byCategory.amiga, [7])
   assert.deepEqual(categories[2].indices, [3, 4])
 })
 
@@ -97,15 +98,15 @@ test("backgrounds: empty categories are dropped unless asked for", () => {
   assert.deepEqual(M.parseBackgroundRows(tsv).categories.map(c => c.id), ["web"])
   const all = M.parseBackgroundRows(tsv, { keepEmpty: true }).categories
   assert.deepEqual(all.map(c => c.id), M.CATEGORY_ORDER)
-  assert.deepEqual(all.map(c => c.count), [0, 0, 0, 0, 1])
+  assert.deepEqual(all.map(c => c.count), [0, 0, 0, 0, 1, 0])
 })
 
 test("backgrounds: the screensaver takes only parallax, animated and web", () => {
   const { items, categories } = M.parseBackgroundRows(BACKGROUNDS, { only: M.SCREENSAVER_CATEGORIES })
   assert.deepEqual(categories.map(c => c.id), ["parallax", "animated", "web"])
-  assert.deepEqual(items.map(item => item.id), ["aurora-drift", "crystal-drift", "neon-city", "amiga", "ocean"])
-  assert.deepEqual(items.map(item => item.index), [0, 1, 2, 3, 4])
-  assert.deepEqual(categories[1].indices, [1, 2, 3])
+  assert.deepEqual(items.map(item => item.id), ["aurora-drift", "crystal-drift", "neon-city", "ocean"])
+  assert.deepEqual(items.map(item => item.index), [0, 1, 2, 3])
+  assert.deepEqual(categories[1].indices, [1, 2])
 })
 
 test("backgrounds: legacy 6-column rows have no tuning and a category from the kind", () => {
@@ -113,14 +114,15 @@ test("backgrounds: legacy 6-column rows have no tuning and a category from the k
     row("audio", "bars", "Bars", "/p/bars.jpg", "", "bars"),
     row("web", "aurora", "Aurora", "/p/aurora.jpg", "/s/aurora.html", "aurora"),
     row("image", "/w/a.jpg", "A", "/w/a.jpg", "", ""),
-    row("video", "/v/a.mp4", "A", "/c/a.jpg", "/v/a.mp4", "")
+    row("video", "/v/a.mp4", "A", "/c/a.jpg", "/v/a.mp4", ""),
+    row("amiga", "demo", "Demo", "/p/demo.png", "", "demo")
   ].join("\n")
   const { items, categories } = M.parseBackgroundRows(tsv)
-  assert.deepEqual(items.map(item => item.category), ["animated", "web", "images", "videos"])
+  assert.deepEqual(items.map(item => item.category), ["animated", "web", "images", "videos", "amiga"])
   assert.equal(items[0].hasTuning, false)
   assert.equal(items[0].resSteps, 0)
   assert.equal(items[0].fpsLimit, 0)
-  assert.deepEqual(categories.map(c => c.id), ["images", "videos", "animated", "web"])
+  assert.deepEqual(categories.map(c => c.id), ["images", "videos", "animated", "web", "amiga"])
 })
 
 test("backgrounds: legacy 10-column rows keep their tuning", () => {
@@ -195,7 +197,7 @@ test("filter: empty query matches everything and counts every category", () => {
   const result = M.filterItems(items, "")
   assert.equal(result.total, 9)
   assert.deepEqual(result.indices, [0, 1, 2, 3, 4, 5, 6, 7, 8])
-  assert.deepEqual(result.counts, { images: 2, parallax: 1, videos: 2, animated: 3, web: 1 })
+  assert.deepEqual(result.counts, { images: 2, parallax: 1, videos: 2, animated: 2, web: 1, amiga: 1 })
 })
 
 test("filter: case-insensitive substring over name, id and kind, across categories", () => {
@@ -233,7 +235,8 @@ test("filter: themes match by name and id, counted under one category", () => {
 test("filter: indicesInCategory keeps a category's matches in order", () => {
   const { items } = M.parseBackgroundRows(BACKGROUNDS)
   const all = M.filterItems(items, "").indices
-  assert.deepEqual(M.indicesInCategory(items, all, "animated"), [5, 6, 7])
+  assert.deepEqual(M.indicesInCategory(items, all, "animated"), [5, 6])
+  assert.deepEqual(M.indicesInCategory(items, all, "amiga"), [7])
   assert.deepEqual(M.indicesInCategory(items, M.filterItems(items, "drift").indices, "animated"), [5])
   assert.deepEqual(M.indicesInCategory(items, all, "nope"), [])
 })
@@ -751,9 +754,28 @@ test("preview plan: each kind gets its previewer and settle time", () => {
   assert.equal(M.previewPlan(M.parseThemeRows(THEMES)[0], rest).mode, "none")
 })
 
-test("preview plan: nothing previews in tiles, mid-morph, mid-swap or while filtering", () => {
+test("preview plan: tiles matches carousel at rest, pauses while scrolling or off-screen", () => {
+  const tilesRest = { ...rest, viewMode: "tiles", scrolling: false, selectedInView: true }
+  assert.deepEqual(M.previewPlan(item("crystal-drift"), tilesRest), { mode: "web", settleMs: 180 })
+  assert.deepEqual(M.previewPlan(item("aurora-drift"), tilesRest), { mode: "web", settleMs: 180 })
+  assert.deepEqual(M.previewPlan(item("ocean"), tilesRest), { mode: "web", settleMs: 400 })
+  assert.deepEqual(M.previewPlan(item("/v/city.mp4"), tilesRest), { mode: "video", settleMs: 400 })
+  assert.deepEqual(M.previewPlan(item("neon-city"), tilesRest), { mode: "cells", settleMs: 0 })
+  assert.equal(M.previewPlan(item("/w/forest.jpg"), tilesRest).mode, "none")
+  assert.equal(M.previewPlan(item("amiga"), tilesRest).mode, "none")
   for (const id of ["crystal-drift", "ocean", "/v/city.mp4", "neon-city"]) {
-    assert.equal(M.previewPlan(item(id), { ...rest, viewMode: "tiles" }).mode, "none")
+    assert.equal(M.previewPlan(item(id), { ...tilesRest, scrolling: true }).mode, "none")
+    assert.equal(M.previewPlan(item(id), { ...tilesRest, selectedInView: false }).mode, "none")
+    assert.equal(M.previewPlan(item(id), { ...tilesRest, morphing: true }).mode, "none")
+    assert.equal(M.previewPlan(item(id), { ...tilesRest, catSwapping: true }).mode, "none")
+    assert.equal(M.previewPlan(item(id), { ...tilesRest, filterFocused: true }).mode, "none")
+    assert.equal(M.previewPlan(item(id), { ...tilesRest, opened: false }).mode, "none")
+  }
+})
+
+test("preview plan: nothing previews mid-morph, mid-swap, while filtering or unknown view", () => {
+  for (const id of ["crystal-drift", "ocean", "/v/city.mp4", "neon-city"]) {
+    assert.equal(M.previewPlan(item(id), { ...rest, viewMode: "unknown" }).mode, "none")
     assert.equal(M.previewPlan(item(id), { ...rest, morphing: true }).mode, "none")
     assert.equal(M.previewPlan(item(id), { ...rest, catSwapping: true }).mode, "none")
     assert.equal(M.previewPlan(item(id), { ...rest, filterFocused: true }).mode, "none")
@@ -768,6 +790,8 @@ test("preview plan: no video preview at 2.5 GiB of memory or less", () => {
   assert.equal(M.LOW_MEMORY_KB, 2621440)
   assert.equal(M.previewPlan(video, { ...rest, memTotalKb: 2621440 }).mode, "none")
   assert.equal(M.previewPlan(video, { ...rest, memTotalKb: 2621441 }).mode, "video")
+  assert.equal(M.previewPlan(video, { ...rest, viewMode: "tiles", memTotalKb: 2621440 }).mode, "none")
+  assert.equal(M.previewPlan(video, { ...rest, viewMode: "tiles", memTotalKb: 2621441 }).mode, "video")
   assert.equal(M.previewPlan(video, { ...rest, memTotalKb: 0 }).mode, "none")
   assert.equal(M.previewPlan(video, { ...rest, memTotalKb: undefined }).mode, "none")
   // Other previews do not depend on it.
@@ -776,14 +800,15 @@ test("preview plan: no video preview at 2.5 GiB of memory or less", () => {
   assert.equal(M.previewPlan({ kind: "video", media: "" }, rest).mode, "none")
 })
 
-test("cells daemon: alive only on a selected ASCII scene in the carousel", () => {
+test("cells daemon: alive on a selected ASCII scene in carousel or tiles", () => {
   const state = { opened: true, viewMode: "carousel", previewBusy: false }
   assert.equal(M.cellsDaemonWanted(item("neon-city"), state), true)
+  assert.equal(M.cellsDaemonWanted(item("neon-city"), { ...state, viewMode: "tiles" }), true)
   // A GL scene in the same category has its own previewer: no daemon beside it.
   assert.equal(item("crystal-drift").category, item("neon-city").category)
   for (const id of ["crystal-drift", "aurora-drift", "ocean", "/v/city.mp4", "/w/forest.jpg", "amiga"])
     assert.equal(M.cellsDaemonWanted(item(id), state), false, id)
-  assert.equal(M.cellsDaemonWanted(item("neon-city"), { ...state, viewMode: "tiles" }), false)
+  assert.equal(M.cellsDaemonWanted(item("neon-city"), { ...state, viewMode: "unknown" }), false)
   assert.equal(M.cellsDaemonWanted(item("neon-city"), { ...state, opened: false }), false)
   // It waits for a previewer that has not ended yet.
   assert.equal(M.cellsDaemonWanted(item("neon-city"), { ...state, previewBusy: true }), false)

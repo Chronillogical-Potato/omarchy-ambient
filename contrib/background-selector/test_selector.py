@@ -364,6 +364,7 @@ class FiveCategoryClassification(unittest.TestCase):
   vids=m.choices('videos')
   anim=m.choices('animated')
   webs=m.choices('web')
+  amigas=m.choices('amiga')
 
   self.assertEqual([i['id'] for i in imgs],[str(s1.resolve()),str(s2.resolve()),str(s3.resolve())])
   self.assertTrue(all(i['kind']=='image' for i in imgs))
@@ -376,17 +377,17 @@ class FiveCategoryClassification(unittest.TestCase):
 
   gl_ids=[i['id'] for i in anim if i['kind']=='gl']
   audio_ids=[i['id'] for i in anim if i['kind']=='audio']
-  amiga_ids=[i['id'] for i in anim if i['kind']=='amiga']
   self.assertEqual(gl_ids,['crystal-drift','signal-field'])
   self.assertEqual(len(audio_ids),len(json.loads(m.CATALOG.read_text())))
-  self.assertEqual(amiga_ids,['14651-Faster_Than_Hell'])
-  amiga_item=next(i for i in anim if i['kind']=='amiga')
-  self.assertEqual(amiga_item['poster'],str(amiga_demo/'preview.png'))
+  self.assertEqual([i['id'] for i in anim if i['kind']=='amiga'],[])
+  self.assertEqual([i['id'] for i in amigas],['14651-Faster_Than_Hell'])
+  self.assertEqual(amigas[0]['category'],'amiga')
+  self.assertEqual(amigas[0]['poster'],str(amiga_demo/'preview.png'))
 
   self.assertEqual([i['id'] for i in webs],['forced-svg','nebula','pulse-orb'])
 
-  # Disjointness across all 5 categories
-  sets=[{(i['kind'],i['id']) for i in bucket} for bucket in (imgs,par,vids,anim,webs)]
+  # Disjointness across all 6 categories
+  sets=[{(i['kind'],i['id']) for i in bucket} for bucket in (imgs,par,vids,anim,webs,amigas)]
   total=sum(len(s) for s in sets)
   self.assertEqual(len(set().union(*sets)),total)
 
@@ -806,7 +807,7 @@ class CliVerbsSnapshotsAndListScript(unittest.TestCase):
    ('crystal-drift','animated'),
    ('neon-city','animated'),
    ('ttfx fx:bars','animated'),
-   ('amiga 14651-Demo','animated'),
+   ('amiga 14651-Demo','amiga'),
    ('aurora','web'),
   ]
   for status,expected in cases:
@@ -838,6 +839,17 @@ class CliVerbsSnapshotsAndListScript(unittest.TestCase):
    m.main(['--apply','animated','crystal-drift'])
    run.assert_called_once_with(m.AMBIENT,'screensaver','--set','crystal-drift','')
    self.assertFalse((self.cache/'target').exists())
+   run.reset_mock()
+
+   demo=self.data/'amiga/demos/14651-Demo';demo.mkdir(parents=True)
+   (demo/'config.json').write_text('{"title":"Demo"}')
+   amiga_out=[]
+   with patch('builtins.print',side_effect=lambda s:amiga_out.append(s)):
+    m.main(['--preview-list','amiga','--tuning'])
+   self.assertEqual(amiga_out[0].split('\t')[0],'amiga')
+   self.assertEqual(amiga_out[0].split('\t')[10],'amiga')
+   m.main(['--apply','amiga','14651-Demo'])
+   run.assert_called_once_with(m.AMBIENT,'start','amiga','14651-Demo')
 
   with patch('os.execvp') as execvp:
    m.main(['--preview-video',str(self.vid),'DP-1','10,20,768,475','28'])
