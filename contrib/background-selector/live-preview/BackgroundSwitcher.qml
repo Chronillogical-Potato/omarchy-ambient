@@ -939,7 +939,7 @@ Item {
   }
   function toggleEnergySaver() {
     root.energySaver=!root.energySaver
-    Quickshell.execDetached([root.scriptPath("bin/select"),"--energy-saver"])
+    Quickshell.execDetached([root.scriptPath("bin/select"),"--energy-saver",root.energySaver ? "on" : "off"])
   }
   function stepResolution(delta) {
     const item=root.currentItems[root.selectedIndex]
@@ -1368,8 +1368,8 @@ Item {
     if (key === Qt.Key_G) { root.toggleViewMode(); return true }
     if (!root.backgroundsMode) return false
     if (key >= Qt.Key_1 && key <= Qt.Key_9) { root.switchCategory(key - Qt.Key_1); return true }
-    if (key === Qt.Key_F) { root.toggleFpsCounter(); return true }
-    if (key === Qt.Key_E) { root.toggleEnergySaver(); return true }
+    if (key === Qt.Key_F) { if (!event.isAutoRepeat) root.toggleFpsCounter(); return true }
+    if (key === Qt.Key_E) { if (!event.isAutoRepeat) root.toggleEnergySaver(); return true }
     if (root.amigaActive() && key === Qt.Key_L) { root.toggleAmigaLoop(); return true }
     if (root.amigaActive() && key === Qt.Key_M) { root.toggleAmigaMute(); return true }
     if (key === Qt.Key_Plus || key === Qt.Key_Equal || key === Qt.Key_Asterisk) {
@@ -2079,9 +2079,10 @@ Item {
         horizontalCenter: parent.horizontalCenter
         bottom: parent.bottom; bottomMargin: 40
       }
-      width: hintsRow.width + 44
+      width: Math.min(parent.width - 32, hintsRow.width + 36)
       height: 36
       radius: 18
+      clip: true
       color: Util.alpha(root.dimColor, 0.85)
       border.width: 1
       border.color: Util.alpha(root.foreground, 0.12)
@@ -2089,7 +2090,7 @@ Item {
       Row {
         id: hintsRow
         anchors.centerIn: parent
-        spacing: 18
+        spacing: root.panelW < 1400 ? 12 : 18
 
         Repeater {
           model: root.hints

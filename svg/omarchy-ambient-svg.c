@@ -2789,8 +2789,15 @@ static void render_frame(App* app) {
     glViewport(0, 0, app->buf_w, app->buf_h);
 
     double hud_now = now_monotonic();
+    bool hud_was = app->fps_hud.enabled;
     bool hud_on = om_fps_hud_poll(&app->fps_hud, hud_now, app->is_preview);
-    bool force_full = app->need_full_redraw || app->fading_in || om_fps_hud_needs_full_frame(&app->fps_hud);
+    if (hud_was && !hud_on) {
+        // Erase HUD across all swapchain backbuffers cleanly on toggle-off.
+        app->need_full_redraw = true;
+        app->full_init_frames = 4;
+        app->frames_since_rect_change = 0;
+    }
+    bool force_full = app->need_full_redraw || app->fading_in || hud_on;
     bool use_scissor = (!app->is_preview && !app->is_screensaver &&
                         app->hypr_plugin_active && !force_full &&
                         !app->opaque_rects_overflow &&

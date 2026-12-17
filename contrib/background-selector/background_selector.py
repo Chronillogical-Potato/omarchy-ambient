@@ -1659,8 +1659,8 @@ def energy_saver_enabled():
         return True
 
 
-def toggle_energy_saver():
-    run(AMBIENT, 'energy-saver', 'toggle')
+def set_energy_saver(mode='toggle'):
+    run(AMBIENT, 'energy-saver', mode)
 
 
 def active_category():
@@ -2247,8 +2247,8 @@ def main(args):
     if args == ['--fps-counter-get']:
         print('1' if FPS_COUNTER.exists() else '0')
         return
-    if args == ['--energy-saver']:
-        toggle_energy_saver()
+    if len(args) in (1, 2) and args[0] == '--energy-saver':
+        set_energy_saver(args[1] if len(args) == 2 else 'toggle')
         return
     if args == ['--energy-saver-get']:
         print('1' if energy_saver_enabled() else '0')

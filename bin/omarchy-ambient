@@ -339,11 +339,26 @@ video_direct_bin() {
   return 1
 }
 
+# True when every DRM render node on this machine is NVIDIA (0x10de) and the
+# user has not opted into nvidia-vaapi-driver: route directly to mpv/nvdec.
+drm_nvidia_only() {
+  [[ -z ${OMARCHY_AMBIENT_ALLOW_NVIDIA_VAAPI:-} ]] || return 1
+  local found=false f vend
+  for f in /sys/class/drm/renderD*/device/vendor; do
+    [[ -r $f ]] || continue
+    found=true
+    read -r vend <"$f" 2>/dev/null || return 1
+    [[ ${vend,,} == 0x10de ]] || return 1
+  done
+  $found
+}
+
 # The engine that plays a muted background clip, by OMARCHY_AMBIENT_VIDEO_BACKEND
 # (auto, the default: vdirect when installed; vdirect; mpv). vdirect hands over
 # to omarchy-ambient-video by itself when it cannot play a file.
 video_play_bin() {
-  if [[ ${OMARCHY_AMBIENT_VIDEO_BACKEND:-auto} != mpv ]] && video_direct_bin; then
+  local backend=${OMARCHY_AMBIENT_VIDEO_BACKEND:-auto}
+  if [[ $backend != mpv ]] && { [[ $backend == vdirect || -n ${OMARCHY_AMBIENT_VDIRECT_BIN+x} ]] || ! drm_nvidia_only; } && video_direct_bin; then
     return 0
   fi
   video_bin
@@ -757,13 +772,18 @@ energy_saver_off() {
 }
 
 apply_plugin_energy_saver() {
-  hyprland_ambient_view >/dev/null 2>&1 || return 0
+  local force_restore=${1:-false}
+  compositor_view >/dev/null 2>&1 || return 0
   if energy_saver_off; then
-    hyprctl keyword plugin:ambient:blur_fps 0 >/dev/null 2>&1 || true
-    hyprctl keyword plugin:ambient:blur_fps_rest 0 >/dev/null 2>&1 || true
-  else
-    hyprctl keyword plugin:ambient:blur_fps 15 >/dev/null 2>&1 || true
-    hyprctl keyword plugin:ambient:blur_fps_rest 3 >/dev/null 2>&1 || true
+    hyprctl eval 'hl.config({ plugin = { ambient = { blur_fps = 0, blur_fps_rest = 0 } } })' >/dev/null 2>&1 || {
+      hyprctl keyword plugin:ambient:blur_fps 0 >/dev/null 2>&1 || true
+      hyprctl keyword plugin:ambient:blur_fps_rest 0 >/dev/null 2>&1 || true
+    }
+  elif [[ $force_restore == true ]]; then
+    hyprctl eval 'hl.config({ plugin = { ambient = { blur_fps = 15, blur_fps_rest = 3 } } })' >/dev/null 2>&1 || {
+      hyprctl keyword plugin:ambient:blur_fps 15 >/dev/null 2>&1 || true
+      hyprctl keyword plugin:ambient:blur_fps_rest 3 >/dev/null 2>&1 || true
+    }
   fi
 }
 
@@ -789,7 +809,7 @@ set_energy_saver() {
   temp=$(mktemp "$ENERGY_SAVER_CONF.XXXXXX")
   printf '%s\n' "$mode" >"$temp"
   mv -f "$temp" "$ENERGY_SAVER_CONF"
-  apply_plugin_energy_saver
+  apply_plugin_energy_saver true
   if [[ $mode != "$cur" ]] && systemctl --user -q is-active "$UNIT" && read -r id choice 2>/dev/null <"$LIVE_FILE" && [[ -n $id ]]; then
     "$self" start "$id" "$choice"
   fi
@@ -1414,6 +1434,7 @@ supervise() {
 
   if load_hyprland_plugin; then
     compositor=true
+    apply_plugin_energy_saver || true
     sync_ambient_state || true
   fi
 
@@ -1497,6 +1518,12 @@ supervise() {
           fi
           $pending || { pending=true; pending_since=${EPOCHREALTIME/[.,]/}; }
           continue
+          ;;
+        configreloaded\>\>*)
+          if $compositor; then
+            apply_plugin_energy_saver || true
+            sync_ambient_state || true
+          fi
           ;;
         ambient\>\>*)
           if $compositor; then
@@ -1697,7 +1724,11 @@ set_background_media() {
   # Still image: check for theme intro (video -> background) or theme loop!
   intro=$(find_theme_intro "$target" 2>/dev/null || true)
   loop=$(find_theme_loop "$target" 2>/dev/null || true)
-  bat_mode=$(battery_choice 2>/dev/null || echo 20fps)
+  if energy_saver_off; then
+    bat_mode=full
+  else
+    bat_mode=$(battery_choice 2>/dev/null || echo 20fps)
+  fi
   local want_loop=false
   if [[ ${OMARCHY_AMBIENT_NO_LOOP:-0} != 1 && -n $loop && -x $vbin ]] && hypr_animations_enabled &&
      { ! on_battery || [[ $bat_mode == full || $bat_mode == 20fps ]]; }; then

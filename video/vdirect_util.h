@@ -1040,4 +1040,10 @@ static inline bool om_vd_monitors_json_has_hdr(const char* json, const char* out
     return false;
 }
 
+// PCI vendor ID 0x10de is NVIDIA: skip before vaInitialize() so
+// nvidia-vaapi-driver never initializes CUDA or risks teardown hangs.
+static inline bool om_vd_vendor_is_nvidia(unsigned vendor_id) {
+    return vendor_id == 0x10deu;
+}
+
 #endif // OMARCHY_AMBIENT_VDIRECT_UTIL_H

@@ -1705,10 +1705,11 @@ static void update_opaque_region(App* app, bool opaque) {
 static void update_surface_geometry(App* app) {
     if (app->logical_w <= 0 || app->logical_h <= 0) return;
     int new_bw = 1, new_bh = 1;
+    bool bat_throttle = app->on_battery && app->battery_mode != BAT_MODE_FULL;
     compute_render_buffer_size(
         app->logical_w, app->logical_h, app->scale_120, app->int_scale,
         app->frac_scale != NULL, app->viewport != NULL, app->is_preview,
-        app->on_battery, app->low_ram, app->gov.slow_gpu,
+        bat_throttle, app->low_ram, app->gov.slow_gpu,
         &new_bw, &new_bh);
 
     if (app->viewport) {
@@ -2793,7 +2794,8 @@ static void render_frame(App* app, double now) {
         mat4_look_at(view_mat, cam_pos, look_at, (Vec3){ 0.0f, 1.0f, 0.0f });
         mat4_perspective(proj_mat, 50.0f, aspect, 0.1f, 100.0f);
 
-        bool low_tier = app->on_battery || app->low_ram || app->gov.slow_gpu;
+        bool bat_throttle = app->on_battery && app->battery_mode != BAT_MODE_FULL;
+        bool low_tier = bat_throttle || app->low_ram || app->gov.slow_gpu;
         int cols = SIGNAL_COLS_HI, rows = SIGNAL_ROWS_HI;
         float size_mult = 1.0f;
         signal_grid_tier(low_tier, &cols, &rows, &size_mult);
@@ -3303,8 +3305,9 @@ int main(int argc, char** argv) {
 
         int fps = dpms_off ? -1 : compute_target_fps(&app, now);
 
+        bool bat_throttle = app.on_battery && app.battery_mode != BAT_MODE_FULL;
         bool gov_active_now = (fps > 0 && app.user_fps == 0 && !app.is_preview &&
-                               !app.on_battery && (app.is_screensaver || pointer_input_active(&app, now) || app.rest_fps == 0));
+                               !bat_throttle && (app.is_screensaver || pointer_input_active(&app, now) || app.rest_fps == 0));
         if (gov_active_now) {
             if (!gov_was_active) {
                 governor_prime(&app.gov, now, now_process_cpu());

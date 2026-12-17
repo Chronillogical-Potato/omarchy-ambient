@@ -1865,8 +1865,19 @@ static void retire_for_driver(App* app, const char* vendor) {
     if (om_vd_retire_set_cap(&app->retiring, slots)) app->extra_surfaces = app->extra_base + slots;
 }
 
+static bool render_node_is_nvidia(const char* node) {
+    const char* base = strrchr(node, '/');
+    base = base ? base + 1 : node;
+    if (strncmp(base, "renderD", 7) != 0) return false;
+    char p[128];
+    unsigned vendor = 0;
+    snprintf(p, sizeof(p), "/sys/class/drm/%s/device/vendor", base);
+    return read_hex_file(p, &vendor) && om_vd_vendor_is_nvidia(vendor);
+}
+
 static bool open_hw_device_once(App* app) {
     const char* forced = getenv("OMARCHY_AMBIENT_VAAPI_DEVICE");
+    const bool allow_nv = getenv("OMARCHY_AMBIENT_ALLOW_NVIDIA_VAAPI") != NULL;
     char node[64];
     for (int i = forced && *forced ? -1 : 0; i < 8; i++) {
         if (i < 0) snprintf(node, sizeof(node), "%s", forced);
@@ -1875,15 +1886,24 @@ static bool open_hw_device_once(App* app) {
             if (i < 0) return false;
             continue;
         }
+        // Reject NVIDIA render nodes via sysfs BEFORE av_hwdevice_ctx_create()
+        // so nvidia_drv_video.so never initializes CUDA or blocks in vaTerminate.
+        if (!allow_nv && render_node_is_nvidia(node)) {
+            if (i < 0) return false;
+            continue;
+        }
+        // On hybrid laptops, clear pinned LIBVA_DRIVER_NAME=nvidia before
+        // opening an Intel/AMD iGPU render node.
+        const char* drv = getenv("LIBVA_DRIVER_NAME");
+        if (!allow_nv && drv && strcasecmp(drv, "nvidia") == 0) {
+            unsetenv("LIBVA_DRIVER_NAME");
+        }
         prefer_i965_for(node);
         if (av_hwdevice_ctx_create(&app->hw_dev, AV_HWDEVICE_TYPE_VAAPI, node, NULL, 0) >= 0) {
             AVHWDeviceContext* dc = (AVHWDeviceContext*)app->hw_dev->data;
             VADisplay va = ((AVVAAPIDeviceContext*)dc->hwctx)->display;
             const char* vend = va ? vaQueryVendorString(va) : NULL;
-            // nvidia-vaapi-driver is fragile (it has wedged NVRM and frozen the
-            // compositor): never used, whatever --backend asks, unless the
-            // user opts in. libmpv's nvdec plays these machines instead.
-            if (vend && !getenv("OMARCHY_AMBIENT_ALLOW_NVIDIA_VAAPI") &&
+            if (vend && !allow_nv &&
                 (strstr(vend, "NVIDIA") || strstr(vend, "nvidia") || strstr(vend, "NVDEC"))) {
                 av_buffer_unref(&app->hw_dev);
                 if (i < 0) return false;

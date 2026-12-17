@@ -899,13 +899,13 @@ class Scene:
             'paused': self.is_occluded(),
             'restFps': rest_fps if idle_rest else 0,
             'restBatteryFps': min(rest_fps, REST_BATTERY_FPS) if idle_rest else 0,
-            'onBattery': self.battery,
-            'powerSaver': self.power_saver,
+            'onBattery': self.battery if getattr(self, 'energy_saver', True) else False,
+            'powerSaver': self.power_saver if getattr(self, 'energy_saver', True) else False,
             'pixelBudget': self.pixel_budget(),
             'batteryMode': BATTERY_MODE,
             'resolution': parse_resolution(self.resolution_setting),
             'learnedLevel': int(self.learned.get('level', 0)) if str(self.learned.get('level', 0)).lstrip('-').isdigit() else 0,
-            'counter': COUNTER.exists(),
+            'counter': False if self.preview else COUNTER.exists(),
             'refresh': parse_refresh(env('OMARCHY_AMBIENT_REFRESH')),
         }
 
@@ -969,9 +969,9 @@ class Scene:
             nonlocal cap
             cap = min(cap, rate) if cap else rate
 
-        if self.battery:
-            limit(BATTERY_FPS)
         if getattr(self, 'energy_saver', True):
+            if self.battery:
+                limit(BATTERY_FPS)
             if self.power_saver:
                 limit(POWER_SAVER_BATTERY_FPS if self.battery else POWER_SAVER_FPS)
             rest_fps = getattr(self, 'rest_fps', REST_AC_FPS)
@@ -1033,7 +1033,7 @@ class Scene:
         gpu_busy = self._gpu_meter.sample(t) if self._gpu_meter is not None else None
         cpu_busy = self._cpu_meter.sample(t) if self._cpu_meter is not None else None
         # Do not mutate the AC auto ceiling while battery or power-saver caps FPS.
-        if self.battery or self.power_saver:
+        if getattr(self, 'energy_saver', True) and (self.battery or self.power_saver):
             self._governor_clean_ticks = 0
             self._governor_gpu_over_ticks = 0
             return True
@@ -1292,9 +1292,10 @@ class Scene:
         self.tell(powerSaver=saver, fps=self.effective_fps(), pixelBudget=self.pixel_budget())
 
     def watch(self):
-        COUNTER.parent.mkdir(parents=True, exist_ok=True)
-        self.counter_monitor = Gio.File.new_for_path(str(COUNTER)).monitor_file(Gio.FileMonitorFlags.NONE, None)
-        self.counter_monitor.connect('changed', lambda *_: self.tell(counter=COUNTER.exists()))
+        if not self.preview:
+            COUNTER.parent.mkdir(parents=True, exist_ok=True)
+            self.counter_monitor = Gio.File.new_for_path(str(COUNTER)).monitor_file(Gio.FileMonitorFlags.NONE, None)
+            self.counter_monitor.connect('changed', lambda *_: self.tell(counter=COUNTER.exists()))
         if getattr(self, '_sysfs_platform_profile', False) and PLATFORM_PROFILE is not None:
             try:
                 self.profile_monitor = Gio.File.new_for_path(str(PLATFORM_PROFILE)).monitor_file(
