@@ -269,6 +269,7 @@ struct App {
     // Presentation
     int path;
     OmVdCache cache;
+    const void* cache_hw_frames;  // AVHWFramesContext* the cached VASurfaceIDs belong to
     VAConfigID vpp_cfg;
     VAContextID vpp_ctx;
     VASurfaceID vpp_surf[VPP_RING];
@@ -2125,10 +2126,12 @@ static const char* decoder_open(App* app, double seek_raw) {
 // re-open, and the presentation clock keeps running. A small file whose
 // whole pass was kept in memory (pc_*) replays from there instead: no seek
 // and no read per loop.
+static void destroy_video_buffers_ex(App* app, bool keep_latched, bool keep_vpp);
+
 // Rewinds a looping stream to its first packet after draining EOF.
 // When `hard_reopen` is true (a normal seek or packet-cache pass produced zero
 // frames), abandons the packet cache and reopens the container cleanly so a
-// broken seek index or truncated cache never stalls infinite looping.
+// broken seek index or truncated cache never stalls infinite loops.
 static bool loop_rewind(App* app, bool hard_reopen) {
     if (hard_reopen) {
         pc_abandon(app);
@@ -2153,6 +2156,12 @@ static bool loop_rewind(App* app, bool hard_reopen) {
             if (app->pc_eligible) pc_start(app);
         }
     }
+    // avcodec_flush_buffers can destroy and recreate the VAAPI surface pool
+    // (e.g. libva-v4l2request on Apple AVD), allocating brand-new dma-bufs
+    // under the exact same numeric VASurfaceIDs. Drop cached wl_buffer
+    // wrappers (keeping the currently shown frame latched as an orphan) so the
+    // next loop never re-attaches stale dma-bufs from the previous pass.
+    if (app->cache.count > 0) destroy_video_buffers_ex(app, true, true);
     avcodec_flush_buffers(app->dec);
     app->demux_eof = false;
     app->draining = false;
@@ -2471,6 +2480,7 @@ static void destroy_video_buffers_ex(App* app, bool keep_latched, bool keep_vpp)
         else wl_buffer_destroy(e->buffer);
     }
     memset(&app->cache, 0, sizeof(app->cache));
+    app->cache_hw_frames = NULL;
     bool cur_vpp = false;
     if (keep_vpp && app->vpp_ready) {
         for (int i = 0; i < VPP_RING; i++) cur_vpp |= app->current_buf && app->vpp_buf[i] == app->current_buf;
@@ -2559,6 +2569,10 @@ static int present_frame(App* app, AVFrame* f) {
             app_update_yuv_hint(app, (int)f->colorspace, (int)f->color_range, (int)content.w, (int)content.h);
             hypr_sync_yuv(app);
         }
+        const void* hw_frames = f->hw_frames_ctx ? (const void*)f->hw_frames_ctx->data : NULL;
+        if (app->cache.count > 0 && hw_frames != app->cache_hw_frames)
+            destroy_video_buffers_ex(app, true, true);
+        app->cache_hw_frames = hw_frames;
         OmVdCacheEntry* e = om_vd_cache_find(&app->cache, sid);
         if (!e) {
             // First sight of this pool surface: export it once, wrap it once.
