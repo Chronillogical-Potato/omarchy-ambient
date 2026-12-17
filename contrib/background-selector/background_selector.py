@@ -45,6 +45,7 @@ OMARCHY_CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or H / '.config') / 'oma
 _INIT_OMARCHY_CONFIG = OMARCHY_CONFIG
 USER_THEMES_DIR = OMARCHY_CONFIG / 'themes'
 _INIT_USER_THEMES_DIR = USER_THEMES_DIR
+os.environ.setdefault('OMARCHY_PATH', '/usr/share/omarchy')
 SYSTEM_THEMES_DIR = Path(os.environ.get('OMARCHY_PATH') or '/usr/share/omarchy') / 'themes'
 _INIT_SYSTEM_THEMES_DIR = SYSTEM_THEMES_DIR
 IMAGE_SELECTOR_CACHE = Path(os.environ.get('XDG_CACHE_HOME') or H / '.cache') / 'omarchy/image-selector'
