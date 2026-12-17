@@ -2125,6 +2125,40 @@ static const char* decoder_open(App* app, double seek_raw) {
 // re-open, and the presentation clock keeps running. A small file whose
 // whole pass was kept in memory (pc_*) replays from there instead: no seek
 // and no read per loop.
+// Rewinds a looping stream to its first packet after draining EOF.
+// When `hard_reopen` is true (a normal seek or packet-cache pass produced zero
+// frames), abandons the packet cache and reopens the container cleanly so a
+// broken seek index or truncated cache never stalls infinite looping.
+static bool loop_rewind(App* app, bool hard_reopen) {
+    if (hard_reopen) {
+        pc_abandon(app);
+        if (app->fmt) avformat_close_input(&app->fmt);
+        if (media_open(app, NULL) != NULL) return false;
+        app->pc_eligible = false;
+    } else {
+        if (app->pc_recording && app->pc_n > 0) {
+            app->pc_recording = false;  // a whole pass is in memory now
+            app->pc_complete = true;
+        }
+        if (app->pc_complete) {
+            app->pc_pos = 0;
+            app->pc_replaying = true;
+        } else {
+            int64_t ts = (int64_t)(app->start_time / av_q2d(app->tb));
+            if (av_seek_frame(app->fmt, app->vs, ts, AVSEEK_FLAG_BACKWARD) < 0 &&
+                av_seek_frame(app->fmt, -1, 0, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_BYTE) < 0) {
+                if (app->fmt) avformat_close_input(&app->fmt);
+                if (media_open(app, NULL) != NULL) return false;
+            }
+            if (app->pc_eligible) pc_start(app);
+        }
+    }
+    avcodec_flush_buffers(app->dec);
+    app->demux_eof = false;
+    app->draining = false;
+    return true;
+}
+
 static int decode_next(App* app, AVFrame** out, double* raw, double* dur) {
     AVFrame* f = frame_get(app);  // a pooled struct: no allocation per frame
     if (!f) return AVERROR(ENOMEM);
@@ -2139,49 +2173,43 @@ static int decode_next(App* app, AVFrame** out, double* raw, double* dur) {
             *out = f;
             return 1;
         }
-        if (r == AVERROR_EOF) {
-            if (!app->loop || app->in_intro || ++wraps > 1) {
+        bool drain_done = (r == AVERROR(EAGAIN) && app->demux_eof && app->draining);
+        if (r == AVERROR_EOF || drain_done) {
+            if (!app->loop || app->in_intro) {
                 frame_put(app, &f);
-                return wraps > 1 ? AVERROR_INVALIDDATA : 0;
+                return 0;
             }
-            om_vd_loop_wrap(&app->lclock);
-            if (app->pc_recording && app->pc_n > 0) {
-                app->pc_recording = false;  // a whole pass is in memory now
-                app->pc_complete = true;
+            if (++wraps > 2) {
+                frame_put(app, &f);
+                return AVERROR_INVALIDDATA;
             }
-            if (app->pc_complete) {
-                app->pc_pos = 0;
-                app->pc_replaying = true;
-            } else {
-                int64_t ts = (int64_t)(app->start_time / av_q2d(app->tb));
-                if (av_seek_frame(app->fmt, app->vs, ts, AVSEEK_FLAG_BACKWARD) < 0)
-                    av_seek_frame(app->fmt, -1, 0, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_BYTE);
-                if (app->pc_eligible) pc_start(app);
+            if (wraps == 1) om_vd_loop_wrap(&app->lclock);
+            if (!loop_rewind(app, wraps > 1)) {
+                frame_put(app, &f);
+                return AVERROR(EIO);
             }
-            avcodec_flush_buffers(app->dec);
-            app->demux_eof = false;
-            app->draining = false;
             continue;
         }
         if (r != AVERROR(EAGAIN)) {
+            if (app->demux_eof && app->loop && !app->in_intro && ++wraps <= 2) {
+                if (wraps == 1) om_vd_loop_wrap(&app->lclock);
+                if (loop_rewind(app, wraps > 1)) continue;
+            }
             frame_put(app, &f);
             return r;
         }
         if (app->demux_eof) {
-            if (app->draining) {  // a decoder that never reports EOF after a flush packet
-                frame_put(app, &f);
-                return AVERROR_INVALIDDATA;
-            }
-            avcodec_send_packet(app->dec, NULL);
-            app->draining = true;
+            int sr = avcodec_send_packet(app->dec, NULL);
+            if (sr != AVERROR(EAGAIN)) app->draining = true;
             continue;
         }
-        if (app->pc_replaying) {
+        bool from_cache = app->pc_replaying;
+        if (from_cache) {
             if (app->pc_pos >= app->pc_n) {
                 app->demux_eof = true;
                 continue;
             }
-            r = av_packet_ref(app->pkt, app->pc[app->pc_pos++]);
+            r = av_packet_ref(app->pkt, app->pc[app->pc_pos]);
             if (r < 0) {
                 frame_put(app, &f);
                 return r;
@@ -2205,6 +2233,7 @@ static int decode_next(App* app, AVFrame** out, double* raw, double* dur) {
         }
         r = avcodec_send_packet(app->dec, app->pkt);
         av_packet_unref(app->pkt);
+        if (from_cache && r != AVERROR(EAGAIN)) app->pc_pos++;
         if (r < 0 && r != AVERROR(EAGAIN) && r != AVERROR_INVALIDDATA) {
             frame_put(app, &f);
             return r;
@@ -2879,6 +2908,10 @@ static void video_tick(App* app) {
                     char why[128];
                     snprintf(why, sizeof(why), "decode failed: %s", av_err2str(r));
                     fail_or_fallback(app, why);
+                } else {
+                    // Always re-arm the frame timer on transient errors: tfd_frame was
+                    // drained on entry, so returning without arming it would sleep forever.
+                    arm_frame(app, now_mono() + 0.05);
                 }
                 return;
             }
@@ -2927,6 +2960,11 @@ static void video_tick(App* app) {
         }
         if (n == 0) {
             app->stalled = true;  // no output drew the last frame yet: wait for a frame callback
+            bool any_cb = false;
+            for (const Output* o = app->outputs; o; o = o->next) any_cb |= o->frame_cb != NULL;
+            // At <= 30 fps no frame callback is armed during steady playback; arm a
+            // short timer retry so poll() never sleeps forever without a callback.
+            if (!any_cb) arm_frame(app, now_mono() + 0.05);
             return;
         }
         app->pending = NULL;
