@@ -191,53 +191,17 @@ and:
 - remembers the active live background in `~/.config/omarchy/ambient/background.conf` and restores it automatically on the next login (`omarchy-ambient restore`);
 - ends and clears the saved choice when you run `omarchy-ambient stop` or set an ordinary background or theme.
 
-### Video wallpapers without GL
+### Video wallpapers without GL (zero-`mpv` `vdirect`)
 
-A muted video plays in `omarchy-ambient-vdirect`, a process that links only
-`wayland-client`, `libva` and FFmpeg's libraries: no libmpv, EGL, GL or Mesa.
-One VAAPI decode feeds every monitor, and the decoded surfaces go to the
-compositor as dmabufs, each wrapped once and reused:
+Video wallpapers, screensavers, intros, GIFs, and selector previews play in `omarchy-ambient-vdirect`, a single C process linking only `wayland-client`, `libva`, `libdav1d`, `zlib`, and a slim static FFmpeg build — **no `libmpv`, no EGL, no GL, no PipeWire at link time** (EGL and PipeWire load via `dlopen` only on paths that need them):
 
-- `vaapi-nv12`, when the compositor samples NV12 on layer surfaces
-  (`hyprctl ambient caps` reports `nv12_ext=1` with
-  [omarchy-hyprland-ambient](docs/hyprland-plugin.md)): the decoder's own
-  surfaces, with no conversion at all;
-- `vaapi-vpp`, on a stock compositor whose driver has VAAPI VideoProc
-  (Intel, AMD): one hardware pass to BGRX into a ring of three surfaces.
-
-Loops seek back at the packet level and keep the clock running, so the seam
-neither freezes nor jumps. Crossfades from and to stills use a sub-surface
-with `wp_alpha_modifier_v1`. A covered or switched-off monitor stops the
-decode at once; after 5 seconds hidden the decoder is let go entirely and
-the last frame stays on screen until the background shows again.
-
-Background clips play muted unless their source sets `audio=on`, so a clip
-that carries a sound track still plays here. The decode pool is sized from
-the stream's own reference frames (H.264, HEVC, VP9); with 2.5 GiB of RAM or
-less it keeps the smaller `--low-ram` margin by itself, and on Intel Gen6 to
-Gen7.5 (Sandy Bridge, Ivy Bridge, Haswell) it asks libva for `i965` up front
-unless `LIBVA_DRIVER_NAME` is set. At 45 fps or less the frame timer alone
-paces presentation (no frame callbacks), and housekeeping sleeps until
-something needs it: steady playback wakes for its frame timer and the
-compositor's buffer releases, not for polling.
-
-A looping clip is damaged only where its picture changes. The first time a
-clip loops, an idle-priority child decodes it once in software and records
-which 64-pixel tiles differ from one frame to the next; the map (a few KiB)
-is kept beside the video cache. Decoding is bit exact, so the frames on
-screen are the same pixel for pixel, while the compositor redraws (and
-re-blurs under a translucent bar) only the parts that move. A frame that
-changes more than about a third of the picture is damaged whole, as before.
-`OMARCHY_AMBIENT_VDIRECT_TILE_DAMAGE=0` turns this off.
-
-Anything it cannot play before its first frame (a clip with sound, the
-selector's previews, a codec or driver without VAAPI, a compositor that
-imports neither path) it hands to `omarchy-ambient-video` (libmpv), with the
-same arguments, before a surface exists. `OMARCHY_AMBIENT_VIDEO_BACKEND`
-chooses: `auto` (the default), `vdirect` or `mpv`;
-`OMARCHY_AMBIENT_VDIRECT_PATH` forces `nv12` or `vpp`.
-`omarchy-ambient-vdirect --probe <clip>` reports, without a compositor, what
-this machine's driver decodes and exports.
+- **Path A (`vaapi-nv12`)**: zero-copy decoder dmabuf scanout when the compositor samples NV12 on layer surfaces (`hyprctl ambient caps` reports `nv12_ext=1` with [omarchy-hyprland-ambient](docs/hyprland-plugin.md), which also adds per-surface RGB10_A2 HDR color-management blit so SDR videos never look washed out on HDR displays). Runs at **7–12 MiB PSS** on Intel HD 4000 and **10 MiB PSS** on Apple Silicon with `ambient.so`.
+- **Path B (`vaapi-vpp`)**: single hardware VideoProc pass to BGRX on stock Intel/AMD compositors.
+- **Path C (`lazy-egl`)**: on-demand `dlopen` EGL/GLES2 YUV upload on Apple Silicon stock Hyprland (**34–37 MiB PSS** vs **147–151 MiB** with `libmpv`).
+- **Path D (`wl_shm`)**: CPU decode (`libdav1d` AV1, H.264, HEVC, VP8/VP9, native GIF/APNG) into `wl_shm` with **zero NVIDIA/CUDA/VAAPI touch** on NVIDIA hosts (**37.9 MiB PSS** on RTX 3070 Ti vs **335.8 MiB** `libmpv`, 0 Xid).
+- **On-demand audio (`dlopen` PipeWire)**: clips with `audio=on` play synchronized audio via `libpipewire` loaded only when unmuted (**38–40 MiB PSS** on Apple Silicon, **50.5 MiB** on NVIDIA, `0` `libmpv` maps).
+- **Exact tile damage (`tile_damage.h`)**: looping clips compute a tiny 64 px tile-change map once at idle priority so Hyprland only redraws and re-blurs tiles that actually move (`OMARCHY_AMBIENT_VDIRECT_TILE_DAMAGE=0` disables it).
+- **Zero-restart IPC `load` hot-swap**: switching themes with video loops swaps clips in place inside the same `vdirect` process (verified across **12 consecutive video themes** on a 2012 Mac mini with 0 restarts and 0 stalls).
 
 To leave FFmpeg's shared libraries out of the process too, build the slim
 static FFmpeg it needs once (it downloads only when asked) and link it:
@@ -254,11 +218,45 @@ sources) to split packets with small padding when a VAAPI device decodes,
 as FFmpeg's HEVC decoder already does: no per-frame slice copy into a
 256 KiB RBSP buffer.
 
-### Performance & optimization
+### Performance & optimization (`v0.8.0`)
 
-Measured live across Apple M2 Pro (`3456×2234@120Hz`, scale 2, Asahi AGX), MacBook Pro 2015 (`2560×1600@60Hz`, Iris 6100), Mac mini Late 2012 (`1920×1080@60Hz`, 1.8 GiB RAM, HD 4000), and NVIDIA RTX 3070 Ti (`omarchy-ambient 0.7.4` + `omarchy-ttfx-layer 0.5.2` + optional [`omarchy-hyprland-ambient 0.1.3`](docs/hyprland-plugin.md)):
+Measured live across **10 distinct Apple Silicon models in the Omarchy Mac Lab** (`140/140 PASS`, 0 FAIL), **Mac mini Late 2012** (`1920×1080@60Hz`, 1.8 GiB RAM, Intel HD 4000), **MacBook Pro 2015** (Iris 6100), **Apple M2 Pro** (`3456×2234@120Hz`), and **NODE NVIDIA RTX 3070 Ti** (`omarchy-ambient 0.8.0` + `omarchy-ttfx-layer` zero-GTK4 + optional [`omarchy-hyprland-ambient`](docs/hyprland-plugin.md)):
 
-#### Legacy & mid-tier Intel qualification (`0.7.3 / 0.5.1 / 0.1.2` → `0.7.4 / 0.5.2 / 0.1.3`)
+![omarchy-ambient v0.8.0 Performance Breakthrough](docs/benchmarks/v080-evolution-deck.png)
+
+![Omarchy Mac Lab 10-Model Apple Silicon Matrix](docs/benchmarks/v080-maclab-10models.png)
+
+#### Headline `v0.8.0` wins (real hardware, 0 capability loss)
+
+| Subsystem | Legacy / Before | Now (`v0.8.0`) | Gain |
+|---|---|---|---|
+| **Video wallpaper (`vdirect`, zero `libmpv`)** | 147–151 MiB (Mac) · 335.8 MiB (NVIDIA) | **7–12 MiB** (HD 4000) · **10 MiB** (Mac + `ambient.so`) · **34–37 MiB** (stock Mac) · **37.9 MiB** (NVIDIA, 0 Xid) | **−76% to −97% RAM** |
+| **Unmuted video + PipeWire (`dlopen`)** | 335.8 MiB (`libmpv`) | **37.6–39.9 MiB** (10/10 Macs) · **50.5 MiB** (NVIDIA) | **−85% to −88% RAM** |
+| **Native GLES 3.0 3D & custom `.frag` shaders** | ~265 MiB (WebKitGTK) | **19–23 MiB PSS** (`0.0–0.5%` CPU) | **−92% RAM** |
+| **Occluded HTML WebKit (cgroup2 zram reclaim)** | 262–268 MiB active (0 reclaim) | **28–32 MiB PSS** (single display, `alive=yes`, `scene_host.pyc`) | **−88% to −89% RAM** |
+| **CLI `omarchy-ambient list` (41 scenes)** | ~1,050 ms (fork pipelines) | **28.6–57.6 ms** (Apple Silicon) · **54.6 ms** (NODE) · **124.1 ms** (2012 Mac mini) | **8.5× to 17× faster** |
+| **SVG Parallax (`kyoto-nocturne`) cold → warm** | 1.55 s cold / 265 MiB WebKit | **0.15 s warm** (`#120+#121` HiDPI cache: **0 misses on 10/10 Macs + mini**), **22–24 MiB PSS** | **10.3× faster · −91% RAM** |
+| **TTFx ASCII scenes (`ttfx-bg-rs`, zero-GTK4)** | GTK4 default build + `powerprofilesctl` | **30–32 MiB PSS** (single-display Mac / 31 MiB on 2012 mini), `busctl` power query (**−98% CPU**) | **−8 MiB PSS · −60 ms startup** |
+| **Native GIF / APNG (`vdirect`)** | 335.8 MiB (`libmpv`) | **5.1 MiB PSS** (NODE) | **−98.5% RAM** |
+
+#### Omarchy Mac Lab — 10-Model Apple Silicon Qualification (`v0.8.0`, `140/140 PASS`)
+
+Every run is self-cleaning (`0` packages installed, `0` QML selector errors, `0` duplicate SVG `#120+#121` cache misses across all 10 models):
+
+| Model (RAM) | Mac Lab Job ID | CLI `list` | SVG Cache | Video `vdirect` (`mpv=0`) | PipeWire `dlopen` | `.frag` GLES3 | HTML WebKit (`pyc=1` → occl.) | SVG / GL / TTFx PSS |
+|---|---|---|---|---|---|---|---|---|
+| **MacBook Neo** (8 GB) | `j1218-192316-5e01` | 34.3 ms | 8→8 (0 miss) | 34 MiB (1.5% CPU) | 38.3 MiB | 20 MiB | 264 → **28 MiB** (−89%) | 23 / 21 / 30 MiB |
+| **M1 Pro 14″** (16 GB, 2-mon 3K+4K) | `j1218-192317-9ca6` | 42.6 ms | 7→7 (0 miss) | 34 MiB (1.0% CPU) | 37.7 MiB | 37 MiB | 383 → 218 MiB *(eDP recl.)* | 41 / 38 / 54 MiB |
+| **M2 Air 15″** (8 GB) | `j1218-192316-5df0` | 53.8 ms | 7→7 (0 miss) | 35 MiB (1.5% CPU) | 39.3 MiB | 20 MiB | 267 → **32 MiB** (−88%) | 23 / 21 / 31 MiB |
+| **M2 MBP 13″ Touch Bar** (16 GB) | `j1218-192318-5235` | 39.1 ms | 7→7 (0 miss) | 35 MiB (1.0% CPU) | 39.3 MiB | 22 MiB | 267 → **32 MiB** (−88%) | 23 / 21 / 31 MiB |
+| **M2 Pro 14″** (16 GB) | `j1218-192319-47ba` | 56.7 ms | 7→7 (0 miss) | 37 MiB (1.0% CPU) | 39.2 MiB | 22 MiB | 267 → **32 MiB** (−88%) | 23 / 21 / 31 MiB |
+| **M2 Max** (32 GB) | `j1218-192319-d996` | 35.0 ms | 7→7 (0 miss) | 35 MiB (1.0% CPU) | 37.6 MiB | 21 MiB | 263 → **28 MiB** (−89%) | 21 / 20 / 30 MiB |
+| **M3 Air 13″** (16 GB) | `j1218-192320-5f92` | 35.4 ms | 8→8 (0 miss) | 35 MiB (1.0% CPU) | 38.0 MiB | 19 MiB | 264 → **28 MiB** (−89%) | 22 / 21 / 30 MiB |
+| **M3 Pro 14″** (18 GB + `ambient.so`) | `j1218-192320-030f` | **28.6 ms** | 8→8 (0 miss) | **10 MiB** (0.0% CPU) | 39.6 MiB | 22 MiB | 267 → **31 MiB** (−88%) | 24 / 21 / 32 MiB |
+| **M4 Base 14″** (16 GB) | `j1218-192320-fe70` | 57.6 ms | 8→8 (0 miss) | 37 MiB (1.0% CPU) | 39.9 MiB | 23 MiB | 268 → **32 MiB** (−88%) | 24 / 22 / 32 MiB |
+| **M4 Max 16″** (36 GB + `ambient.so`) | `j1218-192320-cafc` | 31.9 ms | 8→8 (0 miss) | **10 MiB** (0.0% CPU) | 38.2 MiB | 20 MiB | 262 → **29 MiB** (−89%) | 23 / 21 / 30 MiB |
+
+#### Legacy & mid-tier Intel qualification (`0.7.3` → `0.7.4` → `0.8.0`)
 | Hardware & Scene | Before | Now (`0.7.4 / 0.5.2 / 0.1.3`) | Improvement |
 |---|---|---|---|
 | **Mac mini 2012 (1.8 GiB, HD 4000)** · `ttfx:abyss` (`auto`) | 21.1 % CPU · 97.9 % GPU · 64 °C | **5.5 % CPU · 32.7 % GPU · 53 °C** *(15 fps)* | **−74 % CPU · −67 % GPU · −11 °C** |
