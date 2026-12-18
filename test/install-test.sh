@@ -18,7 +18,9 @@ make -s -C "$ROOT" install DESTDIR="$b/ambient" PREFIX= >/dev/null
 echo 9.9.9 >"$b/VERSION"
 printf '#!/bin/bash\n' >"$b/selector/omarchy-ttfx-layer"
 chmod +x "$b/selector/omarchy-ttfx-layer"
-touch "$b/selector/background_selector.py" "$b/posters/demo.jpg" "$b/plugin/manifest.json"
+printf '#!/bin/bash\n' >"$b/selector/omarchy-ambient-selector"
+chmod +x "$b/selector/omarchy-ambient-selector"
+touch "$b/posters/demo.jpg" "$b/plugin/manifest.json"
 printf '#!/bin/bash\n' >"$b/plugin/bin/list.sh"
 printf 'name=Demo\n' >"$b/sources/demo/source.conf"
 bundle=omarchy-ambient-bundle-$(uname -m).tar.gz
@@ -54,6 +56,7 @@ assert "the plugin is in place" test -x "$XDG_CONFIG_HOME/omarchy/plugins/avilla
 assert "the poster is in the cache" test -f "$HOME/.cache/omarchy/ambient-selector/demo.jpg"
 assert "the command is on the path" test -x "$HOME/.local/bin/omarchy-ambient"
 assert "the selector command is on the path" test -x "$HOME/.local/bin/omarchy-ambient-select"
+assert "the selector wrapper runs the native binary without Python" bash -c "grep -q 'omarchy-ambient-selector' '$HOME/.local/bin/omarchy-ambient-select' && ! grep -q 'python' '$HOME/.local/bin/omarchy-ambient-select'"
 assert "a shell on this version needs no restart" test ! -e "$HOME/selector-restarts"
 assert_eq "the old name is an alias" "$(readlink "$HOME/.local/bin/omarchy-ambient-background-select")" omarchy-ambient-select
 assert_eq "it waits for the shell to know the plugin" "$(cat "$scratch/tries")" 3

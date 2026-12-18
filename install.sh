@@ -343,7 +343,7 @@ command -v hyprctl >/dev/null || die "this needs Omarchy on Hyprland"
 plugins || die "this needs Omarchy 4.0 or newer"
 
 missing=()
-for pair in curl:curl jq:jq socat:socat inotifywait:inotify-tools python3:python \
+for pair in curl:curl jq:jq socat:socat inotifywait:inotify-tools \
   sha256sum:coreutils tar:tar parec:libpulse; do
   command -v "${pair%%:*}" >/dev/null || missing+=("${pair##*:}")
 done
@@ -373,9 +373,11 @@ tar -xzf "$work/$bundle" -C "$work"
 b=$work/bundle
 [[ -f $b/VERSION ]] || die "$bundle is not a bundle"
 
-renderer=$b/selector/omarchy-ttfx-layer
-absent=$({ ldd "$renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
-[[ -z $absent ]] || die "the renderer needs libraries this system lacks: $absent"
+for req_bin in "$b/selector/omarchy-ttfx-layer" "$b/selector/omarchy-ambient-selector"; do
+  [[ -f $req_bin ]] || continue
+  absent=$({ ldd "$req_bin" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
+  [[ -z $absent ]] || die "$(basename "$req_bin") needs libraries this system lacks: $absent"
+done
 
 # What the first install replaces is kept; later runs replace their own files.
 first=true
@@ -433,8 +435,15 @@ if [[ -f $gl_renderer ]]; then
   [[ -z $absent ]] ||
     say "The native GLES 3.0 renderer lacks libraries here (${absent% }): 3D scenes fall back to WebKitGTK until EGL/GLESv2 are installed."
 fi
+web_renderer=$HOME/.local/lib/omarchy-ambient/web/omarchy-ambient-web
+if [[ -f $web_renderer ]]; then
+  absent=$({ ldd "$web_renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
+  [[ -z $absent ]] ||
+    say "The native HTML host lacks libraries here (${absent% }): HTML scenes need webkit2gtk-4.1."
+fi
 
 # Unlink first: a running scene keeps its old copy, and Linux refuses to overwrite it.
+rm -rf "$selector/background_selector.py" "$selector/run-preview.py" "$selector/__pycache__"
 for file in "$b"/selector/*; do
   rm -f "$selector/$(basename "$file")"
   cp "$file" "$selector/"
@@ -501,7 +510,7 @@ if [[ -x \$OMARCHY_AMBIENT_BIN ]]; then
     --restore)       (( \$# == 1 )) && exec "\$OMARCHY_AMBIENT_BIN" restore ;;
   esac
 fi
-exec python3 "$selector/background_selector.py" "\$@"
+exec "$selector/omarchy-ambient-selector" "\$@"
 SCRIPT
 chmod +x "$bindir/omarchy-ambient-select"
 # The first name of this command, and the one the plugin calls.

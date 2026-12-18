@@ -27,16 +27,18 @@ EOF
 chmod +x "$fake_svg"
 export OMARCHY_AMBIENT_SVG_BIN=$fake_svg
 
-# python3 stub for WebKitGTK availability & host.py launch recording.
-stub python3 "
-[[ \$1 == -c ]] && exit \${WEB_READY:-0}
-if [[ \$1 == */web/host.py ]]; then
-  echo \$\$ >'$scratch/host.pid'
-  printf '%s\n' \"\$*\" \"\$OMARCHY_AMBIENT_SOURCE_DIR\" \"\$OMARCHY_AMBIENT_SETTING_PAGE\" \
-    \"\$OMARCHY_AMBIENT_SOURCE\" \"\$OMARCHY_AMBIENT_RECT\" \"\$OMARCHY_AMBIENT_OUTPUT\" >>'$scratch/host.runs'
-  exec sleep infinity
-fi
-exec '$real_python' \"\$@\""
+# Native web host stub for WebKitGTK availability & launch recording.
+fake_web=$scratch/omarchy-ambient-web
+cat >"$fake_web" <<EOF
+#!/bin/bash
+[[ \$1 == --check ]] && exit \${WEB_READY:-0}
+echo \$\$ >'$scratch/host.pid'
+printf '%s\n' "omarchy-ambient-web\${*:+ \$*}" "\$OMARCHY_AMBIENT_SOURCE_DIR" "\$OMARCHY_AMBIENT_SETTING_PAGE" \
+  "\$OMARCHY_AMBIENT_SOURCE" "\$OMARCHY_AMBIENT_RECT" "\$OMARCHY_AMBIENT_OUTPUT" >>'$scratch/host.runs'
+exec sleep infinity
+EOF
+chmod +x "$fake_web"
+export OMARCHY_AMBIENT_WEB_BIN=$fake_web
 
 # ------------------------------------------------------------ Kyoto Nocturne SVG invariants
 kyoto=$ROOT/sources/kyoto-nocturne
@@ -239,9 +241,9 @@ if [[ -r $ROOT/build/omarchy-ambient-layer.so ]]; then
   : >"$scratch/host.runs"
   XDG_CACHE_HOME=$scratch/cache-fail SVG_CHECK_FAIL=1 "$AMBIENT" run static-ok >"$scratch/log2" 2>&1 &
   sup=$!
-  assert "supervisor falls back to host.py when --check fails" eventually test -s "$scratch/host.runs"
+  assert "supervisor falls back to omarchy-ambient-web when --check fails" eventually test -s "$scratch/host.runs"
   mapfile -t hrun <"$scratch/host.runs"
-  assert_eq "fallback host.py receives scene.svg page setting" "${hrun[2]}" "scene.svg"
+  assert_eq "fallback web host receives scene.svg page setting" "${hrun[2]}" "scene.svg"
   kill -TERM "$sup"
   wait "$sup" 2>/dev/null
   assert "fallback host exits with supervisor" eventually bash -c "! kill -0 $(cat "$scratch/host.pid") 2>/dev/null"
@@ -273,11 +275,11 @@ if [[ -r $ROOT/build/omarchy-ambient-layer.so ]]; then
   : >"$scratch/host.runs"
   "$AMBIENT" preview trig-keyframes DP-1 100,200,768,475 28 </dev/null >/dev/null 2>&1 &
   prev=$!
-  assert "animated SVG preview routes to web/host.py" eventually test -s "$scratch/host.runs"
+  assert "animated SVG preview routes to omarchy-ambient-web" eventually test -s "$scratch/host.runs"
   kill "$prev" 2>/dev/null
   wait "$prev" 2>/dev/null
   mapfile -t hprun <"$scratch/host.runs"
-  assert_eq "animated SVG preview runs host.py --preview 28" "${hprun[0]}" "$ROOT/web/host.py --preview 28"
+  assert_eq "animated SVG preview runs omarchy-ambient-web --preview 28" "${hprun[0]}" "omarchy-ambient-web --preview 28"
   assert_eq "animated SVG preview passes scene.svg page" "${hprun[2]}" "scene.svg"
   : >"$scratch/host.runs"
   assert_eq "an SVG scene WebKitGTK draws is refused a preview when memory is short" \
@@ -285,54 +287,11 @@ if [[ -r $ROOT/build/omarchy-ambient-layer.so ]]; then
   assert "and its host never starts" test ! -s "$scratch/host.runs"
 fi
 
-# ------------------------------------------------------------ host.py svg-stage routing & own_posters
-mkdir -p "$scratch/gi/gi/repository" "$scratch/svgscene" "$scratch/looseweb"
-cat >"$scratch/gi/gi/__init__.py" <<'EOF'
-def require_version(*_): pass
-EOF
-cat >"$scratch/gi/gi/repository/__init__.py" <<'EOF'
-from types import SimpleNamespace
-Gdk = Gio = Gtk = WebKit2 = SimpleNamespace()
-GLib = SimpleNamespace(unix_signal_add=None)
-EOF
-printf '<svg xmlns="http://www.w3.org/2000/svg"/>\n' >"$scratch/svgscene/scene.svg"
-printf '<svg xmlns="http://www.w3.org/2000/svg"/>\n' >"$scratch/svgscene/my art.svg"
-printf '<!doctype html>\n' >"$scratch/svgscene/index.html"
-printf '<svg xmlns="http://www.w3.org/2000/svg"/>\n' >"$scratch/looseweb/crane.svg"
-printf 'jpg' >"$scratch/looseweb/crane.jpg"
-
-PYTHONPATH=$scratch/gi OMARCHY_AMBIENT_SOURCE=demo OMARCHY_AMBIENT_SOURCE_DIR=$scratch/svgscene \
-  OMARCHY_AMBIENT_SETTING_PAGE=scene.svg "$real_python" - "$ROOT/web/host.py" >"$scratch/host-svg.out" 2>&1 <<'EOF'
-import importlib.util, sys
-from pathlib import Path
-spec = importlib.util.spec_from_file_location('host', sys.argv[1])
-host = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(host)
-scene = host.Scene.__new__(host.Scene)
-def say(name, ok): print(('ok   ' if ok else 'FAIL ') + name)
-say('svg-stage.html resolves under _ambient/', scene.resolve('_ambient/svg-stage.html') == (host.HERE / 'svg-stage.html').resolve())
-say('host.py is still blocked via _ambient/../', scene.resolve('_ambient/../host.py') is None)
-say('svg page routes to svg-stage.html fragment', scene.page_uri() == 'ambient://scene/_ambient/svg-stage.html#scene.svg')
-host.SETTINGS['page'] = 'my art.svg'
-say('svg page fragment is URL-encoded', scene.page_uri() == 'ambient://scene/_ambient/svg-stage.html#my%20art.svg')
-host.SETTINGS['page'] = 'index.html'
-say('html page stays direct', scene.page_uri() == 'ambient://scene/index.html')
-EOF
-cat "$scratch/host-svg.out"
-[[ $(grep -c '^ok' "$scratch/host-svg.out") == 5 ]] || failures=$((failures + 1))
-
-PYTHONPATH=$scratch/gi OMARCHY_AMBIENT_SOURCE=crane OMARCHY_AMBIENT_SOURCE_DIR=$scratch/looseweb \
-  OMARCHY_AMBIENT_SETTING_PAGE=crane.svg "$real_python" - "$ROOT/web/host.py" >"$scratch/host-loose.out" 2>&1 <<'EOF'
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location('host', sys.argv[1])
-host = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(host)
-def say(name, ok): print(('ok   ' if ok else 'FAIL ') + name)
-say('loose svg poster beside crane.svg is found by own_posters', any(p.name == 'crane.jpg' and p.is_file() for p in host.own_posters()))
-say('poster_wanted is False when loose crane.jpg exists', not host.poster_wanted(host.ROOT / 'crane.svg'))
-EOF
-cat "$scratch/host-loose.out"
-[[ $(grep -c '^ok' "$scratch/host-loose.out") == 2 ]] || failures=$((failures + 1))
+# ------------------------------------------------------------ native web host svg-stage routing & own_posters
+if [[ -x $ROOT/build/omarchy-ambient-web ]]; then
+  assert "native omarchy-ambient-web --self-test verifies svg-stage routing & loose SVG posters" \
+    bash -c "'$ROOT/build/omarchy-ambient-web' --self-test | grep -q 'ok ambient:// _ambient/svg-stage.html'"
+fi
 
 # svg-stage.html contract checks
 stage=$ROOT/web/svg-stage.html

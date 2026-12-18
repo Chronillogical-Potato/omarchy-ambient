@@ -2,7 +2,7 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 # The selector plugin loads from a directory named after it: the shell caches
 # QML by path, so a new release must not reuse the old one.
-VERSION ?= 0.7.4
+VERSION ?= 0.8.1
 
 BUILD := build
 VENDOR := vendor/gtk4-layer-shell
@@ -83,6 +83,7 @@ VDIRECT_OPT_LDFLAGS :=
 endif
 
 CFLAGS ?= -O2
+CXXFLAGS ?= -O2
 CFLAGS += -std=gnu11 -fPIC -Wall -I$(BUILD) -I$(VENDOR)/src $(shell pkg-config --cflags wayland-client)
 LDLIBS := $(shell pkg-config --libs wayland-client)
 
@@ -98,7 +99,15 @@ WPE_SOURCES := web/omarchy-ambient-wpe.c $(call protocol_glue,$(WPE_XML))
 WPE_DEPS := wpe-webkit-2.0 wpe-platform-2.0 wayland-client
 HAVE_WPE := $(shell pkg-config --exists $(WPE_DEPS) 2>/dev/null && echo yes)
 
+# Native C11 WebKit2GTK 4.1 host for HTML/Three.js scenes (zero Python).
+WEB := $(BUILD)/omarchy-ambient-web
+WEB_SOURCES := web/omarchy-ambient-web.c
+WEB_DEPS := webkit2gtk-4.1 gtk+-3.0 gio-2.0 glib-2.0
+HAVE_WEB := $(shell pkg-config --exists $(WEB_DEPS) 2>/dev/null && echo yes)
+
 SELECTOR := contrib/background-selector
+SELECTOR_BIN := $(BUILD)/omarchy-ambient-selector
+SELECTOR_SRC := $(SELECTOR)/selector.cpp
 NATIVE_SRC := $(SELECTOR)/live-preview/native/AmbientCells
 NATIVE := $(BUILD)/native/libambientcells.so
 QT_MODULES := Qt6Quick Qt6Qml Qt6Gui
@@ -113,7 +122,7 @@ MORPH_QSB := $(SHADER_DIR)/morphcard.frag.qsb
 QSB_TARGETS := --glsl "100 es,120,150,300 es" --hlsl 50 --msl 12
 HAVE_QSB := $(shell [ -x $(QT_LIBEXEC)/bin/qsb ] && echo yes)
 
-all: $(LAYER) $(DISMISS) $(SVG) $(GL) video vdirect wpe native shaders
+all: $(LAYER) $(DISMISS) $(SVG) $(GL) $(SELECTOR_BIN) web video vdirect wpe native shaders
 
 $(BUILD):
 	mkdir -p $@
@@ -167,13 +176,32 @@ ifeq ($(HAVE_WPE),yes)
 wpe: $(WPE)
 else
 wpe:
-	@echo "No wpewebkit development files: HTML scenes use web/host.py (WebKitGTK)" >&2
+	@echo "No wpewebkit development files: HTML scenes use omarchy-ambient-web (WebKitGTK)" >&2
 endif
 
 $(WPE): $(WPE_SOURCES) $(call protocol_headers,$(WPE_XML))
 	$(CC) $(CFLAGS) -Wextra -Wno-unused-parameter $(shell pkg-config --cflags $(WPE_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(WPE_SOURCES) $(shell pkg-config --libs $(WPE_DEPS)) -lm
 	@if command -v readelf >/dev/null 2>&1 && readelf -d $@ | grep NEEDED | grep -Eq 'libgtk|libgdk|libEGL|libGLES|libGL\.|libwayland-egl|libpython'; then \
 		echo "$@ must not link GTK, EGL, GLES, wayland-egl or Python:" >&2; \
+		readelf -d $@ | grep NEEDED >&2; rm -f $@; exit 1; fi
+
+ifeq ($(HAVE_WEB),yes)
+web: $(WEB)
+else
+web:
+	@echo "No webkit2gtk-4.1 development files: native WebKitGTK HTML host unavailable" >&2
+endif
+
+$(WEB): $(WEB_SOURCES) | $(BUILD)
+	$(CC) $(CFLAGS) -Wextra -Wno-unused-parameter $(shell pkg-config --cflags $(WEB_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(WEB_SOURCES) $(shell pkg-config --libs $(WEB_DEPS)) -lpthread -lm
+	@if command -v readelf >/dev/null 2>&1 && readelf -d $@ | grep NEEDED | grep -Eq 'libpython'; then \
+		echo "$@ must not link Python:" >&2; \
+		readelf -d $@ | grep NEEDED >&2; rm -f $@; exit 1; fi
+
+$(SELECTOR_BIN): $(SELECTOR_SRC) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -std=c++17 -Wall -Wextra -Wno-unused-parameter $(LDFLAGS) -Wl,--as-needed -o $@ $(SELECTOR_SRC) -lpthread
+	@if command -v readelf >/dev/null 2>&1 && readelf -d $@ | grep NEEDED | grep -Eq 'libpython'; then \
+		echo "$@ must not link Python:" >&2; \
 		readelf -d $@ | grep NEEDED >&2; rm -f $@; exit 1; fi
 
 # The GPU painter for the carousel previews. Without Qt's development files
@@ -205,7 +233,7 @@ endif
 
 install: install-core install-selector
 
-install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) video vdirect wpe
+install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) web video vdirect wpe
 	install -Dm755 bin/omarchy-ambient $(DESTDIR)$(PREFIX)/bin/omarchy-ambient
 	install -Dm755 $(LAYER) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-layer.so
 	install -Dm755 $(DISMISS) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-dismiss
@@ -220,15 +248,14 @@ install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) video vdirect wpe
 	if [ -x $(WPE) ]; then \
 		install -Dm755 $(WPE) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/omarchy-ambient-wpe; \
 	fi
+	if [ -x $(WEB) ]; then \
+		install -Dm755 $(WEB) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/omarchy-ambient-web; \
+	fi
 	mkdir -p $(DESTDIR)$(PREFIX)/share/omarchy-ambient
 	cp -r sources $(DESTDIR)$(PREFIX)/share/omarchy-ambient/
-	# The host of HTML scenes, the runtime it puts in front of them, and the
-	# Three.js they import.
-	install -Dm755 web/host.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/host.py
-	install -Dm644 web/scene_host.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/scene_host.py
-	# host.py runs scene_host.py's cached code: compile it now, where the
-	# installed tree may be read-only later.
-	python3 -m compileall -q -d $(PREFIX)/lib/omarchy-ambient/web $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/scene_host.py >/dev/null 2>&1 || true
+	# The native HTML scene host, the runtime it puts in front of scenes,
+	# and the Three.js they import (remove legacy Python host files if present).
+	rm -rf $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/host.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/scene_host.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/__pycache__
 	install -Dm644 web/runtime.js $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/runtime.js
 	if [ -f web/svg-stage.html ]; then \
 		install -Dm644 web/svg-stage.html $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/svg-stage.html; \
@@ -241,9 +268,9 @@ install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) video vdirect wpe
 # The background selector: a command, the Omarchy shell plugin it opens, and
 # the posters of the scenes. omarchy-ambient selector enable links the plugin
 # for the user.
-install-selector: native shaders | $(BUILD)
-	install -Dm755 $(SELECTOR)/background_selector.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/background_selector.py
-	install -Dm755 $(SELECTOR)/run-preview.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/run-preview.py
+install-selector: $(SELECTOR_BIN) native shaders | $(BUILD)
+	rm -rf $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/background_selector.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/run-preview.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/__pycache__
+	install -Dm755 $(SELECTOR_BIN) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/omarchy-ambient-selector
 	install -Dm644 $(SELECTOR)/catalog.json $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/catalog.json
 	# The renderer runs the previews under this name.
 	ln -sfn $(PREFIX)/bin/omarchy-ttfx-layer $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/ttfx-ambient-preview
@@ -261,7 +288,7 @@ install-selector: native shaders | $(BUILD)
 		'    --restore)       (( $$# == 1 )) && exec "$$OMARCHY_AMBIENT_BIN" restore ;;' \
 		'  esac' \
 		'fi' \
-		'exec python3 $(PREFIX)/lib/omarchy-ambient/selector/background_selector.py "$$@"' >$(BUILD)/omarchy-ambient-select
+		'exec $(PREFIX)/lib/omarchy-ambient/selector/omarchy-ambient-selector "$$@"' >$(BUILD)/omarchy-ambient-select
 	install -Dm755 $(BUILD)/omarchy-ambient-select $(DESTDIR)$(PREFIX)/bin/omarchy-ambient-select
 	ln -sfn omarchy-ambient-select $(DESTDIR)$(PREFIX)/bin/omarchy-ambient-background-select
 	rm -rf $(PLUGIN_DIR) && mkdir -p $(PLUGIN_DIR)/v$(VERSION)/bin
@@ -289,4 +316,4 @@ test:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all video vdirect wpe native shaders install install-core install-selector uninstall test clean
+.PHONY: all web video vdirect wpe native shaders install install-core install-selector uninstall test clean

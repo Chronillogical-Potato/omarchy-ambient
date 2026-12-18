@@ -5,13 +5,13 @@ entries: **Theme**, **Screensaver**, **Amiga Demos** and **Random**. Random pick
 category and one item per activation, with no timer. Applying always goes through
 `omarchy-ambient`, so its lifecycle, visibility and battery rules stay in charge.
 
-- `background_selector.py` lists the choices and applies them.
+- `selector.cpp` (compiled to `omarchy-ambient-selector`, pure C++17, zero Python)
+  lists the choices, applies them, generates posters/thumbs, and owns `--preview-daemon`.
 - `catalog.json` lists the ASCII scenes, with the non-TTFX ones first. The single
   TTFx effects are choices of the `ttfx` source, `fx:<effect>`.
-- `live-preview/` is an Omarchy shell plugin: a slice carousel with live ASCII
+- `live-preview/` is an Omarchy shell plugin: a slice carousel + tiles grid with live
   previews and static posters for the slices next to the selected one. It calls
   the selector through its `bin/select`, which the install writes.
-- `run-preview.py` owns the preview renderer's process group.
 - The scenes are built-in sources of the engine, in `sources/` at the top of this
   repository.
 - `posters/` holds the still images for the carousel.
@@ -74,7 +74,7 @@ does not establish that the native preview was included.
 ## Tests
 
 ```sh
-python3 contrib/background-selector/test_selector.py
+./build/omarchy-ambient-selector --self-test
 bash contrib/background-selector/tests/native-preview-test.sh
 ```
 

@@ -174,7 +174,7 @@ assert_eq "bundled svg-stage.html resolves from _ambient/svg-stage.html" \
 assert "parent ../ traversal is rejected" bash -c "! OMARCHY_AMBIENT_SOURCE_DIR='$scene_dir' OMARCHY_AMBIENT_WEB_ASSETS_DIR='$ROOT/web' '$BIN' --test-resolve '/../outside.txt' >/dev/null 2>&1"
 assert "URL-encoded %2e%2e%2f traversal is rejected" bash -c "! OMARCHY_AMBIENT_SOURCE_DIR='$scene_dir' OMARCHY_AMBIENT_WEB_ASSETS_DIR='$ROOT/web' '$BIN' --test-resolve '/%2e%2e%2foutside.txt' >/dev/null 2>&1"
 assert "symlink escaping scene directory is rejected" bash -c "! OMARCHY_AMBIENT_SOURCE_DIR='$scene_dir' OMARCHY_AMBIENT_WEB_ASSETS_DIR='$ROOT/web' '$BIN' --test-resolve '/assets/escape.txt' >/dev/null 2>&1"
-assert "traversal out of _ambient/ shared lib is rejected" bash -c "! OMARCHY_AMBIENT_SOURCE_DIR='$scene_dir' OMARCHY_AMBIENT_WEB_ASSETS_DIR='$ROOT/web' '$BIN' --test-resolve '/_ambient/../host.py' >/dev/null 2>&1"
+assert "traversal out of _ambient/ shared lib is rejected" bash -c "! OMARCHY_AMBIENT_SOURCE_DIR='$scene_dir' OMARCHY_AMBIENT_WEB_ASSETS_DIR='$ROOT/web' '$BIN' --test-resolve '/_ambient/../omarchy-ambient-web.c' >/dev/null 2>&1"
 assert "NUL byte %00 injection is rejected" bash -c "! OMARCHY_AMBIENT_SOURCE_DIR='$scene_dir' OMARCHY_AMBIENT_WEB_ASSETS_DIR='$ROOT/web' '$BIN' --test-resolve '/index.html%00.png' >/dev/null 2>&1"
 assert "remote url= blocks local ambient:// file serving" \
   bash -c "! OMARCHY_AMBIENT_SETTING_URL='https://example.com' OMARCHY_AMBIENT_SOURCE_DIR='$scene_dir' OMARCHY_AMBIENT_WEB_ASSETS_DIR='$ROOT/web' '$BIN' --test-resolve '/index.html' >/dev/null 2>&1"

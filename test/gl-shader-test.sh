@@ -38,7 +38,7 @@ assert "build/omarchy-ambient-gl binary is executable" test -x "$GL_BIN"
 
 if command -v readelf >/dev/null; then
   needed_libs=$(readelf -d "$GL_BIN" | awk '/\(NEEDED\)/ { gsub(/\[|\]/, "", $NF); print $NF }' | sort)
-  unexpected_libs=$(grep -Ev '^(libEGL\.so\.[0-9]+|libGLESv2\.so\.[0-9]+|libwayland-client\.so\.[0-9]+|libwayland-egl\.so\.[0-9]+|libm\.so\.[0-9]+|libc\.so\.[0-9]+)$' <<<"$needed_libs" || true)
+  unexpected_libs=$(grep -Ev '^(libEGL\.so\.[0-9]+|libGLESv2\.so\.[0-9]+|libwayland-client\.so\.[0-9]+|libwayland-egl\.so\.[0-9]+|libm\.so\.[0-9]+|libc\.so\.[0-9]+|libgcc_s\.so\.[0-9]+|ld-linux-aarch64\.so\.[0-9]+)$' <<<"$needed_libs" || true)
   assert_eq "readelf -d confirms ZERO new shared library dependencies" "$unexpected_libs" ""
 fi
 

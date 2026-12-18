@@ -19,7 +19,7 @@ assert_eq "sources are listed by order, then name, with their icon" "$("$AMBIENT
 make_source "$user" stars $'name=My Stars' 'exit 0'
 assert_eq "a user's source replaces a bundled one of the same name" "$("$AMBIENT" list | grep stars | cut -f1)" "My Stars"
 
-eval "$(sed -n '/^ensure_dir() {/,/^}/p; /^GL_SCENES=/p; /^gl_bin() {/,/^}/p; /^gl_scene() {/,/^}/p; /^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^load_settings() {/,/^}/p; /^setting_reply() {/,/^}/p; /^page_title_reply() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page_reply() {/,/^}/p; /^scene_page() {/,/^}/p; /^page_source() {/,/^}/p; /^dir_shader() {/,/^}/p; /^scene_shader() {/,/^}/p; /^shader_ready() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^remove_present() {/,/^}/p; /^svg_takes() {/,/^}/p; /^scene_engine() {/,/^}/p; /^web_ready() {/,/^}/p; /^missing_needs() {/,/^}/p; /^source_dir_reply() {/,/^}/p; /^source_dir() {/,/^}/p' "$AMBIENT")"
+eval "$(sed -n '/^ensure_dir() {/,/^}/p; /^GL_SCENES=/p; /^gl_bin() {/,/^}/p; /^gl_scene() {/,/^}/p; /^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^load_settings() {/,/^}/p; /^setting_reply() {/,/^}/p; /^page_title_reply() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page_reply() {/,/^}/p; /^scene_page() {/,/^}/p; /^page_source() {/,/^}/p; /^dir_shader() {/,/^}/p; /^scene_shader() {/,/^}/p; /^shader_ready() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^remove_present() {/,/^}/p; /^svg_takes() {/,/^}/p; /^scene_engine() {/,/^}/p; /^web_bin() {/,/^}/p; /^web_ready() {/,/^}/p; /^missing_needs() {/,/^}/p; /^source_dir_reply() {/,/^}/p; /^source_dir() {/,/^}/p' "$AMBIENT")"
 CONFIG_DIR=$XDG_CONFIG_HOME/omarchy/ambient
 SOURCE_PATH=$OMARCHY_AMBIENT_PATH
 
@@ -51,7 +51,7 @@ done
 
 # ------------------------------------------------------------ the native GL scenes
 # crystal-drift and signal-field are drawn by omarchy-ambient-gl when it can
-# run, and by WebKit (web/host.py) otherwise or when told to. Both engines
+# run, and by WebKit (omarchy-ambient-web) otherwise or when told to. Both engines
 # are stubs here: nothing opens Wayland, EGL or a browser.
 export OMARCHY_AMBIENT_PATH=$ROOT/sources
 gl_calls=$scratch/gl.calls
@@ -60,13 +60,14 @@ stub fake-gl '
 [[ " $* " != *" --check "* ]] || exit "${FAKE_GL_CHECK:-0}"
 { printf "%s" "$*"; printf " [%s]" "resolution=$OMARCHY_AMBIENT_SETTING_RESOLUTION" "battery=$OMARCHY_AMBIENT_ON_BATTERY" "source=$OMARCHY_AMBIENT_SOURCE"; echo; } >>"'"$gl_calls"'"
 [[ " $* " == *" --preview "* ]] || exec sleep infinity'
-stub python3 '
-[[ $1 != -c ]] || exit 0
-echo "$* [arena=$MALLOC_ARENA_MAX trim=$MALLOC_TRIM_THRESHOLD_ mmap=$MALLOC_MMAP_THRESHOLD_ source=$OMARCHY_AMBIENT_SOURCE]" >>"'"$web_calls"'"
+stub fake-web '
+[[ " $* " != *" --check "* ]] || exit "${WEB_READY:-0}"
+echo "omarchy-ambient-web${*:+ $*} [arena=$MALLOC_ARENA_MAX trim=$MALLOC_TRIM_THRESHOLD_ mmap=$MALLOC_MMAP_THRESHOLD_ source=$OMARCHY_AMBIENT_SOURCE]" >>"'"$web_calls"'"
 [[ " $* " == *" --preview "* ]] || exec sleep infinity'
 export OMARCHY_AMBIENT_GL_BIN=$scratch/stubs/fake-gl
+export OMARCHY_AMBIENT_WEB_BIN=$scratch/stubs/fake-web
 reset_engines() { : >"$gl_calls"; : >"$web_calls"; }
-web_line() { echo "$ROOT/web/host.py$1 [arena=2 trim=65536 mmap=131072 source=$2]"; }
+web_line() { echo "omarchy-ambient-web$1 [arena=2 trim=65536 mmap=131072 source=$2]"; }
 
 eval "$(sed -n '/^gl_bin() {/,/^}/p; /^gl_scene() {/,/^}/p; /^GL_SCENES=/p' "$AMBIENT")"
 builtin_sources=$ROOT/sources
@@ -202,12 +203,12 @@ assert_eq "a preview of crystal-drift runs the GL renderer in the carousel's box
 assert "and no browser" test ! -s "$web_calls"
 reset_engines
 OMARCHY_AMBIENT_FORCE_WEB=1 "$AMBIENT" preview crystal-drift eDP-1 10,20,300,200 14 </dev/null
-assert_eq "forced to WebKit, the preview runs web/host.py with glibc's arenas capped before Python starts" "$(cat "$web_calls")" "$(web_line " --preview 14" crystal-drift)"
+assert_eq "forced to WebKit, the preview runs omarchy-ambient-web with glibc's arenas capped" "$(cat "$web_calls")" "$(web_line " --preview 14" crystal-drift)"
 assert "and no GL renderer" test ! -s "$gl_calls"
 reset_engines
 MALLOC_ARENA_MAX=4 OMARCHY_AMBIENT_PATH=$scratch/pages "$AMBIENT" preview plain-page eDP-1 10,20,300,200 </dev/null
 assert_eq "any HTML scene gets the caps, and a cap the user set is kept" "$(cat "$web_calls")" \
-  "$ROOT/web/host.py --preview 0 [arena=4 trim=65536 mmap=131072 source=plain-page]"
+  "omarchy-ambient-web --preview 0 [arena=4 trim=65536 mmap=131072 source=plain-page]"
 
 # As the background: one program per output, started by the supervisor.
 events=$scratch/events
@@ -231,7 +232,7 @@ assert_eq "signal-field as the background runs the GL renderer on the output" "$
   "--scene signal-field --output eDP-1 --layer bottom --namespace omarchy-ambient-signal-field --fps auto --fade-in 300 [resolution=auto] [battery=20fps] [source=signal-field]"
 assert "and no browser" test ! -s "$web_calls"
 OMARCHY_AMBIENT_FORCE_WEB=1 run_background signal-field
-assert_eq "forced to WebKit, it runs web/host.py with the arenas capped" "$(cat "$web_calls")" "$(web_line "" signal-field)"
+assert_eq "forced to WebKit, it runs omarchy-ambient-web with the arenas capped" "$(cat "$web_calls")" "$(web_line "" signal-field)"
 assert "and no GL renderer" test ! -s "$gl_calls"
 FAKE_GL_CHECK=1 run_background crystal-drift
 assert_eq "a renderer that cannot run here leaves the scene to WebKit" "$(cat "$web_calls")" "$(web_line "" crystal-drift)"

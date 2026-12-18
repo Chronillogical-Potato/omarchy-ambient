@@ -59,8 +59,13 @@ if [[ -x $root/build/omarchy-ambient-wpe ]]; then
   install -Dm755 "$root/build/omarchy-ambient-wpe" "$b/ambient/lib/omarchy-ambient/web/omarchy-ambient-wpe"
   strip "$b/ambient/lib/omarchy-ambient/web/omarchy-ambient-wpe" 2>/dev/null || true
 fi
+[[ -x $root/build/omarchy-ambient-web ]] || { echo "make-bundle: missing omarchy-ambient-web (install webkit2gtk-4.1 development files)" >&2; exit 1; }
+install -Dm755 "$root/build/omarchy-ambient-web" "$b/ambient/lib/omarchy-ambient/web/omarchy-ambient-web"
+strip "$b/ambient/lib/omarchy-ambient/web/omarchy-ambient-web" 2>/dev/null || true
 cp "$renderer" "$b/selector/omarchy-ttfx-layer"
-cp "$here/background_selector.py" "$here/catalog.json" "$here/run-preview.py" "$b/selector/"
+install -Dm755 "$root/build/omarchy-ambient-selector" "$b/selector/omarchy-ambient-selector"
+strip "$b/selector/omarchy-ambient-selector" 2>/dev/null || true
+cp "$here/catalog.json" "$b/selector/"
 # The scenes the carousel offers; install.sh copies them beside the user's sources.
 for dir in "$root"/sources/*/; do
   case $(basename "$dir") in amiga | screensaver | ttfx | video) continue ;; esac
@@ -90,14 +95,10 @@ else
   echo "make-bundle: no Qt 6 development files or shader tools, the bundle keeps the Canvas preview" >&2
 fi
 mv "$b/plugin/v$version/manifest.json" "$b/plugin/"
-python3 -c '
-import json, sys
-path, version = sys.argv[1:]
-manifest = json.load(open(path))
-manifest["version"] = version
-manifest["entryPoints"]["service"] = f"v{version}/Service.qml"
-json.dump(manifest, open(path, "w"), indent=2)
-' "$b/plugin/manifest.json" "$version"
+tmp_manifest=$work/manifest.json.tmp
+jq --arg v "$version" '.version = $v | .entryPoints.service = "v\($v)/Service.qml"' \
+  "$b/plugin/manifest.json" >"$tmp_manifest"
+mv "$tmp_manifest" "$b/plugin/manifest.json"
 printf '%s\n' "$version" >"$b/VERSION"
 
 bundle=omarchy-ambient-bundle-$(uname -m).tar.gz

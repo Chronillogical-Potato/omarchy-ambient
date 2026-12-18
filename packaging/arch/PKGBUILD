@@ -1,16 +1,17 @@
 # Maintainer: Andrés Villagrán <andres@villagranquiroz.cl>
 
 pkgname=omarchy-ambient
-pkgver=0.7.4
+pkgver=0.8.1
 pkgrel=1
 pkgdesc='Live backgrounds and screensavers for Omarchy: programs drawing behind the windows or over everything'
 arch=('x86_64' 'aarch64')
 url='https://github.com/avillagran/omarchy-ambient'
 license=('MIT')
-depends=('glibc' 'gcc-libs' 'bash' 'jq' 'socat' 'inotify-tools' 'hyprland' 'wayland' 'libnotify' 'util-linux' 'python'
+depends=('glibc' 'gcc-libs' 'bash' 'jq' 'socat' 'inotify-tools' 'hyprland' 'wayland' 'libnotify' 'util-linux'
          'librsvg' 'cairo' 'libxml2' 'libglvnd'
          'qt6-base' 'qt6-declarative' 'omarchy-ttfx-layer>=0.5.2')
-makedepends=('git' 'wayland-protocols' 'pkgconf' 'qt6-shadertools' 'mpv' 'ffmpeg' 'libepoxy' 'libva')
+makedepends=('git' 'wayland-protocols' 'pkgconf' 'qt6-shadertools' 'mpv' 'ffmpeg' 'libepoxy' 'libva' 'webkit2gtk-4.1')
+checkdepends=('python')
 optdepends=(
   'mpv: native single-decode video and GIF wallpapers (omarchy-ambient-video)'
   'ffmpeg: GIF-to-MP4 caching and video poster extraction'
@@ -25,7 +26,6 @@ optdepends=(
   'kitty: the Terminal Effects source'
   'ghostty: the Terminal Effects source'
   'webkit2gtk-4.1: HTML and Three.js scenes (every Omarchy has it, for Aether)'
-  'python-gobject: HTML and Three.js scenes'
   'omarchy-hyprland-ambient: pausing backgrounds that windows cover, not only fullscreen ones'
 )
 source=("git+$url.git#tag=v$pkgver")

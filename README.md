@@ -352,7 +352,8 @@ the lock screen. Omarchy's launcher has to hand over to it; see
 
 ## Install
 
-Building needs a C compiler, `wayland-scanner`, `wayland-protocols` and `jq`.
+Building needs C11 and C++17 compilers (`gcc`/`g++`), `wayland-scanner`,
+`wayland-protocols`, `webkit2gtk-4.1` development headers, and `jq`.
 With the Qt 6 Quick development files and Qt Shader Tools it also builds the
 GPU painter of the selector's previews; without them the previews use Canvas.
 
@@ -372,9 +373,11 @@ Video wallpapers build with `mpv`, `ffmpeg` and `libepoxy` (the libmpv engine)
 and `libva` (the zero-GL engine), and play in hardware with the GPU's VAAPI
 driver (`intel-media-driver`, `libva-intel-driver` or Mesa's).
 
-At run time it needs `bash`, `jq`, `socat`, `inotifywait` (inotify-tools),
-`python3` and Hyprland; HTML scenes need WebKitGTK 4.1 and PyGObject
-(`webkit2gtk-4.1`, `python-gobject`), which Omarchy installs for Aether. The
+At run time it needs **zero Python** — only `bash`, `jq`, `socat`,
+`inotifywait` (inotify-tools) and Hyprland. HTML scenes run in the native C11
+`omarchy-ambient-web` host over `webkit2gtk-4.1` (which Omarchy ships for
+Aether, no `python-gobject`), and the selector runs as the native C++17
+`omarchy-ambient-selector` binary. The
 Omarchy Effects source and the ASCII scenes need
 [omarchy-ttfx-layer](https://github.com/avillagran/omarchy-ttfx-layer) on the
 PATH. Each other source lists what else it needs, and offers to install it the

@@ -20,7 +20,7 @@
 # realpath is a fork on every command: an absolute path that is no link,
 # has no . or .. in it and leads to an omarchy-ambient tree needs none.
 if [[ $0 == /* && ! -L $0 && $0 != */./* && $0 != */../* && -n ${0%/bin/*} ]] &&
-  [[ -f ${0%/bin/*}/web/host.py || (-d ${0%/bin/*}/lib/omarchy-ambient && -d ${0%/bin/*}/share/omarchy-ambient) ]]; then
+  [[ -f ${0%/bin/*}/web/runtime.js || (-d ${0%/bin/*}/lib/omarchy-ambient && -d ${0%/bin/*}/share/omarchy-ambient) ]]; then
   self=$0
 else
   self=$(realpath "$0")
@@ -48,7 +48,7 @@ if [[ -d $root/sources ]]; then
   builtin_sources=$root/sources
   layer_lib=$root/build/omarchy-ambient-layer.so
   dismiss_helper=$root/build/omarchy-ambient-dismiss
-  web_host=$root/web/host.py
+  web_host=$root/build/omarchy-ambient-web
   svg_host=$root/build/omarchy-ambient-svg
   gl_host=$root/build/omarchy-ambient-gl
   wpe_host=$root/build/omarchy-ambient-wpe
@@ -58,7 +58,7 @@ else
   builtin_sources=$root/share/omarchy-ambient/sources
   layer_lib=$root/lib/omarchy-ambient/omarchy-ambient-layer.so
   dismiss_helper=$root/lib/omarchy-ambient/omarchy-ambient-dismiss
-  web_host=$root/lib/omarchy-ambient/web/host.py
+  web_host=$root/lib/omarchy-ambient/web/omarchy-ambient-web
   svg_host=$root/lib/omarchy-ambient/svg/omarchy-ambient-svg
   gl_host=$root/lib/omarchy-ambient/gl/omarchy-ambient-gl
   wpe_host=$root/lib/omarchy-ambient/web/omarchy-ambient-wpe
@@ -526,6 +526,21 @@ shader_command() {
   else
     gl_run+=(--fade-in "${OMARCHY_AMBIENT_FADE_MS:-300}")
   fi
+}
+
+# Locates omarchy-ambient-web, the native C11 WebKit2GTK 4.1 host (zero Python).
+web_bin() {
+  if [[ -n ${OMARCHY_AMBIENT_WEB_BIN+x} ]]; then
+    [[ -n $OMARCHY_AMBIENT_WEB_BIN && -x $OMARCHY_AMBIENT_WEB_BIN ]] && echo "$OMARCHY_AMBIENT_WEB_BIN" && return 0
+    return 1
+  fi
+  local candidate
+  for candidate in ${OMARCHY_AMBIENT_LIB:+"$OMARCHY_AMBIENT_LIB/web/omarchy-ambient-web" "$OMARCHY_AMBIENT_LIB/omarchy-ambient-web"} \
+    "$web_host" "$HOME/.local/lib/omarchy-ambient/web/omarchy-ambient-web" /usr/lib/omarchy-ambient/web/omarchy-ambient-web \
+    /usr/local/lib/omarchy-ambient/web/omarchy-ambient-web "$root/build/omarchy-ambient-web"; do
+    [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
+  done
+  return 1
 }
 
 # Locates omarchy-ambient-wpe, the WPE WebKit host of HTML scenes (no GTK).
@@ -1023,18 +1038,9 @@ VIDEO_PREVIEW_MIN_AVAILABLE_KB=524288
 # asyncio: ~150 ms on a 2015 dual core, in series before every HTML start).
 # A layout the search below does not know falls back to asking gi itself.
 web_ready() {
-  local dir dirs gtk=false webkit=false
-  IFS=: read -ra dirs <<<"${GI_TYPELIB_PATH:-}"
-  for dir in "${dirs[@]}" /usr/lib/girepository-1.0 /usr/lib64/girepository-1.0 /usr/lib/*-linux-gnu/girepository-1.0; do
-    [[ -n $dir ]] || continue
-    [[ -f $dir/Gtk-3.0.typelib ]] && gtk=true
-    [[ -f $dir/WebKit2-4.1.typelib ]] && webkit=true
-  done
-  if $gtk && $webkit; then
-    python3 -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('gi') is None)" 2>/dev/null
-    return
-  fi
-  python3 -c "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('WebKit2', '4.1')" 2>/dev/null
+  local bin
+  bin=$(web_bin) || return 1
+  "$bin" --check >/dev/null 2>&1
 }
 
 # A need is a command, or alternatives joined by | when any one will do.
@@ -1042,7 +1048,6 @@ missing_needs() {
   local need alternative met engine=
   web_source "$1" "$2" && engine=$(scene_engine "$1" "$2")
   if [[ $engine == web ]]; then
-    command -v python3 >/dev/null || echo python3
     web_ready || echo webkit2gtk-4.1
   elif [[ $engine == none ]]; then
     # A shader alone, with nothing here that draws it.
@@ -1127,7 +1132,7 @@ prepare_source() {
   missing=$(missing_needs "$id" "$dir")
   if [[ -n $missing ]]; then
     packages=$(setting "$id" "$dir" packages)
-    if [[ -z $packages ]] && page_source "$id" "$dir"; then packages="webkit2gtk-4.1 python-gobject"; fi
+    if [[ -z $packages ]] && page_source "$id" "$dir"; then packages="webkit2gtk-4.1"; fi
     if (($# > 0)) && [[ -n $packages ]] && command -v omarchy-launch-floating-terminal-with-presentation >/dev/null; then
       omarchy-launch-floating-terminal-with-presentation \
         "omarchy-pkg-add $packages && $(printf '%q ' "$self" "$@")" >/dev/null 2>&1 &
@@ -3305,20 +3310,21 @@ memo_source_settings() {
 # `omarchy-ambient web`: the HTML scene host, drawn through the layer library.
 # The live preview runs it from here too instead of starting this script again.
 exec_web_host() {
-  [[ -r $web_host ]] || fail "The HTML scene host is not installed with this omarchy-ambient"
-  [[ -r $layer_lib ]] || fail "The layer library is not built; run make in $root"
   # omarchy-ambient-wpe draws the scene when it is here and can run. It
-  # takes what web/host.py takes, but for the layer library: its layer
+  # takes what omarchy-ambient-web takes, without the layer library: its layer
   # surface is its own.
-  local web_run=(python3 "$web_host")
-  local web_preload=$layer_lib${LD_PRELOAD:+:$LD_PRELOAD} wpe_exec
+  local web_run=() web_preload=${LD_PRELOAD:-} wpe_exec host_exec
   if wpe_exec=$(web_wpe "$@"); then
     web_run=("$wpe_exec")
-    web_preload=${LD_PRELOAD:-}
+  else
+    host_exec=$(web_bin) || fail "The HTML scene host is not built or installed; run make in $root"
+    [[ -r $layer_lib ]] || fail "The layer library is not built; run make in $root"
+    web_run=("$host_exec")
+    web_preload=$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}
   fi
   # glibc reads its malloc limits when the process starts: two arenas and
-  # early trimming have to be in the environment before Python is, or
-  # WebKit's threads each keep an arena of their own.
+  # early trimming have to be in the environment before WebKit's threads
+  # each keep an arena of their own.
   export MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2} MALLOC_TRIM_THRESHOLD_=${MALLOC_TRIM_THRESHOLD_:-65536} \
     MALLOC_MMAP_THRESHOLD_=${MALLOC_MMAP_THRESHOLD_:-131072} OMARCHY_AMBIENT_LAYER_LIB=$layer_lib
   # A background's host runs in a scope of its own, for memory.reclaim. The
@@ -3831,7 +3837,7 @@ case $1 in
       echo "Not enough free memory for a live preview of $id ($((mem_available / 1024)) MB available): its poster stays" >&2
       exit 3
     fi
-    web_ready || { echo "HTML scenes need webkit2gtk-4.1 and python-gobject" >&2; exit 2; }
+    web_ready || { echo "HTML scenes need webkit2gtk-4.1" >&2; exit 2; }
     export_source_env "$id" "$dir"
     # Browsing on battery shows the scene at the 20 fps it would run at,
     # whatever the scene does on battery once chosen.
