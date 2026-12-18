@@ -218,7 +218,25 @@ as FFmpeg's HEVC decoder already does: no per-frame slice copy into a
 
 ### Performance & optimization (`v0.8.0`)
 
-Measured live across **10 distinct Apple Silicon models in the Omarchy Mac Lab** (`140/140 PASS`, 0 FAIL), **Mac mini Late 2012** (`1920×1080@60Hz`, 1.8 GiB RAM, Intel HD 4000), **MacBook Pro 2015** (Iris 6100), **Apple M2 Pro** (`3456×2234@120Hz`), and **NODE NVIDIA RTX 3070 Ti** (`omarchy-ambient 0.8.0` + `omarchy-ttfx-layer` zero-GTK4 + optional [`omarchy-hyprland-ambient`](docs/hyprland-plugin.md)):
+Measured live across **10+ distinct Apple Silicon models in the Omarchy Mac Lab**, **Mac mini Late 2012** (`1920×1080@60Hz`, 1.8 GiB RAM, Intel HD 4000), **MacBook Pro 2015** (`2560×1600@59Hz`, Iris 6100, 8 GB), **Apple M2 Pro 16″** (`3456×2234@120Hz`), and **NODE** (`AMD Ryzen 9 5900X`, 32 GiB, `x86_64` CPU-only) (`omarchy-ambient 0.8.1` **100% zero-Python C11/C++17** + `omarchy-ttfx-layer` zero-GTK4 + optional [`omarchy-hyprland-ambient`](docs/hyprland-plugin.md)):
+
+![1:1 Stock OWE vs omarchy-ambient v0.8.1 (Zero-Python)](docs/benchmarks/v081-owe-vs-ambient-1to1.png)
+
+#### 1:1 Head-to-Head: Stock OWE vs `omarchy-ambient v0.8.1` (identical stock Omarchy media)
+
+Measured back-to-back on the exact same stock Omarchy theme files (`2-waves.webp`, `1-totoro.mp4`, `1-cosmic.mp4`, `1-color-fade.mp4`, `intros/1-totoro.mp4`) and `owe pause` — comparing total kernel-accounted process-tree PSS (`owed`+`owe-render` vs `omarchy-ambient`+`vdirect`), CPU%, and `wait4` 10-run median CLI/selector latency:
+
+| Machine (Arch / RAM / Display) | Evidence | Still (`2-waves`) OWE → Amb | Video 1 (`1-totoro`) OWE → Amb | Video 2 (`1-cosmic`) OWE → Amb | Video 3 (`1-color-fade`) OWE → Amb | Paused OWE → Amb | Intro (`1-totoro`) OWE → Amb | Selector `preview-list` Py → C++17 |
+|---|---|---|---|---|---|---|---|---|
+| **Mac Lab M2 Air 15″** (8 GB, 2880×1864@59Hz) | `j1219-082959-17ef` | `87.3` → **`0.0 MiB`** | `195.8` → **`48.9 MiB`** (**4.0×**) | `147.0` → **`49.4 MiB`** (`1.2→0.6%` CPU) | `109.5` → **`41.0 MiB`** (`1.6→0.6%` CPU) | `109.5` → **`35.1 MiB`** | `6.81` → **`5.69 s`** | `28.95` → **`1.38 ms`** (**21.0×**) |
+| **Mac Lab M2 Pro 14″** (16 GB, 3024×1964@120Hz) | `j1219-083009-a2eb` | `88.2` → **`0.0 MiB`** | `196.5` → **`49.1 MiB`** (**4.0×**) | `148.8` → **`50.1 MiB`** (`1.8→0.6%` CPU) | `110.4` → **`41.8 MiB`** (`1.4→1.0%` CPU) | `110.4` → **`35.8 MiB`** | `6.81` → **`5.73 s`** | `46.26` → **`3.45 ms`** (**13.4×**) |
+| **M2 Pro 16″ (5 tiled windows + `ambient.so`)** | Live local (`aarch64`) | `65.5` → **`11.4 MiB`** | `103.6` (`8.9%` CPU) → **`17.5 MiB`** (**`0.0%` CPU**) | `112.2` (`7.9%` CPU) → **`10.9 MiB`** (**`0.0%` CPU**) | `78.5` (`8.5%` CPU) → **`10.9 MiB`** (**`0.0%` CPU**) | `78.6` → **`11.0 MiB`** | — *(occluded)* | `48.19` → **`9.88 ms`** (**4.9×**) |
+| **MBP 2015** (Iris 6100, 8 GB, 2560×1600@59Hz) | Live local (`x86_64`) | `68.9` → **`0.0 MiB`** | `173.1` (`11.1%` CPU / `63%` GPU) → **`24.5 MiB`** (**`3.0%` / `31%`**) | `124.5` (`10.4%` / `64%`) → **`25.3 MiB`** (**`3.7%` / `30%`**) | `88.9` (`9.5%` / `33%`) → **`21.3 MiB`** (**`2.8%` / `25%`**) | `88.9` → **`14.5 MiB`** | `7.07` → **`5.68 s`** | `79.29` → **`5.81 ms`** (**13.6×**) |
+| **Mac mini 2012** (HD 4000, 1.8 GiB, 1080p@60Hz) | Live local (`x86_64`) | `0.9` → **`0.0 MiB`** | `171.2` (`26.1%` CPU / `84%` GPU) → **`12.1 MiB`** (**`2.0%` / `15%`**) | `82.6` (`13.1%` CPU) → **`12.2 MiB`** (**`2.9%` CPU**) | `47.5` (`9.1%` CPU) → **`11.6 MiB`** (**`2.6%` CPU**) | `47.5` → **`9.2 MiB`** | `7.03` → **`5.83 s`** | `104.08` → **`9.49 ms`** (**11.0×**) |
+| **NODE** (Ryzen 9 5900X, 32 GB, CPU-only) | Local `wait4` (`x86_64`) | — *(no GPU run)* | `owe-render`: 11 libs (`libmpv`+`libEGL`+`libav*`) vs `vdirect`: 0 EGL/mpv | — | — | — | — | `42.10` → **`4.08 ms`** (**10.3×**) |
+
+Additional `v0.8.1` native `aarch64` Mac Lab builds (`0` warnings, `0` `.py`, `0` `libpython`, 98/98 C11 web self-tests): **M2 13″** (`j1219-064303-bb94`, `1.22 ms`), **M2 Max** (`j1219-063948-2cb3`, `1.34 ms`), **M4 Pro** (`j1219-063955-b074`, `1.24 ms`).
+*Honest trade-off:* Stock `/usr/bin/owe status` (resident C daemon socket) replies in `0.30–1.52 ms` vs Ambient's stateless Bash shim `8.8–32.9 ms` — the explicit trade-off for **0.0 MiB idle RAM** on static wallpapers. Peak selector RSS drops from **18–24 MiB** (Python) to **3.1–5.2 MiB** (C++17), with **10×–53×** latency speedup across `--preview-list`, `--list-themes`, and `--energy-saver-get`.
 
 ![omarchy-ambient v0.8.0 Performance Breakthrough](docs/benchmarks/v080-evolution-deck.png)
 

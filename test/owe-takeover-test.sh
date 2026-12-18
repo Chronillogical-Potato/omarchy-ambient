@@ -666,4 +666,16 @@ assert "user-owned ~/.local/bin/owe is preserved on takeover" grep -qF "user-owe
 assert "user-owned ~/.local/bin/owe is preserved on restore" test -f "$shim"
 rm -f "$shim"
 
+# An intro already launched by set_background_media (claim_intro) must not be
+# killed or replayed when omarchy-shell asynchronously calls `owe intro` ms later.
+mkdir -p "$XDG_RUNTIME_DIR/omarchy-ambient"
+printf '%s\n' "$(realpath "$login_theme/intros/tide.mp4")" >"$XDG_RUNTIME_DIR/omarchy-ambient/intro-claimed"
+: >"$HOME/systemctl.calls"
+stub systemctl 'printf "%s\n" "$*" >>"$HOME/systemctl.calls"; [[ $* == *"is-active omarchy-ambient"* ]] && exit 0; exit 0'
+out=$("$AMBIENT" _owe intro --print-shown "$login_theme/intros/tide.mp4")
+assert_eq "claimed intro returns shown without replaying" "$out" "shown"
+assert "claimed intro does not stop active omarchy-ambient.service" bash -c "! grep -q -- '--user stop omarchy-ambient' '$HOME/systemctl.calls'"
+assert "claimed intro marker is consumed once" test ! -e "$XDG_RUNTIME_DIR/omarchy-ambient/intro-claimed"
+owed_systemd both
+
 finish_tests

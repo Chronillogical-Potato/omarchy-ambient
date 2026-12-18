@@ -109,6 +109,10 @@ VIDEO_CHOICE_FILE=$RUN_DIR/video-choice
 # PID of an in-flight one-shot theme intro (or "unit" when it runs in
 # INTRO_UNIT), so a newer switch preempts it cleanly.
 INTRO_PID_FILE=$RUN_DIR/intro.pid
+# Intro video Ambient just launched itself (inside vdirect or omarchy-ambient-intro.service):
+# if omarchy-shell's async switchBackground calls `owe intro` for the same clip
+# milliseconds later, owe_intro_cmd skips the duplicate instead of killing the loop.
+INTRO_CLAIMED_FILE=$RUN_DIR/intro-claimed
 INTRO_UNIT=omarchy-ambient-intro
 # The compositor session Omarchy's omarchy-theme-bg-boot-intro last answered
 # for. While Ambient replaces OWE it is written here (session_intro_consume),
@@ -784,6 +788,28 @@ video_hot_load() {
 # stays for it (hotswap_expected).
 hotswap_expect() {
   ensure_dir "$RUN_DIR" && printf '%s\n' "$1" >"$HOTSWAP_EXPECT_FILE"
+}
+
+claim_intro() {
+  [[ -n $1 ]] || return 0
+  local real
+  real=$(realpath "$1" 2>/dev/null || echo "$1")
+  ensure_dir "$RUN_DIR" && printf '%s\n' "$real" >"$INTRO_CLAIMED_FILE"
+}
+
+intro_already_claimed() {
+  local claimed= real mtime now
+  [[ -f $INTRO_CLAIMED_FILE ]] || return 1
+  read -r claimed 2>/dev/null <"$INTRO_CLAIMED_FILE"
+  mtime=$(stat -c %Y "$INTRO_CLAIMED_FILE" 2>/dev/null || echo 0)
+  printf -v now '%(%s)T' -1
+  real=$(realpath "$1" 2>/dev/null || echo "$1")
+  if [[ $claimed == "$real" ]] && ((now - mtime <= 5)); then
+    rm -f "$INTRO_CLAIMED_FILE"
+    return 0
+  fi
+  ((now - mtime > 5)) && rm -f "$INTRO_CLAIMED_FILE"
+  return 1
 }
 
 # The background link now is the one a load in place set, at most 10 s ago.
@@ -2275,6 +2301,7 @@ set_background_media() {
   if $want_loop && { [[ -z $intro ]] || [[ -x $vbin && $vbin != "$mpv_bin" ]]; } && video_hot_load "$loop" "$intro"; then
     load_hyprland_plugin >/dev/null 2>&1 || true
     hotswap_expect "$target"
+    [[ -n $intro ]] && claim_intro "$intro"
     theme_bg_set "$target" >/dev/null 2>&1 || true
     save_background video "$loop"
     return 0
@@ -2287,6 +2314,8 @@ set_background_media() {
     # loop under its last frame (gapless, no still between them). Nothing
     # here waits for the intro, so omarchy-ambient-bg.service returns at once.
     if $want_loop && [[ $vbin != "$mpv_bin" ]]; then
+      hotswap_expect "$target"
+      claim_intro "$intro"
       theme_bg_set "$target" >/dev/null 2>&1 || true
       save_background video "$loop"
       start_unit video "$loop" "$prev" "$intro"
@@ -2309,6 +2338,7 @@ set_background_media() {
       ${OMARCHY_AMBIENT_VDIRECT_FALLBACK:+-E OMARCHY_AMBIENT_VDIRECT_FALLBACK="$OMARCHY_AMBIENT_VDIRECT_FALLBACK"} \
       "$vbin" "${intro_args[@]}" "$intro" >/dev/null 2>&1; then
       printf 'unit\n' >"$INTRO_PID_FILE"
+      claim_intro "$intro"
       sleep 0.15
       systemctl --user stop "$UNIT" 2>/dev/null || true
       theme_bg_set "$target" >/dev/null 2>&1 || true
@@ -3480,6 +3510,10 @@ owe_intro_cmd() {
     esac
   done
   [[ -n $video && -r $video ]] || { echo "Usage: owe intro [--start still|first-frame] [--refresh] [--hold] [--print-shown] <video>" >&2; return 1; }
+  if ! $hold && intro_already_claimed "$video"; then
+    $print_shown && echo shown
+    return 0
+  fi
   local vbin target vd_path
   vbin=$(video_play_bin 2>/dev/null) || { echo "No video engine installed" >&2; return 2; }
   vd_path=$(vdirect_path_env)
