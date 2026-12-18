@@ -34,6 +34,24 @@ assert_eq "a source is checked from inside it, as the guide does" "$(cd "$builti
 assert_eq "without WebKitGTK the check names it" "$(WEB_READY=1 "$AMBIENT" check "$builtin/glow" 2>&1)" \
   "glow: this computer lacks webkit2gtk-4.1"
 
+# Both typelibs found: web_ready only looks for the gi package, without
+# importing gi (and the asyncio it pulls in).
+eval "$(sed -n '/^web_ready() {/,/^}/p' "$AMBIENT")"
+mkdir -p "$scratch/typelibs"
+touch "$scratch/typelibs/Gtk-3.0.typelib" "$scratch/typelibs/WebKit2-4.1.typelib"
+ready_probe() {
+  python3() { printf '%s\n' "$2"; return "${WEB_READY:-0}"; }
+  GI_TYPELIB_PATH=$scratch/typelibs web_ready
+  echo "rc=$?"
+}
+assert_eq "with both typelibs, web_ready asks only whether gi is installed" "$(ready_probe)" \
+  "import importlib.util, sys; sys.exit(importlib.util.find_spec('gi') is None)
+rc=0"
+assert_eq "and says no when gi is not" "$(WEB_READY=1 ready_probe)" \
+  "import importlib.util, sys; sys.exit(importlib.util.find_spec('gi') is None)
+rc=1"
+unset -f python3 ready_probe
+
 mkdir -p "$scratch/odd/lost"
 printf 'name=Lost\npage=missing.html\n' >"$scratch/odd/lost/source.conf"
 assert_eq "a page that is not there is named" "$("$AMBIENT" check "$scratch/odd/lost" 2>&1)" \
@@ -191,6 +209,9 @@ say('nothing above the scene is served', scene.resolve('../outside.txt') is None
 say('a link out of the scene is not followed', scene.resolve('assets/escape.txt') is None)
 say('Three.js is served from the shared library', scene.resolve('_ambient/three/three.module.js') == (host.LIB / 'three/three.module.js').resolve())
 say('nothing beside the shared library is served', scene.resolve('_ambient/../host.py') is None)
+say('nor the host it runs', scene.resolve('_ambient/../scene_host.py') is None)
+say('host.py runs the cached code of scene_host.py', host._HOST == str(host.HERE / 'scene_host.py') and
+    host.main.__code__.co_filename == host._HOST and any((host.HERE / '__pycache__').glob('scene_host.*.pyc')))
 host.write_learned({'resolution': 'auto', 'level': -1})
 say('what was learned replaces a link instead of writing through it',
     open(host.LEARNED.parent / '../../../kept.json').read() == 'not this\n' and not host.LEARNED.is_symlink())
@@ -203,7 +224,7 @@ say('a scene without a poster gets one from its preview', host.poster_wanted(roo
 say('and one with its own does not', not host.poster_wanted(root / 'index.html'))
 EOF
 cat "$scratch/host.out"
-[[ $(grep -c '^ok' "$scratch/host.out") == 16 ]] || failures=$((failures + 1))
+[[ $(grep -c '^ok' "$scratch/host.out") == 18 ]] || failures=$((failures + 1))
 
 # ------------------------------------------------------------ low-RAM & GTK overdraw
 printf 'MemTotal:        3145728 kB\nMemFree:          512000 kB\n' >"$scratch/meminfo_3g"

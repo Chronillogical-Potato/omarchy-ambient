@@ -19,7 +19,7 @@ assert_eq "sources are listed by order, then name, with their icon" "$("$AMBIENT
 make_source "$user" stars $'name=My Stars' 'exit 0'
 assert_eq "a user's source replaces a bundled one of the same name" "$("$AMBIENT" list | grep stars | cut -f1)" "My Stars"
 
-eval "$(sed -n '/^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page() {/,/^}/p; /^page_source() {/,/^}/p; /^dir_shader() {/,/^}/p; /^scene_shader() {/,/^}/p; /^shader_ready() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^scene_engine() {/,/^}/p; /^web_ready() {/,/^}/p; /^missing_needs() {/,/^}/p; /^source_dir() {/,/^}/p' "$AMBIENT")"
+eval "$(sed -n '/^ensure_dir() {/,/^}/p; /^GL_SCENES=/p; /^gl_bin() {/,/^}/p; /^gl_scene() {/,/^}/p; /^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^load_settings() {/,/^}/p; /^setting_reply() {/,/^}/p; /^page_title_reply() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page_reply() {/,/^}/p; /^scene_page() {/,/^}/p; /^page_source() {/,/^}/p; /^dir_shader() {/,/^}/p; /^scene_shader() {/,/^}/p; /^shader_ready() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^remove_present() {/,/^}/p; /^svg_takes() {/,/^}/p; /^scene_engine() {/,/^}/p; /^web_ready() {/,/^}/p; /^missing_needs() {/,/^}/p; /^source_dir_reply() {/,/^}/p; /^source_dir() {/,/^}/p' "$AMBIENT")"
 CONFIG_DIR=$XDG_CONFIG_HOME/omarchy/ambient
 SOURCE_PATH=$OMARCHY_AMBIENT_PATH
 
@@ -78,6 +78,83 @@ for scene in crystal-drift signal-field; do
   assert_eq "and when there is no renderer" "$(OMARCHY_AMBIENT_GL_BIN=$scratch/none scene_engine "$scene" "$ROOT/sources/$scene")" "web"
   assert "its page and scene.js stay, for WebKit and browsers" test -f "$ROOT/sources/$scene/index.html" -a -f "$ROOT/sources/$scene/scene.js"
 done
+
+# setting reads the files with builtins: it must answer what the
+# settings_lines pipeline answers, whatever the lines look like.
+setting_pipeline() {
+  local value
+  value=$(settings_lines "$1" "$2" | sed -n "s/^$3=//p" | tail -n 1)
+  echo "${value:-$4}"
+}
+eq_root=$scratch/setting-eq
+mkdir -p "$eq_root/conf" "$eq_root/full" "$eq_root/plain" "$eq_root/loose"
+printf 'name=Full\nfps = 24  \n  page=scene.svg\nFPS=99\nfps=\t\nouter=a=b\r\nplacements=screensaver\nfps=12\n' >"$eq_root/full/source.conf"
+: >"$eq_root/full/scene.svg"
+printf '<title> Plain &amp; Simple </title>' >"$eq_root/plain/index.html"
+printf '<title>Loose</title>' >"$eq_root/loose/drift.html"
+printf 'should=not count\n' >"$eq_root/loose/source.conf"
+printf 'fps=40\n\nouter=\nplacements=background  \r\n# fps=1\nname=Mine' >"$eq_root/conf/full.conf"
+printf 'fps=50\n' >"$eq_root/conf/plain.conf"
+printf 'page=other.svg\n' >"$eq_root/conf/drift.conf"
+mkdir -p "$eq_root/blank"
+printf '<title>Titled</title>' >"$eq_root/blank/index.html"
+printf 'name=Set\nname=  \n' >"$eq_root/conf/blank.conf"
+mkdir -p "$eq_root/upper" "$eq_root/split"
+printf '<html><TITLE>  A &lt;b&gt; &#39;c&#39; &amp;amp; </TITLE><title>B</title>\r\n' >"$eq_root/upper/index.html"
+printf '<svg><title>\nNot this</title>\n<title>This one</title></svg>' >"$eq_root/split/scene.svg"
+setting_same=true
+for case in "full $eq_root/full" "plain $eq_root/plain" "drift $eq_root/loose" "blank $eq_root/blank" \
+  "upper $eq_root/upper" "split $eq_root/split"; do
+  for key in name page fps placements outer should url missing; do
+    a=$(CONFIG_DIR=$eq_root/conf setting ${case% *} "${case#* }" $key dflt)
+    b=$(CONFIG_DIR=$eq_root/conf setting_pipeline ${case% *} "${case#* }" $key dflt)
+    [[ $a == "$b" ]] || { setting_same=false; echo "setting ${case% *} $key: [$a] vs [$b]"; }
+  done
+done
+assert "setting gives what the settings_lines pipeline gives (defaults, overrides, spaces, CR, no final newline)" $setting_same
+
+# export_source_env reads them once too: it must leave the environment the
+# old loop over every settings_lines line left.
+eval "$(sed -n '/^ensure_dir() {/,/^}/p; /^RESERVED_KEYS=/p; /^export_source_env() {/,/^}/p' "$AMBIENT")"
+export_same=true
+for case in "full $eq_root/full" "plain $eq_root/plain" "drift $eq_root/loose" "blank $eq_root/blank"; do
+  a=$(CONFIG_DIR=$eq_root/conf DATA_DIR=$eq_root/data placement=background self=/x/omarchy-ambient layer_lib=
+    export_source_env ${case% *} "${case#* }"
+    env | grep '^OMARCHY_AMBIENT_SETTING_' | sort)
+  b=$(CONFIG_DIR=$eq_root/conf
+    while IFS='=' read -r key value; do
+      [[ $RESERVED_KEYS == *" $key "* ]] || export "OMARCHY_AMBIENT_SETTING_${key^^}=$value"
+    done < <(settings_lines ${case% *} "${case#* }")
+    env | grep '^OMARCHY_AMBIENT_SETTING_' | sort)
+  [[ $a == "$b" ]] || { export_same=false; diff <(echo "$a") <(echo "$b"); }
+done
+assert "export_source_env exports what the settings_lines loop exported" $export_same
+# start and preview keep one read of their source for every setting after it,
+# so exporting the source's environment must leave that read as it was.
+kept=$(CONFIG_DIR=$eq_root/conf DATA_DIR=$eq_root/data placement=background self=/x/omarchy-ambient layer_lib=
+  memo_settings=true SETTINGS_MEMO=
+  load_settings plain "$eq_root/plain"; before=$(declare -p OM_SET)
+  export_source_env plain "$eq_root/plain" && [[ $(declare -p OM_SET) == "$before" ]] &&
+    printf '%s\n' "$(setting plain "$eq_root/plain" fps)" "$(setting plain "$eq_root/plain" page)")
+assert_eq "a remembered read stays as read, and answers like a fresh one" "$kept" $'50\nindex.html'
+# Where the pipeline ran a source.conf without a final newline into the
+# user's first line, the user's setting now holds.
+printf 'fps=12' >"$eq_root/full/source.conf"
+assert_eq "a source.conf without a final newline no longer swallows the user's first line" \
+  "$(CONFIG_DIR=$eq_root/conf setting full "$eq_root/full" fps)" "40"
+
+# One start works the engine out once: what remember_scene_engine kept is
+# answered again without another check, for that source and folder only.
+eval "$(sed -n '/^remember_scene_engine() {/,/^}/p' "$AMBIENT")"
+cd_dir=$(source_dir crystal-drift)
+assert_eq "remember_scene_engine keeps the engine of a start" \
+  "$(SCENE_ENGINE_MEMO=; remember_scene_engine crystal-drift; printf '%q' "$SCENE_ENGINE_MEMO")" "$(printf '%q' "crystal-drift"$'\t'"$cd_dir"$'\tgl')"
+assert_eq "and scene_engine answers from it, with no second check" \
+  "$(SCENE_ENGINE_MEMO=; remember_scene_engine crystal-drift; FAKE_GL_CHECK=1 scene_engine crystal-drift "$cd_dir")" "gl"
+assert_eq "a kept engine of another folder is not used" \
+  "$(SCENE_ENGINE_MEMO="crystal-drift"$'\t'"$scratch/elsewhere"$'\tsvg'; scene_engine crystal-drift "$cd_dir")" "gl"
+assert_eq "nor one of another source" \
+  "$(SCENE_ENGINE_MEMO="signal-field"$'\t'"$cd_dir"$'\tsvg'; scene_engine crystal-drift "$cd_dir")" "gl"
 mkdir -p "$scratch/pages/plain-page"
 echo '<title>Plain</title>' >"$scratch/pages/plain-page/index.html"
 assert_eq "another HTML scene stays with WebKit" "$(scene_engine plain-page "$scratch/pages/plain-page")" "web"
@@ -88,6 +165,16 @@ mkdir -p "$scratch/own/crystal-drift"
 echo '<title>Mine</title>' >"$scratch/own/crystal-drift/index.html"
 assert_eq "a source of the user's own with that name is theirs: WebKit draws their page" \
   "$(SOURCE_PATH=$scratch/own:$SOURCE_PATH scene_engine crystal-drift "$scratch/own/crystal-drift")" "web"
+# install.sh copies the bundled scenes into the user's sources: such a copy is
+# still the bundled scene and keeps the native renderer, until its page or
+# script is edited.
+mkdir -p "$scratch/copy"
+cp -r "$ROOT/sources/crystal-drift" "$scratch/copy/"
+assert_eq "an unedited copy of a bundled scene (install.sh) is still drawn by the GL renderer" \
+  "$(SOURCE_PATH=$scratch/copy:$SOURCE_PATH scene_engine crystal-drift "$scratch/copy/crystal-drift")" "gl"
+echo '// mine' >>"$scratch/copy/crystal-drift/scene.js"
+assert_eq "an edited script makes the copy the user's own: WebKit draws it" \
+  "$(SOURCE_PATH=$scratch/copy:$SOURCE_PATH scene_engine crystal-drift "$scratch/copy/crystal-drift")" "web"
 
 # The renderer is looked for where the SVG one is, in this order.
 unset OMARCHY_AMBIENT_GL_BIN

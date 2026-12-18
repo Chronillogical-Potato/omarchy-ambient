@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <stdatomic.h>
+#include <dlfcn.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -29,6 +30,11 @@ typedef struct {
     int src_height;
     bool opaque;
 } OmStillImage;
+
+static inline void om_still_buffer_keep(void* opaque, uint8_t* data) {
+    (void)opaque;
+    (void)data;
+}
 
 static inline void om_still_image_free(OmStillImage* img) {
     if (!img) return;
@@ -111,12 +117,6 @@ static inline bool om_still_rgba_is_opaque(const uint8_t* rgba, int w, int h) {
     return true;
 }
 
-// The frame the scaler writes into wraps the caller's buffer without owning it.
-static inline void om_still_buffer_keep(void* opaque, uint8_t* data) {
-    (void)opaque;
-    (void)data;
-}
-
 // Worker threads of the still decoder and its scaler. A process that decodes
 // a still only around a crossfade (omarchy-ambient-vdirect) defines it to 1
 // before including this header: no thread pool, and no glibc malloc arenas
@@ -131,6 +131,102 @@ static inline int om_still_worker_threads(void) {
     if (cores > OM_STILL_MAX_THREADS) return OM_STILL_MAX_THREADS;
     if (cores < 1) return 1;
     return (int)cores;
+}
+
+// A simple WebP file (one VP8L or VP8 image, no extended header) is decoded
+// by libwebp when it can be loaded, and the frame handed on is the one
+// FFmpeg's decoder would give, so swscale makes the same picture:
+//  - lossless (VP8L): ARGB, 1.7 to 2.8x faster than FFmpeg's VP8L decoder on
+//    an Ivy Bridge; lossless decoding has no colour conversion of its own.
+//  - lossy (VP8): the decoded Y'CbCr planes (VP8 decoding is bit exact), tagged
+//    as FFmpeg tags them (BT.601, limited range), 2.1x faster on the same CPU.
+// Files with alpha or animation (VP8X) stay with FFmpeg.
+typedef int (*OmWebpGetInfo)(const uint8_t*, size_t, int*, int*);
+typedef uint8_t* (*OmWebpDecodeArgbInto)(const uint8_t*, size_t, uint8_t*, size_t, int);
+typedef uint8_t* (*OmWebpDecodeYuvInto)(const uint8_t*, size_t, uint8_t*, size_t, int, uint8_t*, size_t, int,
+                                        uint8_t*, size_t, int);
+
+// MemAvailable from /proc/meminfo in bytes, or 0 when it cannot be read.
+static inline uint64_t om_still_mem_available(void) {
+    FILE* f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[128];
+    unsigned long long kb = 0;
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+    fclose(f);
+    return (uint64_t)kb * 1024;
+}
+
+static inline bool om_still_webp(const char* path, AVFrame* frame) {
+    static void* lib;
+    static bool tried;
+    static OmWebpGetInfo get_info;
+    static OmWebpDecodeArgbInto decode_argb;
+    static OmWebpDecodeYuvInto decode_yuv;
+#ifdef OM_STILL_NO_LIBWEBP
+    (void)path;
+    (void)frame;
+    return false;
+#endif
+    uint8_t head[16];
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    bool riff = fread(head, 1, sizeof(head), f) == sizeof(head) && !memcmp(head, "RIFF", 4);
+    bool lossless = riff && !memcmp(head + 8, "WEBPVP8L", 8);
+    bool lossy = riff && !memcmp(head + 8, "WEBPVP8 ", 8);
+    if (!lossless && !lossy) {
+        fclose(f);
+        return false;
+    }
+    if (!tried) {
+        tried = true;
+        lib = dlopen("libwebp.so.7", RTLD_NOW | RTLD_LOCAL);
+        if (lib) {
+            get_info = (OmWebpGetInfo)dlsym(lib, "WebPGetInfo");
+            decode_argb = (OmWebpDecodeArgbInto)dlsym(lib, "WebPDecodeARGBInto");
+            decode_yuv = (OmWebpDecodeYuvInto)dlsym(lib, "WebPDecodeYUVInto");
+        }
+    }
+    bool ok = false;
+    uint8_t* data = NULL;
+    long size = 0;
+    int w = 0, h = 0;
+    if (get_info && (lossless ? decode_argb != NULL : decode_yuv != NULL) && fseek(f, 0, SEEK_END) == 0 &&
+        (size = ftell(f)) > 16 && size < (1L << 30) && fseek(f, 0, SEEK_SET) == 0 &&
+        (data = (uint8_t*)malloc((size_t)size)) && fread(data, 1, (size_t)size, f) == (size_t)size &&
+        get_info(data, (size_t)size, &w, &h) && w > 0 && h > 0 && (int64_t)w * (int64_t)h <= OM_STILL_MAX_PIXELS) {
+        if (lossless) {
+            // libwebp keeps its own full ARGB copy while it decodes, one more
+            // picture than FFmpeg's decoder holds (+70 MB for a 5120x3413
+            // still). Only take that while it is a small share of free memory.
+            if ((uint64_t)w * (uint64_t)h * 4 * 8 <= om_still_mem_available()) {
+                frame->format = AV_PIX_FMT_ARGB;
+                frame->width = w;
+                frame->height = h;
+                ok = av_frame_get_buffer(frame, 0) == 0 &&
+                     decode_argb(data, (size_t)size, frame->data[0], (size_t)frame->linesize[0] * (size_t)h,
+                                 frame->linesize[0]) != NULL;
+            }
+        } else {
+            // The VP8 decoder works a macroblock row at a time: no extra picture.
+            frame->format = AV_PIX_FMT_YUV420P;
+            frame->width = w;
+            frame->height = h;
+            frame->colorspace = AVCOL_SPC_BT470BG;
+            frame->color_range = AVCOL_RANGE_MPEG;
+            int ch = (h + 1) / 2;
+            ok = av_frame_get_buffer(frame, 0) == 0 &&
+                 decode_yuv(data, (size_t)size, frame->data[0], (size_t)frame->linesize[0] * (size_t)h,
+                            frame->linesize[0], frame->data[1], (size_t)frame->linesize[1] * (size_t)ch,
+                            frame->linesize[1], frame->data[2], (size_t)frame->linesize[2] * (size_t)ch,
+                            frame->linesize[2]) != NULL;
+        }
+        if (!ok) av_frame_unref(frame);
+    }
+    free(data);
+    fclose(f);
+    return ok;
 }
 
 // Decode first frame of a still image (PNG/JPEG/WebP/AVIF/PPM/etc.) to tightly
@@ -189,7 +285,7 @@ static inline bool om_still_decode_file_cancel(const char* path,
         return false;
     }
 
-    AVCodecContext* dec = avcodec_alloc_context3(codec);
+    AVCodecContext* dec = NULL;
     AVFrame* frame = NULL;
     AVFrame* rgb = NULL;
     AVPacket* pkt = NULL;
@@ -198,14 +294,21 @@ static inline bool om_still_decode_file_cancel(const char* path,
     bool ok = false;
     int threads = om_still_worker_threads();
 
+    if (par->codec_id == AV_CODEC_ID_WEBP) {
+        frame = av_frame_alloc();
+        rgb = av_frame_alloc();
+        if (!frame || !rgb) goto cleanup;
+        if (om_still_webp(path, frame)) goto decoded;
+    }
+    dec = avcodec_alloc_context3(codec);
     if (!dec) goto cleanup;
     if (avcodec_parameters_to_context(dec, par) < 0) goto cleanup;
     dec->max_pixels = OM_STILL_MAX_PIXELS;
     dec->thread_count = threads;
     if (avcodec_open2(dec, codec, NULL) < 0) goto cleanup;
 
-    frame = av_frame_alloc();
-    rgb = av_frame_alloc();
+    if (!frame) frame = av_frame_alloc();
+    if (!rgb) rgb = av_frame_alloc();
     pkt = av_packet_alloc();
     if (!frame || !rgb || !pkt) goto cleanup;
 
@@ -233,6 +336,7 @@ static inline bool om_still_decode_file_cancel(const char* path,
         }
     }
 
+decoded:
     if (om_still_interrupt_cb(cancelled) || frame->width <= 0 || frame->height <= 0) {
         goto cleanup;
     }

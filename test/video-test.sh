@@ -1071,6 +1071,230 @@ assert "transcode.h compiles cleanly with -Wall -Wextra -Werror" \
 assert "a transcode stops at once when its stop descriptor turns readable (SIGTERM), not after ffmpeg ends" \
   "$scratch/test_transcode_stop"
 
+# Content damage (tile_damage.h): which tiles changed, as buffer rectangles.
+cat >"$scratch/test_tile_damage.c" <<'EOF'
+#include "tile_damage.h"
+#include <assert.h>
+
+int main(void) {
+    // A 256x128 picture: 4 x 2 tiles, 4 frames at 10 fps.
+    double pts[4] = { 0.0, 0.1, 0.2, 0.3 };
+    uint8_t bits[4] = { 0x01, 0x02, 0x00, 0x20 };  // frame 0: tile 0, 1: tile 1, 2: none, 3: tile 5
+    OmTd t = { .w = 256, .h = 128, .tile = 64, .tx = 4, .ty = 2, .n = 4, .pts = pts, .bits = bits };
+    assert(om_td_index(&t, 0.0) == 0 && om_td_index(&t, 0.21) == 2 && om_td_index(&t, 0.3) == 3);
+    assert(om_td_index(&t, 0.5) == -1 && om_td_index(&t, -0.2) == -1);  // not a frame of this map
+    uint8_t u = 0xff;
+    assert(om_td_union(&t, 0, 1, &u) && u == 0x02);
+    assert(om_td_union(&t, 0, 3, &u) && u == 0x22);  // skipped frames are included
+    assert(om_td_union(&t, 1, 2, &u) && u == 0x00 && !om_td_any(&u, 4, 2));
+    assert(!om_td_union(&t, 3, 0, &u));   // the loop started over: whole picture
+    assert(!om_td_union(&t, 2, 2, &u));   // the same frame again
+    assert(!om_td_union(&t, -1, 2, &u));  // nothing known about what is on screen
+    assert(!om_td_union(&t, 0, 4, &u));
+
+    // Rectangles: the picture sits at (0, 0) of a 256x128 buffer, 1:1.
+    OmVdIRect r[OM_TD_MAX_RECTS];
+    OmVdRect c = { 0, 0, 256, 128 };
+    uint8_t one = 0x02;  // tile 1
+    assert(om_td_rects(&t, &one, c, 2, r, OM_TD_MAX_RECTS) == 1);
+    assert(r[0].x == 62 && r[0].y == 0 && r[0].w == 68 && r[0].h == 66);  // grown by the margin, clipped at the top
+    uint8_t col = 0x22;  // tiles 1 and 5: one column, merged down
+    assert(om_td_rects(&t, &col, c, 0, r, OM_TD_MAX_RECTS) == 1);
+    assert(r[0].x == 64 && r[0].y == 0 && r[0].w == 64 && r[0].h == 128);
+    uint8_t row = 0x07;  // tiles 0..2: one run
+    assert(om_td_rects(&t, &row, c, 0, r, OM_TD_MAX_RECTS) == 1 && r[0].w == 192 && r[0].h == 64);
+    uint8_t apart = 0x05;  // tiles 0 and 2: two runs
+    assert(om_td_rects(&t, &apart, c, 0, r, OM_TD_MAX_RECTS) == 2);
+    assert(om_td_rects(&t, &apart, c, 0, r, 1) == -1);  // more than allowed: damage the whole picture
+
+    // A picture scaled into part of a bigger buffer (cropped decode, VPP).
+    OmVdRect half = { 16, 8, 128, 64 };
+    assert(om_td_rects(&t, &one, half, 0, r, OM_TD_MAX_RECTS) == 1);
+    assert(r[0].x == 48 && r[0].y == 8 && r[0].w == 32 && r[0].h == 32);
+    assert(om_td_rects(&t, &one, half, 40, r, OM_TD_MAX_RECTS) == 1);
+    assert(r[0].x == 16 && r[0].y == 8 && r[0].x + r[0].w == 120 && r[0].y + r[0].h == 72);  // clipped to the picture
+
+    // A ragged edge: 200x100 still has 4 x 2 tiles; the last ones are partial.
+    OmTd e = t;
+    e.w = 200, e.h = 100;
+    uint8_t last = 0x80;  // tile 7, bottom right
+    assert(om_td_rects(&e, &last, (OmVdRect){ 0, 0, 200, 100 }, 0, r, OM_TD_MAX_RECTS) == 1);
+    assert(r[0].x == 192 && r[0].y == 64 && r[0].w == 8 && r[0].h == 36);
+
+    // Coalescing: the closest pair merges first; far ones stay apart.
+    OmVdIRect m[4] = { { 0, 0, 10, 10 }, { 12, 0, 10, 10 }, { 500, 500, 10, 10 }, { 0, 12, 10, 10 } };
+    assert(om_td_coalesce(m, 4, 4) == 4);
+    int k = om_td_coalesce(m, 4, 2);
+    assert(k == 2 && om_td_area(m, k) == 22.0 * 22.0 + 100.0);
+    assert(om_td_coalesce(m, k, 1) == 1 && m[0].x == 0 && m[0].y == 0 && m[0].w == 510 && m[0].h == 510);
+
+    OmVdIRect o;
+    assert(om_td_clip((OmVdIRect){ 0, 0, 10, 10 }, (OmVdIRect){ 5, 5, 10, 10 }, &o) && o.x == 5 && o.w == 5 && o.h == 5);
+    assert(!om_td_clip((OmVdIRect){ 0, 0, 10, 10 }, (OmVdIRect){ 10, 0, 5, 5 }, &o));
+
+    // The tile share settles whole-frame damage early: never where making,
+    // merging and measuring the rectangles would not (1080p, ragged bottom
+    // row, the margins and scales vdirect uses, random maps of any density).
+    assert(om_td_share(&t, &one) == 0.125 && om_td_share(&e, &last) == 8.0 * 36.0 / 20000.0);
+    OmTd hd = { .w = 1920, .h = 1080, .tile = 64, .tx = 30, .ty = 17, .n = 1 };
+    uint8_t map[(30 * 17 + 7) / 8];
+    unsigned seed = 1;
+    int early = 0;
+    for (int it = 0; it < 20000; it++) {
+        int density = it % 100;
+        for (size_t i = 0; i < sizeof(map); i++) map[i] = 0;
+        for (int i = 0; i < 30 * 17; i++) {
+            seed = seed * 1103515245u + 12345u;
+            if ((int)((seed >> 16) % 100) < density) om_td_set(map, i);
+        }
+        OmVdRect cc = it & 1 ? (OmVdRect){ 0, 0, 1920, 1080 } : (OmVdRect){ -120, 0, 2160, 1215 };
+        int margin = it & 1 ? OM_TD_MARGIN : OM_TD_MARGIN + 5;
+        int n = om_td_rects(&hd, map, cc, margin, r, OM_TD_MAX_RECTS);
+        if (n > 0) n = om_td_coalesce(r, n, OM_TD_SEND_RECTS);
+        bool whole = n < 0 || (n > 0 && om_td_area(r, n) > OM_TD_FULL_SHARE * cc.w * cc.h);
+        if (om_td_share(&hd, map) > OM_TD_FULL_SHARE) {
+            assert(whole);
+            early++;
+        }
+    }
+    assert(early > 5000);
+
+    // Coalescing keeps the pair costs between merges: the very rectangles the
+    // plain search over every pair gives, on random sets of up to 64.
+    for (int it = 0; it < 3000; it++) {
+        OmVdIRect a[OM_TD_MAX_RECTS], b[OM_TD_MAX_RECTS];
+        int n = 1 + it % OM_TD_MAX_RECTS, max = 1 + (it / 7) % 12;
+        for (int i = 0; i < n; i++) {
+            seed = seed * 1103515245u + 12345u;
+            a[i] = (OmVdIRect){ (int)(seed >> 8) % 1900, (int)(seed >> 16) % 1060, 4 + (int)(seed >> 4) % 200, 4 + (int)(seed >> 20) % 120 };
+            b[i] = a[i];
+        }
+        int na = om_td_coalesce(a, n, max), nb = n;
+        while (nb > max) {  // the plain search
+            int bi = 0, bj = 1;
+            int64_t best = INT64_MAX;
+            for (int i = 0; i < nb; i++)
+                for (int j = i + 1; j < nb; j++)
+                    if (om_td_grow(b[i], b[j]) < best) best = om_td_grow(b[i], b[j]), bi = i, bj = j;
+            b[bi] = om_td_bbox(b[bi], b[bj]);
+            b[bj] = b[--nb];
+        }
+        assert(na == nb && !memcmp(a, b, sizeof(OmVdIRect) * (size_t)na));
+    }
+    return 0;
+}
+EOF
+assert "tile_damage.h compiles cleanly with -Wall -Wextra -Werror" \
+  cc -O2 -std=gnu11 -Wall -Wextra -Werror -I"$ROOT/video" "$scratch/test_tile_damage.c" -o "$scratch/test_tile_damage" -lm
+assert "content damage: frame lookup, unions over skipped frames, full damage on a wrap, merged and clipped rectangles" \
+  "$scratch/test_tile_damage"
+
+# Stills: simple WebP files go through libwebp when it loads. Lossless must
+# give the very ARGB FFmpeg's decoder gives, lossy the very Y'CbCr planes,
+# and the scaled RGBA of the whole decode must not change by one byte.
+if ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libwebp && pkg-config --exists libavformat libavcodec libswscale libavutil; then
+  ffmpeg -hide_banner -loglevel error -f lavfi -i "testsrc2=s=640x360:d=1,format=rgba" -frames:v 1 \
+    -c:v libwebp -lossless 1 -y "$scratch/still.webp"
+  ffmpeg -hide_banner -loglevel error -f lavfi -i "testsrc2=s=642x362:d=1" -frames:v 1 -c:v libwebp -y "$scratch/lossy.webp"
+  ffmpeg -hide_banner -loglevel error -f lavfi -i "color=c=red@0.5:s=64x64:d=1,format=rgba" -frames:v 1 -c:v libwebp \
+    -y "$scratch/alpha.webp"
+  cat >"$scratch/test_still_webp.c" <<'EOC'
+#define _GNU_SOURCE
+#include "still_decode.h"
+#include <assert.h>
+
+static AVFrame* ffmpeg_decode(const char* path) {
+    AVFormatContext* fmt = NULL;
+    assert(avformat_open_input(&fmt, path, NULL, NULL) == 0 && avformat_find_stream_info(fmt, NULL) >= 0);
+    const AVCodec* c = avcodec_find_decoder(fmt->streams[0]->codecpar->codec_id);
+    AVCodecContext* d = avcodec_alloc_context3(c);
+    avcodec_parameters_to_context(d, fmt->streams[0]->codecpar);
+    assert(avcodec_open2(d, c, NULL) == 0);
+    AVPacket* k = av_packet_alloc();
+    AVFrame* ref = av_frame_alloc();
+    assert(av_read_frame(fmt, k) == 0 && avcodec_send_packet(d, k) == 0);
+    avcodec_send_packet(d, NULL);
+    assert(avcodec_receive_frame(d, ref) == 0);
+    return ref;
+}
+
+static void same_planes(const AVFrame* a, const AVFrame* b) {
+    assert(a->format == b->format && a->width == b->width && a->height == b->height);
+    assert(a->colorspace == b->colorspace && a->color_range == b->color_range);
+    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get((enum AVPixelFormat)a->format);
+    for (int p = 0; p < av_pix_fmt_count_planes((enum AVPixelFormat)a->format); p++) {
+        int h = p ? AV_CEIL_RSHIFT(a->height, d->log2_chroma_h) : a->height;
+        int bytes = av_image_get_linesize((enum AVPixelFormat)a->format, a->width, p);
+        for (int y = 0; y < h; y++)
+            assert(!memcmp(a->data[p] + y * a->linesize[p], b->data[p] + y * b->linesize[p], (size_t)bytes));
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2) {  // print the checksum of the whole decode
+        OmStillImage img;
+        assert(om_still_decode_file(argv[1], 320, 180, &img));
+        unsigned long long sum = 1469598103934665603ull;
+        for (size_t i = 0; i < (size_t)img.width * img.height * 4; i++) sum = (sum ^ img.rgba[i]) * 1099511628211ull;
+        printf("%dx%d %016llx\n", img.width, img.height, sum);
+        om_still_image_free(&img);
+        return 0;
+    }
+    for (int i = 1; i <= 2; i++) {
+        AVFrame* fast = av_frame_alloc();
+        assert(om_still_webp(argv[i], fast));
+        same_planes(fast, ffmpeg_decode(argv[i]));
+    }
+    // WebP with alpha (VP8X) is left to FFmpeg.
+    AVFrame* none = av_frame_alloc();
+    assert(!om_still_webp(argv[3], none));
+    return 0;
+}
+EOC
+  # shellcheck disable=SC2046
+  assert "still_decode.h builds with and without the libwebp path" \
+    sh -c 'for v in "" -DOM_STILL_NO_LIBWEBP; do cc -O2 -std=gnu11 -Wall -Wextra -Werror $v -I"$1/video" $(pkg-config --cflags libavformat) \
+      "$2/test_still_webp.c" -o "$2/test_still_webp$v" $(pkg-config --libs libavformat libavcodec libswscale libavutil) -lm || exit 1; done' \
+    sh "$ROOT" "$scratch"
+  if [[ -e /usr/lib/libwebp.so.7 || -e /usr/lib64/libwebp.so.7 ]]; then
+    assert "libwebp gives FFmpeg's ARGB (lossless) and Y'CbCr planes (lossy) exactly; alpha WebP stays with FFmpeg" \
+      "$scratch/test_still_webp" "$scratch/still.webp" "$scratch/lossy.webp" "$scratch/alpha.webp"
+    webp_same=true
+    for img in still lossy alpha; do
+      [[ $("$scratch/test_still_webp" "$scratch/$img.webp") == $("$scratch/test_still_webp-DOM_STILL_NO_LIBWEBP" "$scratch/$img.webp") ]] || webp_same=false
+    done
+    assert "still decode of WebP gives the same RGBA with and without libwebp" $webp_same
+  fi
+else
+  echo "skip WebP still path: ffmpeg without libwebp or libav* headers missing"
+fi
+
+# The mapping child, end to end: a lossless clip whose box jumps between the
+# first two tiles. Every frame (and frame 0 against the last) changes those two only.
+if [[ -x $ROOT/build/omarchy-ambient-vdirect ]] && ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264; then
+  ffmpeg -hide_banner -loglevel error -f lavfi \
+    -i "color=c=gray:s=256x128:r=10:d=1,drawbox=x=0:y=0:w=32:h=32:c=red:t=fill:enable='eq(mod(n\,2)\,0)',drawbox=x=64:y=0:w=32:h=32:c=red:t=fill:enable='eq(mod(n\,2)\,1)'" \
+    -c:v libx264 -qp 0 -pix_fmt yuv420p -y "$scratch/box.mp4"
+  assert "vdirect --analyze-tiles maps a clip" \
+    "$ROOT/build/omarchy-ambient-vdirect" --analyze-tiles "$scratch/box.mp4" "$scratch/box.tiles"
+  assert "the map names the two tiles the box moves between, in every frame and across the loop" \
+    python3 -c '
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+assert d[:7] == b"OMVTD1\n"
+w, h, tile, tx, ty, n = struct.unpack("6i", d[7:31])
+assert (w, h, tile, tx, ty, n) == (256, 128, 64, 4, 2, 10)
+pts = struct.unpack("10d", d[31:111])
+assert all(abs(pts[k] - k / 10) < 1e-6 for k in range(10))
+assert list(d[111:121]) == [0x03] * 10 and len(d) == 121 + 8
+' "$scratch/box.tiles"
+  assert "a missing video leaves no map behind" \
+    bash -c '! "$1" --analyze-tiles "$2/none.mp4" "$2/none.tiles" && [[ ! -e $2/none.tiles ]]' _ \
+    "$ROOT/build/omarchy-ambient-vdirect" "$scratch"
+else
+  echo "skip vdirect --analyze-tiles: build/omarchy-ambient-vdirect or ffmpeg with libx264 missing"
+fi
+
 VDIRECT_BIN=$ROOT/build/omarchy-ambient-vdirect
 if [[ -x $VDIRECT_BIN ]]; then
   # Linked against wayland-client, libva and libav* only: no GL stack at all.

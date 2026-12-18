@@ -10,6 +10,20 @@ set -euo pipefail
 renderer=${1:?renderer binary}
 version=${2:?version}
 out=${3:?output directory}
+[[ -x $renderer ]] || { echo "make-bundle: $renderer is not an executable" >&2; exit 1; }
+# A default-features build links GTK 4 and, through it, ~70 more libraries
+# (GStreamer, CUPS, Vulkan, ICU...) that no scene or preview uses: every
+# running TTFx scene pays ~8 MB of PSS and ~60 ms more to its first frame on
+# a 2012 Mac mini. v0.7.4 shipped such a build; refuse it.
+if command -v readelf >/dev/null; then
+  if readelf -d "$renderer" 2>/dev/null | grep -qE '\(NEEDED\).*\[lib(gtk-4|gtk4-layer-shell|vte-2\.91-gtk4)\.so'; then
+    echo "make-bundle: $renderer links GTK 4; build it with: cargo build --release --frozen --no-default-features" >&2
+    exit 1
+  fi
+else
+  echo "make-bundle: readelf not found; cannot check that the renderer was built without GTK" >&2
+  exit 1
+fi
 root=$(cd "$(dirname "$0")/../.." && pwd)
 here=$root/contrib/background-selector
 work=$(mktemp -d)

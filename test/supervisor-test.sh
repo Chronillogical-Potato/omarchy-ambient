@@ -631,8 +631,9 @@ assert_eq "shader scenes are found: shader.frag or shader.glsl, a directory's on
 assert_eq "a shader alone is named for its id" "$("$AMBIENT" list | awk -F'\t' '$2 == "plasma" { print $1 }')" "plasma"
 assert_eq "beside a page, the scene keeps the page's title" "$("$AMBIENT" list | awk -F'\t' '$2 == "both" { print $1 }')" "Both Ways"
 
-eval "$(sed -n '/^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^dir_shader() {/,/^}/p; /^scene_shader() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page() {/,/^}/p; /^page_source() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^gl_bin() {/,/^}/p; /^gl_scene() {/,/^}/p; /^GL_SCENES=/p; /^shader_ready() {/,/^}/p; /^shader_command() {/,/^}/p; /^scene_engine() {/,/^}/p; /^source_dir() {/,/^}/p; /^wpe_bin() {/,/^}/p; /^own_cgroup() {/,/^}/p; /^web_reclaim_file() {/,/^}/p' "$AMBIENT")"
+eval "$(sed -n '/^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^dir_shader() {/,/^}/p; /^scene_shader() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^load_settings() {/,/^}/p; /^page_title_reply() {/,/^}/p; /^setting_reply() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page_reply() {/,/^}/p; /^scene_page() {/,/^}/p; /^page_source() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^gl_bin() {/,/^}/p; /^gl_scene() {/,/^}/p; /^GL_SCENES=/p; /^shader_ready() {/,/^}/p; /^shader_command() {/,/^}/p; /^scene_engine() {/,/^}/p; /^source_dir_reply() {/,/^}/p; /^source_dir() {/,/^}/p; /^wpe_bin() {/,/^}/p; /^own_cgroup() {/,/^}/p; /^web_reclaim_file() {/,/^}/p' "$AMBIENT")"
 CONFIG_DIR=$XDG_CONFIG_HOME/omarchy/ambient SOURCE_PATH=$shaders builtin_sources=$ROOT/sources root=$ROOT
+SETTINGS_MEMO= memo_settings=false
 svg_host= gl_host= wpe_host=$scratch/none placement=background
 engine_of() { local dir; dir=$(source_dir "$1") && scene_engine "$1" "$dir"; }
 

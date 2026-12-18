@@ -2,6 +2,7 @@
 #define OMARCHY_AMBIENT_SVG_LAYERS_H
 
 #include "theme.h"
+#include "layer_cache.h"
 
 #include <cairo.h>
 #include <errno.h>
@@ -12,6 +13,7 @@
 #include <libxml/tree.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -75,6 +77,7 @@ typedef struct {
     int shader;
     int blend;
     bool pin_zero;
+    int cost; // a guess of librsvg's time for the layer (om_layer_cost)
 } OmLayerSpec;
 
 typedef struct {
@@ -693,6 +696,24 @@ static inline void om_parse_layer_attrs(xmlNodePtr g, OmLayerSpec* spec, int idx
     }
 }
 
+// A guess of how long librsvg takes over a layer, only to draw the slow ones
+// first: elements, and much more for each one that needs an offscreen group
+// (opacity, filter, mask, clip-path). On kyoto it orders the layers exactly
+// as their measured times do.
+static inline int om_layer_cost(xmlNodePtr node) {
+    int cost = 0;
+    for (xmlNodePtr c = node; c; c = c->next) {
+        if (c->type != XML_ELEMENT_NODE) continue;
+        cost += 1;
+        static const char* const grouped[] = { "opacity", "filter", "mask", "clip-path" };
+        for (size_t k = 0; k < sizeof(grouped) / sizeof(grouped[0]); k++) {
+            if (xmlHasProp(c, BAD_CAST grouped[k])) cost += 8;
+        }
+        if (c->children) cost += om_layer_cost(c->children);
+    }
+    return cost;
+}
+
 static inline int om_extract_svg_layers(xmlDocPtr doc, OmLayerSpec* layers, int max_layers) {
     xmlNodePtr root = xmlDocGetRootElement(doc);
     if (!root || strcmp((const char*)root->name, "svg") != 0) return -1;
@@ -791,6 +812,7 @@ static inline int om_extract_svg_layers(xmlDocPtr doc, OmLayerSpec* layers, int 
         }
 
         om_parse_layer_attrs(g, &layers[i], i);
+        layers[i].cost = 1 + (g->children ? om_layer_cost(g->children) : 0);
     }
     free(raw_nodes);
 
@@ -928,32 +950,52 @@ static inline bool om_write_poster_from_handle(RsvgHandle* handle, const OmTheme
     return true;
 }
 
-static inline RsvgHandle* om_load_rsvg_from_doc(xmlDocPtr doc, const OmTheme* theme, const char* scene_path) {
+// What librsvg is given for a scene: the document with the theme's variables
+// expanded, the path its relative references resolve against, and the theme
+// stylesheet. Kept apart from the parse so the layer cache can key on it.
+typedef struct {
+    char* svg;
+    size_t svg_len;
+    char* css;
+    size_t css_len;
+    char path[PATH_MAX];
+} OmSvgInput;
+
+static inline void om_svg_input_free(OmSvgInput* in) {
+    free(in->svg);
+    free(in->css);
+    in->svg = in->css = NULL;
+}
+
+static inline bool om_svg_input_prepare(xmlDocPtr doc, const OmTheme* theme, const char* scene_path,
+                                        OmSvgInput* in) {
+    memset(in, 0, sizeof(*in));
     xmlChar* xml_mem = NULL;
     int xml_len = 0;
     xmlDocDumpMemory(doc, &xml_mem, &xml_len);
     if (!xml_mem || xml_len <= 0) {
         if (xml_mem) xmlFree(xml_mem);
-        return NULL;
+        return false;
     }
 
-    size_t exp_len = 0;
-    char* expanded = om_theme_expand_vars(theme, (const char*)xml_mem, (size_t)xml_len, &exp_len);
+    in->svg = om_theme_expand_vars(theme, (const char*)xml_mem, (size_t)xml_len, &in->svg_len);
     xmlFree(xml_mem);
-    if (!expanded) return NULL;
+    if (!in->svg) return false;
 
-    char real_buf[PATH_MAX];
-    const char* resolved = realpath(scene_path, real_buf);
-    if (!resolved) resolved = scene_path;
-    GFile* base_file = g_file_new_for_path(resolved);
-    GInputStream* stream = g_memory_input_stream_new_from_data(expanded, (gssize)exp_len, NULL);
+    if (!realpath(scene_path, in->path)) snprintf(in->path, sizeof(in->path), "%s", scene_path);
+    in->css = om_theme_build_css(theme, &in->css_len);
+    return true;
+}
+
+static inline RsvgHandle* om_svg_input_open(const OmSvgInput* in) {
+    GFile* base_file = g_file_new_for_path(in->path);
+    GInputStream* stream = g_memory_input_stream_new_from_data(in->svg, (gssize)in->svg_len, NULL);
 
     GError* err = NULL;
     RsvgHandle* handle = rsvg_handle_new_from_stream_sync(
         stream, base_file, RSVG_HANDLE_FLAGS_NONE, NULL, &err);
     g_object_unref(stream);
     g_object_unref(base_file);
-    free(expanded);
     if (!handle) {
         if (err) {
             fprintf(stderr, "omarchy-ambient-svg: librsvg load error: %s\n", err->message);
@@ -962,18 +1004,26 @@ static inline RsvgHandle* om_load_rsvg_from_doc(xmlDocPtr doc, const OmTheme* th
         return NULL;
     }
 
-    size_t css_len = 0;
-    char* css = om_theme_build_css(theme, &css_len);
-    if (css) {
+    if (in->css) {
         GError* css_err = NULL;
-        if (!rsvg_handle_set_stylesheet(handle, (const guint8*)css, (gsize)css_len, &css_err)) {
+        if (!rsvg_handle_set_stylesheet(handle, (const guint8*)in->css, (gsize)in->css_len, &css_err)) {
             if (css_err) {
                 fprintf(stderr, "omarchy-ambient-svg: stylesheet warning: %s\n", css_err->message);
                 g_error_free(css_err);
             }
         }
-        free(css);
     }
+    return handle;
+}
+
+static inline RsvgHandle* om_load_rsvg_from_doc(xmlDocPtr doc, const OmTheme* theme, const char* scene_path) {
+    OmSvgInput in;
+    if (!om_svg_input_prepare(doc, theme, scene_path, &in)) {
+        om_svg_input_free(&in);
+        return NULL;
+    }
+    RsvgHandle* handle = om_svg_input_open(&in);
+    om_svg_input_free(&in);
     return handle;
 }
 
@@ -1080,13 +1130,182 @@ static inline int om_svg_render_poster(const char* scene_path, const char* out_p
     return ok ? 0 : 1;
 }
 
+// Parallel layer rendering. librsvg spends nearly all of a cold start in
+// rsvg_handle_render_layer, one layer after another (kyoto on a 2012 i5:
+// 1.3 s, of which the sky takes 0.56 s and the lake 0.41 s). Layers are
+// independent: each is drawn alone into a cleared surface. So a few threads,
+// each with a handle of its own (an RsvgHandle is never shared between
+// threads), draw them at once, and keep from each only the box the writer can
+// use: the tight bounding box padded by 2 px, at full span along a scrolling
+// axis. The writer then takes the layers in document order and does exactly
+// what it did with one surface, so the memfd is byte for byte the same.
+typedef struct {
+    int state;                       // 0 waiting, 1 being drawn, 2 drawn
+    bool ok;                         // librsvg drew it (else it is skipped)
+    int min_x, min_y, max_x, max_y;  // tight box; max_x < min_x when empty
+    int rx, ry, rw, rh;              // the box kept in px, in canvas pixels
+    uint8_t* px;                     // rw * 4 bytes per row
+} OmLayerJob;
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    OmLayerJob* jobs;
+    const OmLayerSpec* specs;
+    int n;
+    int order[OM_MAX_LAYERS];        // jobs by falling cost: slow layers first
+    int next;                        // how many of order[] are taken
+    bool failed;                     // out of memory: the writer gives up
+    const OmSvgInput* input;
+    int canvas_w, canvas_h;
+    double tx, ty, scale;
+    RsvgRectangle viewport;
+} OmLayerPool;
+
+// Threads drawing layers at once: OMARCHY_AMBIENT_SVG_THREADS (1-8), else
+// half the online CPUs, at least two and at most three. Hyper-threads add
+// little: on a 2-core, 4-thread i5 kyoto takes 1.30 s with one thread,
+// 0.83 s with two and the same with three or four, for more CPU time.
+static inline int om_layer_threads(int n_specs) {
+    long want = 0;
+    const char* env = getenv("OMARCHY_AMBIENT_SVG_THREADS");
+    if (env && *env) {
+        char* end = NULL;
+        want = strtol(env, &end, 10);
+        if (!end || *end || want < 1) want = 1;
+        if (want > 8) want = 8;
+    } else {
+        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        want = cpus < 2 ? 1 : cpus / 2;
+        if (cpus >= 2 && want < 2) want = 2;
+        if (want > 3) want = 3;
+    }
+    if (want > n_specs) want = n_specs;
+    return want < 1 ? 1 : (int)want;
+}
+
+// Draws job i with this thread's handle and surface, finds its tight box and
+// copies the part the writer may need. Called without the pool lock.
+static inline void om_layer_job_draw(OmLayerPool* pool, RsvgHandle* handle, cairo_t* cr,
+                                     cairo_surface_t* surface, int i) {
+    OmLayerJob job;
+    memset(&job, 0, sizeof(job));
+    job.max_x = job.max_y = -1;
+    const OmLayerSpec* spec = &pool->specs[i];
+    int canvas_w = pool->canvas_w, canvas_h = pool->canvas_h;
+
+    char hash_id[136];
+    snprintf(hash_id, sizeof(hash_id), "#%.127s", spec->id);
+
+    cairo_save(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_translate(cr, pool->tx, pool->ty);
+    cairo_scale(cr, pool->scale, pool->scale);
+    GError* err = NULL;
+    job.ok = rsvg_handle_render_layer(handle, cr, hash_id, &pool->viewport, &err);
+    cairo_restore(cr);
+    if (err) g_error_free(err);
+
+    bool oom = false;
+    if (job.ok) {
+        cairo_surface_flush(surface);
+        int stride = cairo_image_surface_get_stride(surface);
+        const uint8_t* pixels = cairo_image_surface_get_data(surface);
+        int min_x = canvas_w, max_x = -1;
+        int min_y = canvas_h, max_y = -1;
+        for (int y = 0; y < canvas_h; y++) {
+            const uint32_t* row = (const uint32_t*)(pixels + (size_t)y * (size_t)stride);
+            int row_min = -1, row_max = -1;
+            for (int x = 0; x < canvas_w; x++) {
+                if ((row[x] & 0xff000000u) != 0) {
+                    if (row_min < 0) row_min = x;
+                    row_max = x;
+                }
+            }
+            if (row_min >= 0) {
+                if (min_y > y) min_y = y;
+                max_y = y;
+                if (row_min < min_x) min_x = row_min;
+                if (row_max > max_x) max_x = row_max;
+            }
+        }
+        job.min_x = min_x;
+        job.min_y = min_y;
+        job.max_x = max_x;
+        job.max_y = max_y;
+        if (max_x >= min_x && max_y >= min_y) {
+            int x0 = min_x > 2 ? min_x - 2 : 0, y0 = min_y > 2 ? min_y - 2 : 0;
+            int x1 = max_x + 2 < canvas_w ? max_x + 2 : canvas_w - 1;
+            int y1 = max_y + 2 < canvas_h ? max_y + 2 : canvas_h - 1;
+            if (spec->scroll_x != 0.0f) { x0 = 0; x1 = canvas_w - 1; }
+            if (spec->scroll_y != 0.0f) { y0 = 0; y1 = canvas_h - 1; }
+            job.rx = x0;
+            job.ry = y0;
+            job.rw = x1 - x0 + 1;
+            job.rh = y1 - y0 + 1;
+            size_t row_bytes = (size_t)job.rw * 4u;
+            job.px = malloc(row_bytes * (size_t)job.rh);
+            if (job.px) {
+                for (int y = 0; y < job.rh; y++) {
+                    memcpy(job.px + (size_t)y * row_bytes,
+                           pixels + (size_t)(y0 + y) * (size_t)stride + (size_t)x0 * 4u, row_bytes);
+                }
+            } else {
+                oom = true;
+            }
+        }
+    }
+
+    pthread_mutex_lock(&pool->mu);
+    job.state = 2;
+    pool->jobs[i] = job;
+    if (oom) pool->failed = true;
+    pthread_cond_broadcast(&pool->cv);
+    pthread_mutex_unlock(&pool->mu);
+}
+
+// Takes the next waiting job, if any, under the lock. -1 when none is left.
+static inline int om_layer_pool_take(OmLayerPool* pool) {
+    int i = -1;
+    pthread_mutex_lock(&pool->mu);
+    if (!pool->failed && pool->next < pool->n) {
+        i = pool->order[pool->next++];
+        pool->jobs[i].state = 1;
+    }
+    pthread_mutex_unlock(&pool->mu);
+    return i;
+}
+
+static void* om_layer_worker(void* arg) {
+    OmLayerPool* pool = arg;
+    RsvgHandle* handle = om_svg_input_open(pool->input);
+    if (!handle) return NULL;
+    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, pool->canvas_w, pool->canvas_h);
+    if (cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS) {
+        cairo_t* cr = cairo_create(surface);
+        int i;
+        while ((i = om_layer_pool_take(pool)) >= 0) om_layer_job_draw(pool, handle, cr, surface, i);
+        cairo_destroy(cr);
+    }
+    cairo_surface_destroy(surface);
+    g_object_unref(handle);
+    return NULL;
+}
+
 // Executed inside the short-lived pre-EGL forked child; writes all layers to memfd and _exit()s.
 // `stats`, when given, gets one entry per layer written (max_stats at most).
-static inline int om_rasterize_to_memfd_stats(int memfd, const char* scene_path,
-                                              int phys_w, int phys_h,
-                                              bool on_battery, bool is_preview,
-                                              const char* auto_poster_path,
-                                              OmLayerStat* stats, int max_stats, int* out_stats) {
+// cache_dir: where to keep and look up the rasterized layers (layer_cache.h),
+// or NULL. Used only for a background's own rasterization: never with stats,
+// a preview or a poster to write, which need librsvg to run.
+static inline int om_rasterize_to_memfd_impl(int memfd, const char* scene_path,
+                                             int phys_w, int phys_h,
+                                             bool on_battery, bool is_preview,
+                                             const char* auto_poster_path,
+                                             OmLayerStat* stats, int max_stats, int* out_stats,
+                                             const char* cache_dir,
+                                             const OmLayerKey* code_digest) {
     if (out_stats) *out_stats = 0;
     xmlInitParser();
     size_t raw_len = 0;
@@ -1115,9 +1334,42 @@ static inline int om_rasterize_to_memfd_stats(int memfd, const char* scene_path,
     OmTheme theme;
     om_theme_load(&theme);
 
-    RsvgHandle* handle = om_load_rsvg_from_doc(doc, &theme, scene_path);
+    OmSvgInput input;
+    bool prepared = om_svg_input_prepare(doc, &theme, scene_path, &input);
     xmlFreeDoc(doc);
-    if (!handle) return 1;
+    if (!prepared) {
+        om_svg_input_free(&input);
+        return 1;
+    }
+
+    OmLayerKey key;
+    bool use_cache = false;
+    if (cache_dir && !stats && !is_preview && !(auto_poster_path && *auto_poster_path)) {
+        om_layer_key_init(&key);
+        key.ok = om_layer_svg_self_contained(input.svg, input.svg_len);
+        if (key.ok) {
+            uint32_t params[5] = { OM_MEMFD_VERSION, (uint32_t)phys_w, (uint32_t)phys_h,
+                                   on_battery ? 1u : 0u, theme.is_light ? 1u : 0u };
+            om_layer_key_mix_str(&key, "omarchy-ambient-svg layers");
+            om_layer_key_mix(&key, params, sizeof(params));
+            om_layer_key_mix(&key, &theme.bg_deep, sizeof(theme.bg_deep));
+            om_layer_key_mix(&key, input.svg, input.svg_len);
+            om_layer_key_mix(&key, input.css ? input.css : "", input.css ? input.css_len : 0);
+            om_layer_key_mix_str(&key, input.path);
+            om_layer_key_mix_code_digest(&key, code_digest);
+        }
+        if (key.ok && om_layer_cache_load(cache_dir, &key, memfd)) {
+            om_svg_input_free(&input);
+            return 0;
+        }
+        use_cache = key.ok;
+    }
+
+    RsvgHandle* handle = om_svg_input_open(&input);
+    if (!handle) {
+        om_svg_input_free(&input);
+        return 1;
+    }
 
     // Optional auto-poster write in preview mode (reusing already-parsed RsvgHandle!)
     if (auto_poster_path && *auto_poster_path) {
@@ -1177,6 +1429,7 @@ static inline int om_rasterize_to_memfd_stats(int memfd, const char* scene_path,
     if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
         cairo_surface_destroy(surface);
         g_object_unref(handle);
+        om_svg_input_free(&input);
         return 1;
     }
     cairo_t* cr = cairo_create(surface);
@@ -1201,58 +1454,84 @@ static inline int om_rasterize_to_memfd_stats(int memfd, const char* scene_path,
         cairo_destroy(cr);
         cairo_surface_destroy(surface);
         g_object_unref(handle);
+        om_svg_input_free(&input);
         return 1;
     }
 
     uint32_t written_layers = 0;
     RsvgRectangle viewport = { 0.0, 0.0, iw, ih };
 
+    OmLayerJob jobs[OM_MAX_LAYERS];
+    memset(jobs, 0, sizeof(jobs));
+    OmLayerPool pool;
+    memset(&pool, 0, sizeof(pool));
+    pthread_mutex_init(&pool.mu, NULL);
+    pthread_cond_init(&pool.cv, NULL);
+    pool.jobs = jobs;
+    pool.specs = specs;
+    pool.n = n_specs;
+    pool.input = &input;
+    pool.canvas_w = canvas_w;
+    pool.canvas_h = canvas_h;
+    pool.tx = tx;
+    pool.ty = ty;
+    pool.scale = scale;
+    pool.viewport = viewport;
+    // Slowest first, so no thread is left with a long layer at the end; the
+    // writer still takes them in document order.
     for (int i = 0; i < n_specs; i++) {
-        char hash_id[136];
-        snprintf(hash_id, sizeof(hash_id), "#%.127s", specs[i].id);
-
-        cairo_save(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-        cairo_paint(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-        cairo_translate(cr, tx, ty);
-        cairo_scale(cr, scale, scale);
-
-        GError* err = NULL;
-        gboolean ok = rsvg_handle_render_layer(handle, cr, hash_id, &viewport, &err);
-        cairo_restore(cr);
-        if (!ok) {
-            if (err) g_error_free(err);
-            continue;
+        int at = i;
+        while (at > 0 && specs[pool.order[at - 1]].cost < specs[i].cost) {
+            pool.order[at] = pool.order[at - 1];
+            at--;
         }
-        cairo_surface_flush(surface);
+        pool.order[at] = i;
+    }
 
-        // Scan alpha channel to find exact tight bounding box
-        int min_x = canvas_w, max_x = -1;
-        int min_y = canvas_h, max_y = -1;
-        for (int y = 0; y < canvas_h; y++) {
-            const uint32_t* row = (const uint32_t*)(pixels + (size_t)y * (size_t)stride);
-            int row_min = -1, row_max = -1;
-            for (int x = 0; x < canvas_w; x++) {
-                if ((row[x] & 0xff000000u) != 0) {
-                    if (row_min < 0) row_min = x;
-                    row_max = x;
-                }
-            }
-            if (row_min >= 0) {
-                if (min_y > y) min_y = y;
-                max_y = y;
-                if (row_min < min_x) min_x = row_min;
-                if (row_max > max_x) max_x = row_max;
+    pthread_t workers[8];
+    int n_workers = 0;
+    for (int t = 1; t < om_layer_threads(n_specs); t++) {
+        if (pthread_create(&workers[n_workers], NULL, om_layer_worker, &pool) == 0) n_workers++;
+    }
+
+    bool write_failed = false;
+    for (int i = 0; i < n_specs && !write_failed; i++) {
+        // This thread draws too, until the layer it writes next is drawn.
+        pthread_mutex_lock(&pool.mu);
+        while (jobs[i].state != 2 && !pool.failed) {
+            if (pool.next < pool.n) {
+                int j = pool.order[pool.next++];
+                jobs[j].state = 1;
+                pthread_mutex_unlock(&pool.mu);
+                om_layer_job_draw(&pool, handle, cr, surface, j);
+                pthread_mutex_lock(&pool.mu);
+            } else {
+                pthread_cond_wait(&pool.cv, &pool.mu);
             }
         }
+        bool failed = pool.failed;
+        pthread_mutex_unlock(&pool.mu);
+        if (failed) {
+            write_failed = true;
+            break;
+        }
+
+        OmLayerJob* job = &jobs[i];
+        if (!job->ok) continue;
+        int min_x = job->min_x, max_x = job->max_x;
+        int min_y = job->min_y, max_y = job->max_y;
 
         // Skip completely empty / transparent layers (including .only-light/.only-dark)
         if (max_x < min_x || max_y < min_y) continue;
 
+        // The kept box stands in for the canvas: pixel (x, y) of the canvas
+        // is at PX(x, y), for every (x, y) the code below looks at.
+        size_t job_stride = (size_t)job->rw * 4u;
+#define OM_JOB_PX(x, y) (job->px + (size_t)((y) - job->ry) * job_stride + (size_t)((x) - job->rx) * 4u)
+
         // A layer whose every texel is opaque can be drawn without blending.
-        bool opaque = om_pixels_opaque(pixels + (size_t)min_y * (size_t)stride + (size_t)min_x * 4u,
-                                       (size_t)stride, (uint32_t)(max_x - min_x + 1), (uint32_t)(max_y - min_y + 1));
+        bool opaque = om_pixels_opaque(OM_JOB_PX(min_x, min_y),
+                                       job_stride, (uint32_t)(max_x - min_x + 1), (uint32_t)(max_y - min_y + 1));
 
         // Pad by 2 px for clean GL_LINEAR filtering. Only the bottom layer
         // gives the padding up for being opaque: nothing shows under its edge.
@@ -1280,9 +1559,9 @@ static inline int om_rasterize_to_memfd_stats(int memfd, const char* scene_path,
         uint32_t tw = (uint32_t)(max_x - min_x + 1);
         uint32_t th = (uint32_t)(max_y - min_y + 1);
         size_t row_bytes = (size_t)tw * 4u;
-        const uint8_t* tex_px = pixels + (size_t)min_y * (size_t)stride + (size_t)min_x * 4u;
+        const uint8_t* tex_px = OM_JOB_PX(min_x, min_y);
         uint64_t occ = OM_OCC_FULL, opq = OM_OCC_FULL;
-        if (!opaque) om_pixels_cells(tex_px, (size_t)stride, tw, th, &occ, &opq);
+        if (!opaque) om_pixels_cells(tex_px, job_stride, tw, th, &occ, &opq);
         occ = om_occ_finalize(occ, specs[i].scroll_x, specs[i].scroll_y, specs[i].shader);
         opq = om_opq_finalize(opq, specs[i].scroll_x, specs[i].scroll_y, specs[i].shader) & occ;
 
@@ -1327,21 +1606,36 @@ static inline int om_rasterize_to_memfd_stats(int memfd, const char* scene_path,
         }
 
         if (!om_write_all(memfd, &lh, sizeof(lh))) {
-            cairo_destroy(cr);
-            cairo_surface_destroy(surface);
-            g_object_unref(handle);
-            return 1;
+            write_failed = true;
+            break;
         }
         for (int y = min_y; y <= max_y; y++) {
-            const uint8_t* src_row = pixels + (size_t)y * (size_t)stride + (size_t)min_x * 4u;
-            if (!om_write_all(memfd, src_row, row_bytes)) {
-                cairo_destroy(cr);
-                cairo_surface_destroy(surface);
-                g_object_unref(handle);
-                return 1;
+            if (!om_write_all(memfd, OM_JOB_PX(min_x, y), row_bytes)) {
+                write_failed = true;
+                break;
             }
         }
+#undef OM_JOB_PX
+        free(job->px);
+        job->px = NULL;
+        if (write_failed) break;
         written_layers++;
+    }
+
+    // On a failure the workers stop taking layers; the ones being drawn finish.
+    pthread_mutex_lock(&pool.mu);
+    pool.failed = true;
+    pthread_mutex_unlock(&pool.mu);
+    for (int t = 0; t < n_workers; t++) pthread_join(workers[t], NULL);
+    for (int i = 0; i < n_specs; i++) free(jobs[i].px);
+    pthread_cond_destroy(&pool.cv);
+    pthread_mutex_destroy(&pool.mu);
+    om_svg_input_free(&input);
+    if (write_failed) {
+        cairo_destroy(cr);
+        cairo_surface_destroy(surface);
+        g_object_unref(handle);
+        return 1;
     }
 
     // Fallback: if the SVG had no extractable top-level groups (e.g. only <use> or weird structure),
@@ -1408,7 +1702,39 @@ static inline int om_rasterize_to_memfd_stats(int memfd, const char* scene_path,
     cairo_destroy(cr);
     cairo_surface_destroy(surface);
     g_object_unref(handle);
+    if (use_cache) om_layer_cache_store(cache_dir, &key, memfd);
     return 0;
+}
+
+static inline int om_rasterize_to_memfd_stats(int memfd, const char* scene_path,
+                                              int phys_w, int phys_h,
+                                              bool on_battery, bool is_preview,
+                                              const char* auto_poster_path,
+                                              OmLayerStat* stats, int max_stats, int* out_stats) {
+    return om_rasterize_to_memfd_impl(memfd, scene_path, phys_w, phys_h, on_battery, is_preview,
+                                      auto_poster_path, stats, max_stats, out_stats, NULL, NULL);
+}
+
+// The background's rasterization, through the layer cache in cache_dir, with
+// an optional pre-snapshotted code digest (so concurrent dlopen in a still
+// worker thread cannot perturb the cache key between runs, #121).
+static inline int om_rasterize_to_memfd_cached_code(int memfd, const char* scene_path,
+                                                    int phys_w, int phys_h,
+                                                    bool on_battery, bool is_preview,
+                                                    const char* auto_poster_path,
+                                                    const char* cache_dir,
+                                                    const OmLayerKey* code_digest) {
+    return om_rasterize_to_memfd_impl(memfd, scene_path, phys_w, phys_h, on_battery, is_preview,
+                                      auto_poster_path, NULL, 0, NULL, cache_dir, code_digest);
+}
+
+static inline int om_rasterize_to_memfd_cached(int memfd, const char* scene_path,
+                                               int phys_w, int phys_h,
+                                               bool on_battery, bool is_preview,
+                                               const char* auto_poster_path,
+                                               const char* cache_dir) {
+    return om_rasterize_to_memfd_cached_code(memfd, scene_path, phys_w, phys_h, on_battery, is_preview,
+                                             auto_poster_path, cache_dir, NULL);
 }
 
 static inline int om_rasterize_to_memfd_child(int memfd, const char* scene_path,

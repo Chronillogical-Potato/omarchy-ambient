@@ -74,7 +74,7 @@ assert "kyoto-nocturne parses as valid XML with exact 7 layers and 7 gradients" 
 assert_eq "kyoto-nocturne checks ok natively even without WebKitGTK" "$(WEB_READY=1 "$AMBIENT" check "$kyoto" 2>&1)" "kyoto-nocturne: ok"
 
 # ------------------------------------------------------------ 1 ms classification
-eval "$(sed -n '/^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page() {/,/^}/p; /^page_source() {/,/^}/p; /^dir_shader() {/,/^}/p; /^scene_shader() {/,/^}/p; /^shader_ready() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^scene_engine() {/,/^}/p' "$AMBIENT")"
+eval "$(sed -n '/^ensure_dir() {/,/^}/p; /^GL_SCENES=/p; /^gl_bin() {/,/^}/p; /^gl_scene() {/,/^}/p; /^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^load_settings() {/,/^}/p; /^setting_reply() {/,/^}/p; /^page_title_reply() {/,/^}/p; /^setting() {/,/^}/p; /^scene_page_reply() {/,/^}/p; /^scene_page() {/,/^}/p; /^page_source() {/,/^}/p; /^dir_shader() {/,/^}/p; /^scene_shader() {/,/^}/p; /^shader_ready() {/,/^}/p; /^web_source() {/,/^}/p; /^svg_bin() {/,/^}/p; /^remove_present() {/,/^}/p; /^svg_takes() {/,/^}/p; /^scene_engine() {/,/^}/p' "$AMBIENT")"
 CONFIG_DIR=$XDG_CONFIG_HOME/omarchy/ambient
 
 make_svg_scene() {
@@ -141,7 +141,28 @@ assert_eq "user conf engine=web overrides source default" "$(scene_engine static
 rm -f "$CONFIG_DIR/static-ok.conf"
 
 # --check failure & missing binary fallbacks
-assert_eq "failed --check falls back to web" "$(SVG_CHECK_FAIL=1 scene_engine static-ok "$builtin/static-ok")" "web"
+# The fake renderer fails on demand; the real one fails only for another page
+# or another build, so these start without what earlier checks remembered.
+assert_eq "failed --check falls back to web" "$(XDG_CACHE_HOME=$scratch/cache-fail SVG_CHECK_FAIL=1 scene_engine static-ok "$builtin/static-ok")" "web"
+# A page the renderer took is not parsed again until the page or the renderer changes.
+taken=$scratch/cache-taken
+checks() { scene_engine static-ok "$builtin/static-ok" >/dev/null; wc -l <"$scratch/svg.checks"; }
+: >"$scratch/svg.checks"
+assert_eq "a page the renderer took is checked once" "$(XDG_CACHE_HOME=$taken checks; XDG_CACHE_HOME=$taken checks)" $'1\n1'
+assert_eq "and still drawn natively from what was remembered" "$(XDG_CACHE_HOME=$taken scene_engine static-ok "$builtin/static-ok")" "svg"
+cp "$builtin/static-ok/scene.svg" "$scratch/static-ok.svg"
+printf '<!-- edited -->\n' >>"$builtin/static-ok/scene.svg"
+assert_eq "an edited page is checked again" "$(XDG_CACHE_HOME=$taken checks)" 2
+cp "$scratch/static-ok.svg" "$builtin/static-ok/scene.svg"
+touch -d '+1 second' "$fake_svg"
+assert_eq "and so is every page after the renderer changes" "$(XDG_CACHE_HOME=$taken checks)" 3
+: >"$scratch/svg.checks"
+assert_eq "a page it refused is checked every time" "$(XDG_CACHE_HOME=$taken SVG_CHECK_FAIL=1 checks; XDG_CACHE_HOME=$taken SVG_CHECK_FAIL=1 checks)" $'1\n2'
+sum=$(cksum <"$builtin/static-ok/scene.svg") && sum=${sum// /-}
+rm -f "$taken/omarchy-ambient/svg-taken/$sum"
+ln -s "$scratch/nowhere" "$taken/omarchy-ambient/svg-taken/$sum"
+assert_eq "a link where it would remember is not trusted" "$(XDG_CACHE_HOME=$taken scene_engine static-ok "$builtin/static-ok")" "svg"
+assert "and never written through" test ! -e "$scratch/nowhere"
 assert_eq "missing svg binary falls back to web" "$(OMARCHY_AMBIENT_SVG_BIN=/nonexistent scene_engine static-ok "$builtin/static-ok")" "web"
 
 # Non-page native run source returns empty
@@ -216,7 +237,7 @@ rm -f "$CONFIG_DIR/static-ok.conf"
 
 if [[ -r $ROOT/build/omarchy-ambient-layer.so ]]; then
   : >"$scratch/host.runs"
-  SVG_CHECK_FAIL=1 "$AMBIENT" run static-ok >"$scratch/log2" 2>&1 &
+  XDG_CACHE_HOME=$scratch/cache-fail SVG_CHECK_FAIL=1 "$AMBIENT" run static-ok >"$scratch/log2" 2>&1 &
   sup=$!
   assert "supervisor falls back to host.py when --check fails" eventually test -s "$scratch/host.runs"
   mapfile -t hrun <"$scratch/host.runs"
@@ -405,6 +426,43 @@ static void shade_vertex(const App* app, const GpuLayer* L, float aspect, float 
 
 static float frand(float lo, float hi) {
     return lo + (hi - lo) * ((float)rand() / (float)RAND_MAX);
+}
+
+// The layer cache's helpers: what a rasterization through the cache put in
+// a fresh memfd, read back whole; how many cache files a directory holds.
+static uint8_t* cached_raster(const char* scene, const char* dir, int w, int h, size_t* len) {
+    int fd = memfd_create("svg-cache-test", MFD_CLOEXEC);
+    *len = 0;
+    if (fd < 0) return NULL;
+    uint8_t* out = NULL;
+    if (om_rasterize_to_memfd_cached(fd, scene, w, h, false, false, "", dir) == 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > 0 && (out = malloc((size_t)st.st_size)) != NULL &&
+            pread(fd, out, (size_t)st.st_size, 0) == st.st_size) {
+            *len = (size_t)st.st_size;
+        } else {
+            free(out);
+            out = NULL;
+        }
+    }
+    close(fd);
+    return out;
+}
+
+static int cache_files(const char* dir, char* last, size_t last_sz) {
+    DIR* d = opendir(dir);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        size_t l = strlen(e->d_name);
+        if (l > 6 && strcmp(e->d_name + l - 6, ".omsvg") == 0) {
+            n++;
+            if (last) snprintf(last, last_sz, "%s/%s", dir, e->d_name);
+        }
+    }
+    closedir(d);
+    return n;
 }
 
 int main(int argc, char** argv) {
@@ -758,6 +816,77 @@ int main(int argc, char** argv) {
             }
         }
         if (sfd >= 0) close(sfd);
+
+        // The decoded still is kept beside the layers: a miss writes one file
+        // with the bytes the decoder wrote, a hit hands the same bytes back,
+        // and a rewritten still is another key.
+        char sdir[] = "/tmp/om-svg-still-cache-XXXXXX";
+        bool still_cache_ok = false;
+        if (mkdtemp(sdir)) {
+            size_t n_plain = 0, n_miss = 0, n_hit = 0, n_edit = 0;
+            uint8_t *plain = NULL, *miss = NULL, *hit = NULL, *edit = NULL;
+            OmLayerKey k1, k2;
+            bool keyed = om_still_cache_key(&k1, ppm_path, 10, 10);
+            for (int pass = 0; pass < 3; pass++) {
+                int cfd = memfd_create("svg-still-cache", MFD_CLOEXEC);
+                bool ok = cfd >= 0 && (pass == 0 ? om_decode_still_to_memfd(cfd, ppm_path, 10, 10)
+                                                 : om_decode_still_to_memfd_cached(cfd, ppm_path, 10, 10, sdir, &k1));
+                struct stat cst;
+                uint8_t* buf = NULL;
+                if (ok && fstat(cfd, &cst) == 0 && (buf = malloc((size_t)cst.st_size)) != NULL &&
+                    pread(cfd, buf, (size_t)cst.st_size, 0) == cst.st_size) {
+                    if (pass == 0) { plain = buf; n_plain = (size_t)cst.st_size; }
+                    else if (pass == 1) { miss = buf; n_miss = (size_t)cst.st_size; }
+                    else { hit = buf; n_hit = (size_t)cst.st_size; }
+                } else {
+                    free(buf);
+                }
+                if (cfd >= 0) close(cfd);
+            }
+            int files_one = cache_files(sdir, NULL, 0);
+            // Rewrite the still with other pixels: its mtime/ctime/inode data change.
+            struct timespec pause = { 0, 20000000 };
+            nanosleep(&pause, NULL);
+            int rfd = open(ppm_path, O_WRONLY | O_TRUNC);
+            if (rfd >= 0) {
+                const char* phdr2 = "P6\n40 10\n255\n";
+                uint8_t grey[40 * 3];
+                memset(grey, 0x80, sizeof(grey));
+                bool wok = om_write_all(rfd, phdr2, strlen(phdr2));
+                for (int y = 0; y < 10 && wok; y++) wok = om_write_all(rfd, grey, sizeof(grey));
+                close(rfd);
+            }
+            bool keyed2 = om_still_cache_key(&k2, ppm_path, 10, 10);
+            int efd = memfd_create("svg-still-edit", MFD_CLOEXEC);
+            struct stat est;
+            if (efd >= 0 && om_decode_still_to_memfd_cached(efd, ppm_path, 10, 10, sdir, &k2) &&
+                fstat(efd, &est) == 0 && (edit = malloc((size_t)est.st_size)) != NULL &&
+                pread(efd, edit, (size_t)est.st_size, 0) == est.st_size) {
+                n_edit = (size_t)est.st_size;
+            }
+            if (efd >= 0) close(efd);
+            OmLayerKey k3;
+            still_cache_ok = keyed && keyed2 && n_plain > 0 &&
+                             n_miss == n_plain && memcmp(plain, miss, n_plain) == 0 &&
+                             n_hit == n_plain && memcmp(plain, hit, n_plain) == 0 && files_one == 1 &&
+                             (k1.a != k2.a || k1.b != k2.b) && n_edit == n_plain && memcmp(plain, edit, n_plain) != 0 &&
+                             cache_files(sdir, NULL, 0) == 2 &&
+                             !om_still_cache_key(&k3, "/nonexistent/still.ppm", 10, 10);
+            free(plain);
+            free(miss);
+            free(hit);
+            free(edit);
+            // Only the cache files this test wrote, by name; then the directory.
+            DIR* d = opendir(sdir);
+            struct dirent* e;
+            while (d && (e = readdir(d)) != NULL) {
+                if (e->d_name[0] != '.') unlinkat(dirfd(d), e->d_name, 0);
+            }
+            if (d) closedir(d);
+            rmdir(sdir);
+        }
+        check("still cache: a miss stores the decoder's bytes, a hit returns them, a rewritten still is another key",
+              still_cache_ok);
         unlink(ppm_path);
     }
     int bad_sfd = memfd_create("svg-still-bad", MFD_CLOEXEC);
@@ -1202,6 +1331,207 @@ int main(int argc, char** argv) {
               strcmp(kstats[6].id, "L7-foreground-pines") == 0 && kstats[3].occ_mask != OM_OCC_FULL);
     }
 
+    // The layer cache: a hit hands over the very bytes the rasterizer writes,
+    // and anything the pixels depend on makes another key.
+    if (argc > 2) {
+        char cdir[PATH_MAX], scene2[PATH_MAX], file1[PATH_MAX] = "", file2[PATH_MAX] = "";
+        snprintf(cdir, sizeof(cdir), "%s/layer-cache", argv[2]);
+        size_t n_ref = 0, n_miss = 0, n_hit = 0;
+        int ref_fd = memfd_create("svg-cache-ref", MFD_CLOEXEC);
+        uint8_t* ref = NULL;
+        if (ref_fd >= 0 && om_rasterize_to_memfd_cached(ref_fd, argv[1], 1280, 800, false, false, "", NULL) == 0) {
+            struct stat rs;
+            fstat(ref_fd, &rs);
+            ref = malloc((size_t)rs.st_size);
+            if (ref && pread(ref_fd, ref, (size_t)rs.st_size, 0) == rs.st_size) n_ref = (size_t)rs.st_size;
+        }
+        if (ref_fd >= 0) close(ref_fd);
+        uint8_t* miss = cached_raster(argv[1], cdir, 1280, 800, &n_miss);
+        int files_after_miss = cache_files(cdir, file1, sizeof(file1));
+        struct stat before_hit;
+        memset(&before_hit, 0, sizeof(before_hit));
+        stat(file1, &before_hit);
+        // Rendering costs librsvg's time; a hit only copies. Mark the file so
+        // the test sees the copy came from it: a hit refreshes its mtime.
+        struct timespec old_times[2] = { { 1000000000, 0 }, { 1000000000, 0 } };
+        utimensat(AT_FDCWD, file1, old_times, 0);
+        uint8_t* hit = cached_raster(argv[1], cdir, 1280, 800, &n_hit);
+        struct stat after_hit;
+        memset(&after_hit, 0, sizeof(after_hit));
+        stat(file1, &after_hit);
+        check("layer cache: a miss writes one file and the same bytes as the uncached rasterizer",
+              n_ref > 0 && n_miss == n_ref && memcmp(ref, miss, n_ref) == 0 && files_after_miss == 1);
+        check("layer cache: a hit gives back the same bytes, from that file",
+              n_hit == n_ref && memcmp(ref, hit, n_ref) == 0 && cache_files(cdir, NULL, 0) == 1 &&
+              after_hit.st_mtim.tv_sec > 1000000000 && after_hit.st_size == before_hit.st_size);
+        free(miss);
+        free(hit);
+
+        // Layers drawn by several threads at once are written in document
+        // order with the same bytes as one thread drawing them in turn.
+        {
+            size_t n_t[3] = { 0, 0, 0 };
+            uint8_t* by_t[3] = { NULL, NULL, NULL };
+            const char* counts[3] = { "1", "2", "5" };
+            for (int t = 0; t < 3; t++) {
+                setenv("OMARCHY_AMBIENT_SVG_THREADS", counts[t], 1);
+                by_t[t] = cached_raster(argv[1], NULL, 1280, 800, &n_t[t]);
+            }
+            unsetenv("OMARCHY_AMBIENT_SVG_THREADS");
+            check("parallel layers: 1, 2 and 5 threads write the same bytes as before",
+                  n_t[0] == n_ref && memcmp(ref, by_t[0], n_ref) == 0 &&
+                  n_t[1] == n_ref && memcmp(ref, by_t[1], n_ref) == 0 &&
+                  n_t[2] == n_ref && memcmp(ref, by_t[2], n_ref) == 0);
+            for (int t = 0; t < 3; t++) free(by_t[t]);
+            check("parallel layers: the thread count is 1-8 when given, 2-3 by default, never above the layers",
+                  (setenv("OMARCHY_AMBIENT_SVG_THREADS", "0", 1), om_layer_threads(7)) == 1 &&
+                  (setenv("OMARCHY_AMBIENT_SVG_THREADS", "x", 1), om_layer_threads(7)) == 1 &&
+                  (setenv("OMARCHY_AMBIENT_SVG_THREADS", "99", 1), om_layer_threads(32)) == 8 &&
+                  (setenv("OMARCHY_AMBIENT_SVG_THREADS", "4", 1), om_layer_threads(2)) == 2 &&
+                  (unsetenv("OMARCHY_AMBIENT_SVG_THREADS"), om_layer_threads(7)) >= 1 &&
+                  om_layer_threads(7) <= 3 && om_layer_threads(1) == 1);
+        }
+
+        // Another size is another key.
+        size_t n_other = 0;
+        uint8_t* other = cached_raster(argv[1], cdir, 1024, 640, &n_other);
+        check("layer cache: another canvas size is another file", n_other > 0 && cache_files(cdir, NULL, 0) == 2);
+        free(other);
+
+        // A damaged file (trailer gone) is never handed over: the rasterizer
+        // runs and writes the same bytes as before.
+        int dfd = open(file1, O_WRONLY);
+        bool truncated = dfd >= 0 && ftruncate(dfd, (off_t)n_ref + 8) == 0;
+        if (dfd >= 0) close(dfd);
+        size_t n_again = 0;
+        uint8_t* again = cached_raster(argv[1], cdir, 1280, 800, &n_again);
+        struct stat repaired;
+        memset(&repaired, 0, sizeof(repaired));
+        stat(file1, &repaired);
+        check("layer cache: a truncated file is ignored and rewritten, the output unchanged",
+              truncated && n_again == n_ref && memcmp(ref, again, n_ref) == 0 &&
+              repaired.st_size == (off_t)(n_ref + sizeof(OmLayerCacheTrailer)));
+        free(again);
+
+        // The same scene with one star moved: another key, other bytes.
+        snprintf(scene2, sizeof(scene2), "%s/layer-cache-scene.svg", argv[2]);
+        size_t raw_len = 0;
+        char* raw = om_read_file_all(argv[1], &raw_len);
+        char* star = raw ? strstr(raw, "cx=\"142\"") : NULL;
+        bool edited = false;
+        if (star) {
+            memcpy(star, "cx=\"143\"", 8);
+            FILE* f = fopen(scene2, "w");
+            edited = f && fwrite(raw, 1, raw_len, f) == raw_len;
+            if (f) fclose(f);
+        }
+        size_t n_edit = 0;
+        uint8_t* edit = edited ? cached_raster(scene2, cdir, 1280, 800, &n_edit) : NULL;
+        check("layer cache: an edited scene is another key with its own pixels",
+              edited && n_edit == n_ref && memcmp(ref, edit, n_ref) != 0 && cache_files(cdir, NULL, 0) == 3);
+        free(edit);
+
+        // Text (fonts) and files outside the document are never cached.
+        static const char* const uncacheable[] = {
+            "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><g id='a'><text x='1' y='9'>x</text></g></svg>",
+            "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='64' height='64'>"
+            "<g id='a'><image xlink:href='pic.png' width='9' height='9'/></g></svg>",
+            "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><g id='a'>"
+            "<rect width='9' height='9' style='fill:url( \"tex.svg#p\")'/></g></svg>",
+        };
+        bool none_cached = true;
+        for (int u = 0; u < 3; u++) {
+            char upath[PATH_MAX];
+            snprintf(upath, sizeof(upath), "%s/layer-cache-u%d.svg", argv[2], u);
+            FILE* f = fopen(upath, "w");
+            if (f) {
+                fputs(uncacheable[u], f);
+                fclose(f);
+            }
+            size_t n_u = 0;
+            uint8_t* ub = cached_raster(upath, cdir, 640, 400, &n_u);
+            if (n_u == 0 || cache_files(cdir, NULL, 0) != 3) none_cached = false;
+            free(ub);
+        }
+        const char* inside = "<rect fill='url(#g)'/><use href='#a'/><image href='data:image/png;base64,AA'/>";
+        check("layer cache: scenes with text or external files are rendered but never cached",
+              none_cached && om_layer_svg_self_contained(inside, strlen(inside)));
+
+        // The budget keeps the newest file; temporary files of a killed writer
+        // go once stale; a symlink is never followed or removed.
+        char tmpf[PATH_MAX + 32], linkp[PATH_MAX + 32], target[PATH_MAX];
+        snprintf(tmpf, sizeof(tmpf), "%s/.tmp-1-dead.omsvg", cdir);
+        snprintf(target, sizeof(target), "%s/layer-cache-keep.omsvg", argv[2]);
+        snprintf(linkp, sizeof(linkp), "%s/zz-link.omsvg", cdir);
+        FILE* tf = fopen(tmpf, "w");
+        if (tf) fclose(tf);
+        utimensat(AT_FDCWD, tmpf, old_times, 0);
+        FILE* kf = fopen(target, "w");
+        if (kf) fclose(kf);
+        bool linked = symlink(target, linkp) == 0;
+        setenv("OMARCHY_AMBIENT_SVG_CACHE_MB", "1", 1);
+        om_layer_cache_prune(cdir);
+        unsetenv("OMARCHY_AMBIENT_SVG_CACHE_MB");
+        struct stat ls, ks;
+        check("layer cache: pruning keeps the newest file, drops stale temporaries, leaves symlinks alone",
+              cache_files(cdir, file2, sizeof(file2)) == 2 && access(tmpf, F_OK) != 0 && linked &&
+              lstat(linkp, &ls) == 0 && S_ISLNK(ls.st_mode) && stat(target, &ks) == 0);
+
+        char dirbuf[PATH_MAX];
+        setenv("OMARCHY_AMBIENT_SVG_CACHE", "0", 1);
+        bool off = !om_layer_cache_dir(dirbuf, sizeof(dirbuf));
+        unsetenv("OMARCHY_AMBIENT_SVG_CACHE");
+        setenv("OMARCHY_AMBIENT_SVG_CACHE_DIR", "/x/y", 1);
+        bool override = om_layer_cache_dir(dirbuf, sizeof(dirbuf)) && strcmp(dirbuf, "/x/y") == 0;
+        unsetenv("OMARCHY_AMBIENT_SVG_CACHE_DIR");
+        check("layer cache: OMARCHY_AMBIENT_SVG_CACHE=0 turns it off, _DIR moves it", off && override);
+
+        // The still's size from its header, as gdk-pixbuf reports it.
+        char poster[PATH_MAX], png[PATH_MAX], junk[PATH_MAX];
+        snprintf(poster, sizeof(poster), "%s", argv[1]);
+        char* slash = strrchr(poster, '/');
+        if (slash) snprintf(slash + 1, sizeof(poster) - (size_t)(slash + 1 - poster), "poster.jpg");
+        snprintf(png, sizeof(png), "%s/probe.png", argv[2]);
+        snprintf(junk, sizeof(junk), "%s/probe.bin", argv[2]);
+        GdkPixbuf* pb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 333, 77);
+        bool saved = pb && gdk_pixbuf_save(pb, png, "png", NULL, NULL);
+        if (pb) g_object_unref(pb);
+        int pw = 0, ph = 0, gw = 0, gh = 0, nw = 0, nh = 0;
+        bool jpeg_ok = om_still_probe_dims(poster, &pw, &ph) && gdk_pixbuf_get_file_info(poster, &gw, &gh) &&
+                       pw == gw && ph == gh;
+        bool png_ok = saved && om_still_probe_dims(png, &nw, &nh) && nw == 333 && nh == 77;
+        // WebP headers: lossy 640x360, lossless 642x362, extended 1001x501.
+        static const uint8_t vp8[30] = { 'R','I','F','F',0,0,0,0,'W','E','B','P','V','P','8',' ',0,0,0,0,
+                                         0,0,0,0x9d,0x01,0x2a,0x80,0x02,0x68,0x01 };
+        static const uint8_t vp8l[30] = { 'R','I','F','F',0,0,0,0,'W','E','B','P','V','P','8','L',0,0,0,0,
+                                          0x2f,0x81,0x42,0x5a,0x00 };
+        static const uint8_t vp8x[30] = { 'R','I','F','F',0,0,0,0,'W','E','B','P','V','P','8','X',10,0,0,0,
+                                          0x10,0,0,0,0xe8,0x03,0x00,0xf4,0x01,0x00 };
+        const uint8_t* webps[3] = { vp8, vp8l, vp8x };
+        const int want[3][2] = { { 640, 360 }, { 642, 362 }, { 1001, 501 } };
+        bool webp_ok = true;
+        for (int wi = 0; wi < 3; wi++) {
+            FILE* f = fopen(junk, "wb");
+            if (f) {
+                fwrite(webps[wi], 1, 30, f);
+                fclose(f);
+            }
+            int ww = 0, wh = 0;
+            if (!om_still_probe_dims(junk, &ww, &wh) || ww != want[wi][0] || wh != want[wi][1]) webp_ok = false;
+        }
+        FILE* jf = fopen(junk, "wb");
+        if (jf) {
+            fputs("\xff\xd8\xff\xe0\x00", jf); // a JPEG cut off in its first segment
+            fclose(jf);
+        }
+        int jw = 1, jh = 1;
+        bool cut_ok = !om_still_probe_dims(junk, &jw, &jh) && jw == 0 && jh == 0;
+        check("a still's size comes from its JPEG, PNG or WebP header, the same gdk-pixbuf reports",
+              jpeg_ok && pw > 0 && png_ok && webp_ok && cut_ok);
+        free(raw);
+        free(ref);
+    }
+
     // 12. The pointer on another output: the scene rests, as the plugin reports it.
     App mm = make_bg_app(NULL);
     mm.hypr_plugin_active = true;
@@ -1305,6 +1635,60 @@ EOF
   unit_rc=$?
   cat "$scratch/svg-unit.cc.log" "$scratch/svg-unit.out"
   assert "Cycle 3 C unit assertions pass 100%" test $unit_rc -eq 0
+fi
+
+# Simple opaque WebP stills go to libwebp itself (svg/still_webp.h): the same
+# pixels gdk-pixbuf gives, and every other kind is left to gdk-pixbuf.
+if command -v cc >/dev/null && command -v ffmpeg >/dev/null &&
+  ffmpeg -hide_banner -encoders 2>/dev/null | grep -q " libwebp "; then
+  webp_dir=$scratch/webp
+  mkdir -p "$webp_dir"
+  ffmpeg -v error -y -f lavfi -i testsrc2=s=640x360 -frames:v 1 -c:v libwebp -lossless 0 -q:v 80 "$webp_dir/lossy.webp"
+  ffmpeg -v error -y -f lavfi -i testsrc2=s=641x359 -frames:v 1 -pix_fmt bgra -c:v libwebp -lossless 1 "$webp_dir/lossless.webp"
+  ffmpeg -v error -y -f lavfi -i "testsrc2=s=640x360,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(X,320),255,90)'" \
+    -frames:v 1 -c:v libwebp -lossless 1 "$webp_dir/lossless-alpha.webp"
+  ffmpeg -v error -y -f lavfi -i "testsrc2=s=640x360,format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='if(lt(X,320),255,90)'" \
+    -frames:v 1 -c:v libwebp -lossless 0 "$webp_dir/lossy-alpha.webp"
+  cat >"$scratch/webp-unit.c" <<'EOF'
+#include "still_webp.h"
+// webp-unit FILE...: prints, for each, "libwebp same", "libwebp differs", "gdk-pixbuf" (left to it)
+// or "skip" (gdk-pixbuf cannot read WebP here).
+int main(int argc, char** argv) {
+    for (int a = 1; a < argc; a++) {
+        GdkPixbuf* ours = om_webp_load_pixbuf(argv[a], 64LL * 1024 * 1024);
+        GdkPixbuf* ref = gdk_pixbuf_new_from_file(argv[a], NULL);
+        const char* name = strrchr(argv[a], '/') + 1;
+        if (!ours) { printf("%s gdk-pixbuf\n", name); if (ref) g_object_unref(ref); continue; }
+        if (!ref) { printf("%s skip\n", name); g_object_unref(ours); continue; }
+        int w = gdk_pixbuf_get_width(ref), h = gdk_pixbuf_get_height(ref), st = gdk_pixbuf_get_rowstride(ref);
+        int ch = gdk_pixbuf_get_n_channels(ref);
+        bool same = gdk_pixbuf_get_width(ours) == w && gdk_pixbuf_get_height(ours) == h &&
+                    gdk_pixbuf_get_n_channels(ours) == ch && !gdk_pixbuf_get_has_alpha(ours) && !gdk_pixbuf_get_has_alpha(ref);
+        for (int y = 0; same && y < h; y++)
+            same = !memcmp(gdk_pixbuf_get_pixels(ours) + (size_t)y * gdk_pixbuf_get_rowstride(ours),
+                           gdk_pixbuf_get_pixels(ref) + (size_t)y * st, (size_t)w * ch);
+        printf("%s libwebp %s\n", name, same ? "same" : "differs");
+        g_object_unref(ours);
+        g_object_unref(ref);
+    }
+    return 0;
+}
+EOF
+  cc -O2 -std=gnu11 -Wall -Wextra -I"$ROOT/svg" $(pkg-config --cflags gdk-pixbuf-2.0) -o "$scratch/webp-unit" \
+    "$scratch/webp-unit.c" $(pkg-config --libs gdk-pixbuf-2.0) >"$scratch/webp-unit.cc.log" 2>&1
+  assert "still_webp.h compiles with 0 warnings" test $? -eq 0 -a ! -s "$scratch/webp-unit.cc.log"
+  webp_out=$("$scratch/webp-unit" "$webp_dir/lossy.webp" "$webp_dir/lossless.webp" "$webp_dir/lossless-alpha.webp" \
+    "$webp_dir/lossy-alpha.webp" "$kyoto/scene.svg")
+  if grep -q " skip$" <<<"$webp_out"; then
+    echo "skip the WebP still comparison: gdk-pixbuf reads no WebP here"
+  else
+    assert_eq "lossy and alpha-free lossless WebP decode through libwebp to gdk-pixbuf's pixels; alpha, VP8X and other files stay with gdk-pixbuf" \
+      "$webp_out" "lossy.webp libwebp same
+lossless.webp libwebp same
+lossless-alpha.webp gdk-pixbuf
+lossy-alpha.webp gdk-pixbuf
+scene.svg gdk-pixbuf"
+  fi
 fi
 
 finish_tests
