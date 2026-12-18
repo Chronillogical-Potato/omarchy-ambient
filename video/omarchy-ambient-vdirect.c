@@ -2696,7 +2696,9 @@ static void td_reset(App* app) {
 // Loads the tile map of the file being played, or has a child make it once.
 // Only a loop is worth it: a pass shown once is over before the map is.
 static void td_poll(App* app) {
-    if (app->td_off || !app->loop || app->once || app->in_intro || !app->first_frame_shown) return;
+    if (app->td_off || !app->loop || app->once || app->in_intro || !app->first_frame_shown ||
+        app->path == OM_VD_PATH_EGL || app->path == OM_VD_PATH_SHM)
+        return;
     const char* path = app->play_path[0] ? app->play_path : app->video_path;
     if (strcmp(app->td_path, path) != 0) {
         td_reset(app);
@@ -3440,6 +3442,7 @@ static bool egl_draw_output(App* app, Output* o, const OmVdEglImage* im, const A
     }
     o->shown = NULL;  // EGL's own buffers
     o->video_shown = true;
+    o->td_shown = 0;
     o->mapped = true;
     return true;
 }
@@ -5061,6 +5064,7 @@ static const char* media_swap(App* app, const char* path, const char* play, bool
     frame_put(app, &app->pending);
     destroy_video_buffers_ex(app, true, app->vpp_ready);
     for (Output* o = app->outputs; o; o = o->next) o->video_shown = false;  // frame 1 is damaged in full
+    td_reset(app);  // the old clip's tile map (and its analyzer child) must not damage the new one
     decoder_close(app);
     audio_unload(app);
     app->fmt = prepared;

@@ -19,8 +19,8 @@
 
 # realpath is a fork on every command: an absolute path that is no link,
 # has no . or .. in it and leads to an omarchy-ambient tree needs none.
-if [[ $0 == /* && ! -L $0 && $0 != */./* && $0 != */../* ]] &&
-  [[ -f ${0%/bin/*}/web/host.py || -d ${0%/bin/*}/lib/omarchy-ambient ]]; then
+if [[ $0 == /* && ! -L $0 && $0 != */./* && $0 != */../* && -n ${0%/bin/*} ]] &&
+  [[ -f ${0%/bin/*}/web/host.py || (-d ${0%/bin/*}/lib/omarchy-ambient && -d ${0%/bin/*}/share/omarchy-ambient) ]]; then
   self=$0
 else
   self=$(realpath "$0")
@@ -328,8 +328,8 @@ load_settings() {
 setting_reply() {
   local value=
   case $OM_SCENE:$3 in
-    loose:page) if [[ -f $2/$1.html ]]; then value=$1.html; else value=$1.svg; fi ;;
-    plain:page) if [[ -f $2/index.html ]]; then value=index.html; else value=scene.svg; fi ;;
+    loose:page) if [[ -f $2/$1.html ]]; then value=$1.html; elif [[ -f $2/$1.svg ]]; then value=$1.svg; fi ;;
+    plain:page) if [[ -f $2/index.html ]]; then value=index.html; elif [[ -f $2/scene.svg ]]; then value=scene.svg; fi ;;
     ?*:fps) value=30 ;;
     ?*:placements) value='background screensaver' ;;
   esac
@@ -338,10 +338,11 @@ setting_reply() {
   elif [[ $3 == name && -n $OM_SCENE ]]; then
     # scene_defaults' name: the default page's <title>, or the id.
     case $OM_SCENE in
-      loose) if [[ -f $2/$1.html ]]; then value=$1.html; else value=$1.svg; fi ;;
-      *) if [[ -f $2/index.html ]]; then value=index.html; else value=scene.svg; fi ;;
+      loose) if [[ -f $2/$1.html ]]; then value=$1.html; elif [[ -f $2/$1.svg ]]; then value=$1.svg; fi ;;
+      *) if [[ -f $2/index.html ]]; then value=index.html; elif [[ -f $2/scene.svg ]]; then value=scene.svg; fi ;;
     esac
-    page_title_reply "$2/$value"
+    REPLY=
+    [[ -n $value ]] && page_title_reply "$2/$value"
     value=${REPLY:-$1}
   fi
   REPLY=${value:-$4}
@@ -1089,7 +1090,7 @@ export_source_env() {
     for key in page name fps placements; do
       [[ -v values[$key] ]] && continue
       setting_reply "$1" "$2" "$key"
-      values[$key]=$REPLY
+      [[ -n $REPLY ]] && values[$key]=$REPLY
     done
   fi
   for key in "${!values[@]}"; do
@@ -3473,8 +3474,10 @@ owe_intro_cmd() {
     esac
   done
   [[ -n $video && -r $video ]] || { echo "Usage: owe intro [--start still|first-frame] [--refresh] [--hold] [--print-shown] <video>" >&2; return 1; }
-  local vbin target
-  vbin=$(vdirect_bin 2>/dev/null || video_bin 2>/dev/null) || { echo "No video engine installed" >&2; return 2; }
+  local vbin target vd_path
+  vbin=$(video_play_bin 2>/dev/null) || { echo "No video engine installed" >&2; return 2; }
+  vd_path=$(vdirect_path_env)
+  [[ -n $vd_path ]] && export OMARCHY_AMBIENT_VDIRECT_PATH=$vd_path
   target=$(readlink -f "$STATE_DIR/current/background" 2>/dev/null || true)
   load_hyprland_plugin >/dev/null 2>&1 || true
   stop_active_intro
