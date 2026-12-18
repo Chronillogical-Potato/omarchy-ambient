@@ -3419,7 +3419,7 @@ owe_status_json() {
   jq -cn --argjson active "$active" --arg backend "$backend" --arg source "$src" \
     --arg choice "$choice" --arg background "$bg" --argjson paused "$paused" \
     --argjson always_animate "$aa" --argjson takeover "$takeover" \
-    '{active: $active, backend: $backend, source: $source, choice: $choice, background: $background, paused: $paused, always_animate: $always_animate, takeover: $takeover}'
+    '{status: "ok", active: $active, backend: $backend, source: $source, choice: $choice, background: $background, paused: $paused, manual_pause: $paused, always_animate: $always_animate, takeover: $takeover}'
 }
 
 owe_config_json() {
@@ -3491,7 +3491,8 @@ owe_intro_cmd() {
     $print_shown && echo shown
     return 0
   fi
-  local args=(--namespace omarchy-ambient-video --layer bottom --once --mute)
+  local args=(--namespace omarchy-ambient-video --layer bottom --once --mute --socket "$VIDEO_SOCK")
+  rm -f "$VIDEO_SOCK"
   [[ -n $target && -f $target ]] && args+=(--to-still "$target" --to-fade-ms 300)
   if $print_shown; then
     "$vbin" "${args[@]}" "$video" </dev/null >/dev/null 2>&1 &

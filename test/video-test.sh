@@ -1731,6 +1731,35 @@ static void stage2_tests(const char* audio_clip, const char* h264_clip, const ch
     assert(om_vd_hwdec_backend("auto") == OM_VD_REQ_AUTO && om_vd_hwdec_backend("vaapi") == OM_VD_REQ_AUTO);
     assert(om_vd_hwdec_backend("vaapi-copy") == OM_VD_REQ_AUTO && om_vd_hwdec_backend(NULL) == OM_VD_REQ_AUTO);
 
+    // 4K/5K/6K/8K high-resolution sizing & OWE render-status 1:1 fields.
+    {
+        int w = 0, h = 0;
+        // Path B (VPP) on a 4K display playing an 8K video must stay native 4K (not crushed to 2560).
+        om_vd_vpp_target_size(7680, 4320, 3840, 2160, &w, &h);
+        assert(w == 3840 && h == 2160);
+        // Path B (VPP) on a 4K display playing 3840x2720 stays >= 3840 wide.
+        om_vd_vpp_target_size(3840, 2720, 3840, 2160, &w, &h);
+        assert(w == 3840 && h == 2720);
+        // Path C (EGL) on an 8K display playing 1080p caps window to 1920x1080 (16x less VRAM).
+        om_vd_egl_target(7680, 4320, 1920, 1080, 8192, &w, &h);
+        assert(w == 1920 && h == 1080);
+        // Path C (EGL) on an 8K display playing 4K caps window to 3840x2160.
+        om_vd_egl_target(7680, 4320, 3840, 2160, 8192, &w, &h);
+        assert(w == 3840 && h == 2160);
+        // Path C (EGL) on an 8K display playing 8K keeps 8K on normal RAM, 4096 on low-RAM.
+        om_vd_egl_target(7680, 4320, 7680, 4320, 8192, &w, &h);
+        assert(w == 7680 && h == 4320);
+        om_vd_egl_target(7680, 4320, 7680, 4320, 4096, &w, &h);
+        assert(w == 4096 && h == 2304);
+        // Path C (EGL) on 3456x2234 Retina playing 1080p keeps exact aspect at 1:1 source density.
+        om_vd_egl_target(3456, 2234, 1920, 1080, 8192, &w, &h);
+        assert(w == 1671 && h == 1080);
+        // 8K DCI (8192x4320 -> 128x68 = 8704 tiles) fits within OM_TD_MAX_TILES.
+        assert(OM_TD_MAX_TILES >= 8704);
+        roundtrip(app, "{\"cmd\":\"status\"}", reply, sizeof(reply));
+        assert(strstr(reply, "\"kind\":\"video\"") && strstr(reply, "\"has_transition\":false"));
+    }
+
     if (!audio_clip || access(audio_clip, R_OK) != 0) return;
 
     // --mute: nothing of the audio is touched (no dlopen, ring or decoder).
@@ -2364,8 +2393,8 @@ assert "set-background on plain still runs omarchy-theme-bg-set" \
 ln -sfn "$scratch/theme/dawn.jpg" "$scratch/home/.local/state/omarchy/current/background"
 : >"$scratch/mock.log"
 run_amb intro "$scratch/theme/intros/dawn.mp4"
-assert "owe intro passes --to-still with --to-fade-ms 300 instead of --fade-ms 300" \
-  grep -q -- "mock-video --namespace omarchy-ambient-video --layer bottom --once --mute --to-still $(realpath "$scratch/theme/dawn.jpg") --to-fade-ms 300 $scratch/theme/intros/dawn.mp4" "$scratch/mock.log"
+assert "owe intro passes --socket and --to-still with --to-fade-ms 300 instead of --fade-ms 300" \
+  grep -q -- "mock-video --namespace omarchy-ambient-video --layer bottom --once --mute --socket $scratch/run/omarchy-ambient/video.sock --to-still $(realpath "$scratch/theme/dawn.jpg") --to-fade-ms 300 $scratch/theme/intros/dawn.mp4" "$scratch/mock.log"
 rm -f "$scratch/home/.local/state/omarchy/current/background"
 
 # 4. A new clip into the vdirect that runs (IPC load), in place: no unit

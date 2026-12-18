@@ -315,9 +315,11 @@ static inline bool om_vd_low_ram(long mem_total_mib, long threshold_mib) {
 
 // Cover-preserving even downscale target for a vid_w x vid_h video shown on an
 // out_w x out_h display: keeps >= 1:1 pixel density along the tighter cover
-// axis so the display never upscales, while cutting 4K decode pools and memory
-// bandwidth on low-RAM machines. Returns false when no downscale is needed.
-static inline bool om_vd_downscale_size(int vid_w, int vid_h, int out_w, int out_h, int* dst_w, int* dst_h) {
+// axis so the display never upscales. `max_dim` caps the longest edge (2560
+// for low-RAM H.264 Level 4.1 transcodes; 8192 for native 4K/5K/6K/8K VPP).
+// Returns false when no downscale is needed.
+static inline bool om_vd_downscale_size_cap(int vid_w, int vid_h, int out_w, int out_h, int max_dim,
+                                            int* dst_w, int* dst_h) {
     if (vid_w <= 0 || vid_h <= 0 || out_w <= 0 || out_h <= 0) return false;
     double sx = (double)out_w / (double)vid_w;
     double sy = (double)out_h / (double)vid_h;
@@ -327,9 +329,7 @@ static inline bool om_vd_downscale_size(int vid_w, int vid_h, int out_w, int out
     int th = ((int)ceil((double)vid_h * scale) + 1) & ~1;
     if (tw < 2) tw = 2;
     if (th < 2) th = 2;
-    // Cap extreme aspect ratios so H.264 Level 4.1 / low-RAM decode stays lean.
-    const int max_dim = 2560;
-    if (tw > max_dim || th > max_dim) {
+    if (max_dim > 0 && (tw > max_dim || th > max_dim)) {
         double cap = (double)max_dim / (double)(tw > th ? tw : th);
         tw = ((int)floor((double)tw * cap)) & ~1;
         th = ((int)floor((double)th * cap)) & ~1;
@@ -343,6 +343,10 @@ static inline bool om_vd_downscale_size(int vid_w, int vid_h, int out_w, int out
     if (dst_w) *dst_w = tw;
     if (dst_h) *dst_h = th;
     return true;
+}
+
+static inline bool om_vd_downscale_size(int vid_w, int vid_h, int out_w, int out_h, int* dst_w, int* dst_h) {
+    return om_vd_downscale_size_cap(vid_w, vid_h, out_w, out_h, 2560, dst_w, dst_h);
 }
 
 // Whether a low-RAM machine should play a cached display-sized copy instead of
@@ -368,7 +372,7 @@ static inline bool om_vd_should_downscale(bool low_ram, bool allow_4k, bool once
 static inline void om_vd_vpp_target_size(int vid_w, int vid_h, int out_w, int out_h, int* dst_w, int* dst_h) {
     int tw = vid_w, th = vid_h;
     int sw = 0, sh = 0;
-    if (om_vd_downscale_size(vid_w, vid_h, out_w, out_h, &sw, &sh)) {
+    if (om_vd_downscale_size_cap(vid_w, vid_h, out_w, out_h, 8192, &sw, &sh)) {
         tw = sw;
         th = sh;
     }
@@ -1305,6 +1309,34 @@ static inline bool om_vd_shm_target(int src_w, int src_h, int max_w, int max_h, 
     if (out_w) *out_w = tw;
     if (out_h) *out_h = th;
     return scaled;
+}
+
+// Size of Path C's EGL window surface when wp_viewport scales to the output:
+// preserves the exact output aspect ratio at <= 1:1 source pixel density so a
+// 1080p or 4K clip on a 5K/6K/8K display does not allocate an 8K swapchain,
+// while never losing source detail or exceeding `max_dim` (4096 low-RAM, 8192 normal).
+static inline void om_vd_egl_target(int out_w, int out_h, int vid_w, int vid_h, int max_dim,
+                                    int* dst_w, int* dst_h) {
+    int bw = out_w > 0 ? out_w : 1;
+    int bh = out_h > 0 ? out_h : 1;
+    if (vid_w > 0 && vid_h > 0) {
+        double sx = (double)vid_w / (double)bw;
+        double sy = (double)vid_h / (double)bh;
+        double s = sx < sy ? sx : sy;
+        if (s < 1.0) {
+            bw = (int)lround((double)bw * s);
+            bh = (int)lround((double)bh * s);
+        }
+    }
+    if (max_dim > 0 && (bw > max_dim || bh > max_dim)) {
+        double c = (double)max_dim / (double)(bw > bh ? bw : bh);
+        bw = (int)lround((double)bw * c);
+        bh = (int)lround((double)bh * c);
+    }
+    if (bw < 1) bw = 1;
+    if (bh < 1) bh = 1;
+    if (dst_w) *dst_w = bw;
+    if (dst_h) *dst_h = bh;
 }
 
 // Software decode threads: half the cores, four at most. Frame threads each

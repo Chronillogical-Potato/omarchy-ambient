@@ -42,8 +42,8 @@
 // picture cost the compositor as much as or more than whole frames; under a
 // fifth it saved up to a watt.
 #define OM_TD_FULL_SHARE 0.35
-// Pictures with more tiles than this (beyond 8K) are not mapped.
-#define OM_TD_MAX_TILES 8192
+// Pictures with more tiles than this (beyond 8K DCI: 8192x4320 = 8704 tiles) are not mapped.
+#define OM_TD_MAX_TILES 16384
 
 // What one step of a loop (frame k - 1 to frame k) damages, worked out once:
 // a loop shows the same steps over and over. n as content damage gives it.

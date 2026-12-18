@@ -4,9 +4,7 @@ Live backgrounds and screensavers for [Omarchy](https://omarchy.org): programs
 that draw behind your windows instead of a still image or a video, or over
 everything once you step away.
 
-It sits next to OWE, Omarchy's wallpaper engine, rather than replacing it:
-OWE plays images and videos, omarchy-ambient runs programs. While a live
-background is up, OWE is paused, and it resumes when the program ends.
+It **replaces OWE** (Omarchy's default wallpaper engine) reversibly with 1:1 `owe` CLI parity and replaces the built-in background/theme selector with a unified Carousel ↔ Tiles selector. Installing disables `owed.service` so zero background OWE RAM/CPU is spent, and `--uninstall` hands OWE and your shortcuts straight back.
 
 It comes with three:
 

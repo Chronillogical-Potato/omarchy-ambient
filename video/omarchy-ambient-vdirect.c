@@ -3419,6 +3419,9 @@ static OmVdEglImage* egl_image_for(App* app, const AVFrame* f) {
 static bool egl_draw_output(App* app, Output* o, const OmVdEglImage* im, const AVFrame* f, OmVdRect content) {
     int bw = 0, bh = 0;
     output_px(o, &bw, &bh);
+    if (!app->preview && o->viewport) {
+        om_vd_egl_target(bw, bh, content.w, content.h, app->low_ram ? 4096 : 8192, &bw, &bh);
+    }
     if (!om_vd_egl_win_ensure(&app->egl, &o->egl, o->surface, bw, bh)) {
         snprintf(app->diag, sizeof(app->diag), "egl: no %dx%d window surface", bw, bh);
         return false;
@@ -4306,7 +4309,7 @@ static void status_json(App* app, char* out, size_t out_sz) {
     bool paused = !decode_wanted(app) || app->stalled || app->unloaded;
     double fps = app->vid_fps / (app->divisor > 0 ? app->divisor : 1);
     snprintf(out, out_sz,
-             "{\"ok\":true,\"status\":\"ok\",\"backend\":\"vdirect\",\"path\":\"%s\",\"media\":\"%s\","
+             "{\"ok\":true,\"status\":\"ok\",\"kind\":\"video\",\"has_transition\":%s,\"backend\":\"vdirect\",\"path\":\"%s\",\"media\":\"%s\","
              "\"ready\":%s,\"paused\":%s,\"user_paused\":%s,\"still_paused\":%s,\"occluded\":%s,"
              "\"occlusion_paused\":%s,\"unloaded\":%s,\"battery_paused\":%s,\"stalled\":%s,\"eof\":%s,"
              "\"width\":%d,\"height\":%d,\"video_width\":%d,\"video_height\":%d,\"fps\":%.3f,"
@@ -4315,6 +4318,7 @@ static void status_json(App* app, char* out, size_t out_sz) {
              "\"in_intro\":%s,\"intro\":\"%s\",\"pc_bytes\":%zu,\"pc_budget\":%zu,\"pc_complete\":%s,"
              "\"retire_slots\":%d,\"extra_surfaces\":%d,\"yuv_matrix\":\"%s\",\"yuv_range\":\"%s\","
              "\"hdr_output\":%s,\"hdr_yuv_cm\":%s,\"decoder\":\"%s\",\"preview\":%s,\"audio\":\"%s\"}",
+             app->fade_kind != FADE_NONE ? "true" : "false",
              om_vd_status_path_name(app->path, app->nv12_stock), media, app->first_frame_shown || app->still_on_parent ? "true" : "false",
              paused ? "true" : "false", app->user_paused ? "true" : "false",
              app->still_paused || (app->battery_paused && app->battery_mode == BAT_POSTER) ? "true" : "false",
