@@ -2653,6 +2653,7 @@ owe_takeover() {
 
 OWE_SHIM=${OMARCHY_AMBIENT_OWE_SHIM_PATH:-$HOME/.local/bin/owe}
 OWE_SHIM_TAG="# omarchy-ambient-owe-shim"
+OWE_ENV_D=${XDG_CONFIG_HOME:-$HOME/.config}/environment.d/50-omarchy-ambient.conf
 
 # Install a reversible ~/.local/bin/owe shim while Ambient has the takeover,
 # routing 1:1 owe CLI calls to omarchy-ambient without touching /usr/bin/owe.
@@ -2676,11 +2677,19 @@ exit 127
 EOF
   chmod 755 "$tmp"
   mv -f "$tmp" "$OWE_SHIM"
+  # Ensure systemd user services (and shells started under them) resolve the
+  # reversible shim ahead of /usr/bin/owe while Ambient owns the takeover.
+  if [[ ! -e $OWE_ENV_D ]] || grep -qF "$OWE_SHIM_TAG" "$OWE_ENV_D" 2>/dev/null; then
+    write_if_changed "$OWE_ENV_D" "$(printf '%s\nPATH=%s:${PATH}' "$OWE_SHIM_TAG" "${OWE_SHIM%/*}")" || true
+  fi
 }
 
 owe_shim_remove() {
   if [[ -f $OWE_SHIM ]] && grep -qF "$OWE_SHIM_TAG" "$OWE_SHIM" 2>/dev/null; then
     rm -f "$OWE_SHIM"
+  fi
+  if [[ -f $OWE_ENV_D ]] && grep -qF "$OWE_SHIM_TAG" "$OWE_ENV_D" 2>/dev/null; then
+    rm -f "$OWE_ENV_D"
   fi
 }
 
@@ -3533,6 +3542,37 @@ owe_intro_cmd() {
   fi
   local args=(--namespace omarchy-ambient-video --layer bottom --once --mute --socket "$VIDEO_SOCK")
   rm -f "$VIDEO_SOCK"
+  if [[ $start_mode == first-frame ]]; then
+    # Boot/login intro (`omarchy-theme-bg-boot-intro`): mark this login session
+    # as answered so omarchy-ambient-restore.service never kills and replays it,
+    # run vdirect in its own transient unit so it outlives the caller, and
+    # return as soon as frame 1 is on screen so startup-cover.qml reveals
+    # directly onto the live intro video.
+    write_session_marker "$LOGIN_INTRO_MARKER" || true
+    claim_intro "$video"
+    [[ -n $target && -f $target ]] && args+=(--to-still "$target" --to-fade-ms 750)
+    if systemd-run --user --quiet --collect --unit="$INTRO_UNIT" -p KillMode=mixed -p TimeoutStopSec=5 \
+      -E PATH="$PATH" -E WAYLAND_DISPLAY -E HYPRLAND_INSTANCE_SIGNATURE \
+      ${OMARCHY_AMBIENT_VDIRECT_PATH:+-E OMARCHY_AMBIENT_VDIRECT_PATH="$OMARCHY_AMBIENT_VDIRECT_PATH"} \
+      ${OMARCHY_AMBIENT_VDIRECT_FALLBACK:+-E OMARCHY_AMBIENT_VDIRECT_FALLBACK="$OMARCHY_AMBIENT_VDIRECT_FALLBACK"} \
+      "$vbin" "${args[@]}" "$video" >/dev/null 2>&1; then
+      printf 'unit\n' >"$INTRO_PID_FILE"
+    else
+      "$vbin" "${args[@]}" "$video" </dev/null >/dev/null 2>&1 &
+      printf '%s\n' "$!" >"$INTRO_PID_FILE"
+    fi
+    local _t _rs
+    for _t in $(seq 1 30); do
+      if [[ -S $VIDEO_SOCK ]]; then
+        _rs=$(video_ipc '{"cmd":"status"}' 2>/dev/null || true)
+        [[ $_rs == *'"ready":true'* ]] && break
+      fi
+      sleep 0.05
+    done
+    $print_shown && echo shown
+    $refresh && on_background_change >/dev/null 2>&1 || true
+    return 0
+  fi
   [[ -n $target && -f $target ]] && args+=(--to-still "$target" --to-fade-ms 300)
   if $print_shown; then
     "$vbin" "${args[@]}" "$video" </dev/null >/dev/null 2>&1 &

@@ -678,4 +678,22 @@ assert "claimed intro does not stop active omarchy-ambient.service" bash -c "! g
 assert "claimed intro marker is consumed once" test ! -e "$XDG_RUNTIME_DIR/omarchy-ambient/intro-claimed"
 owed_systemd both
 
+# Boot intro (`owe intro --start first-frame`) must write LOGIN_INTRO_MARKER,
+# launch non-blocking in omarchy-ambient-intro.service, and prevent
+# omarchy-ambient restore from killing/replaying it on the same login session.
+export HYPRLAND_INSTANCE_SIGNATURE="boot_session_test_1"
+rm -f "$login_marker" "$XDG_RUNTIME_DIR/omarchy-ambient/intro-claimed" "$runs"
+"$AMBIENT" owe-takeover on
+assert "owe-takeover writes tagged environment.d PATH shim" grep -qF "# omarchy-ambient-owe-shim" "$XDG_CONFIG_HOME/environment.d/50-omarchy-ambient.conf"
+rm -f "$login_marker" "$runs"
+"$AMBIENT" _owe intro --start first-frame "$login_theme/intros/tide.mp4"
+assert_eq "boot intro records LOGIN_INTRO_MARKER so restore will not replay it" "$(cat "$login_marker" 2>/dev/null)" "$HYPRLAND_INSTANCE_SIGNATURE"
+assert "boot intro launches transient omarchy-ambient-intro unit" grep -q -- '--unit=omarchy-ambient-intro' "$runs"
+: >"$runs"
+"$AMBIENT" restore
+assert "restore does not replay boot intro after owe intro --start first-frame" bash -c "! grep -q -- '--unit=omarchy-ambient-intro' '$runs'"
+"$AMBIENT" owe-takeover off
+assert "owe-takeover off removes tagged environment.d PATH shim" test ! -e "$XDG_CONFIG_HOME/environment.d/50-omarchy-ambient.conf"
+unset HYPRLAND_INSTANCE_SIGNATURE
+
 finish_tests
