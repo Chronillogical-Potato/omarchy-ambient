@@ -106,7 +106,7 @@ $(LAYER): $(SOURCES) $(call protocol_headers,$(LAYER_XML))
 $(DISMISS): $(DISMISS_SOURCES) $(call protocol_headers,$(DISMISS_XML))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(DISMISS_SOURCES) $(LDLIBS)
 
-$(SVG): $(SVG_SOURCES) svg/theme.h svg/layers.h video/drm_dpms.h $(call protocol_headers,$(SVG_XML))
+$(SVG): $(SVG_SOURCES) svg/theme.h svg/layers.h svg/layer_cache.h svg/still_probe.h svg/still_webp.h video/drm_dpms.h $(call protocol_headers,$(SVG_XML))
 	$(CC) $(CFLAGS) -Wextra -Ivideo $(shell pkg-config --cflags $(SVG_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(SVG_SOURCES) $(shell pkg-config --libs $(SVG_DEPS)) -lm
 
 $(GL): $(GL_SOURCES) svg/theme.h video/drm_dpms.h $(call protocol_headers,$(GL_XML))
@@ -170,6 +170,10 @@ install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) video vdirect
 	# The host of HTML scenes, the runtime it puts in front of them, and the
 	# Three.js they import.
 	install -Dm755 web/host.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/host.py
+	install -Dm644 web/scene_host.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/scene_host.py
+	# host.py runs scene_host.py's cached code: compile it now, where the
+	# installed tree may be read-only later.
+	python3 -m compileall -q -d $(PREFIX)/lib/omarchy-ambient/web $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/scene_host.py >/dev/null 2>&1 || true
 	install -Dm644 web/runtime.js $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/runtime.js
 	if [ -f web/svg-stage.html ]; then \
 		install -Dm644 web/svg-stage.html $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/svg-stage.html; \

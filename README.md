@@ -59,6 +59,8 @@ Drop any layered `.svg` file (or a folder with `scene.svg`) into `~/Wallpapers/W
 
 `OMARCHY_AMBIENT_SVG_TIMING=1` makes `omarchy-ambient-svg` say on stderr where its start went: `raster=` (the worker), `egl=` (EGL and GLES, brought up while the worker runs), `upload=` (the textures) and `first_frame=` (from launch to the first frame).
 
+The worker keeps the layers it rasterized in `~/.cache/omarchy-ambient/svg` (128 MiB at most, the most recently used kept), so the next start with the same scene, theme, size and libraries copies them instead of running librsvg again: on a 2012 Mac mini, Kyoto Nocturne's first frame comes after 0.15 s instead of 1.55 s, from byte-identical layers. Scenes with text or references to files outside the document are always rasterized. The current background the scene fades in from is kept there too, decoded and scaled, so a start no longer decodes the same wallpaper again (on that Mac mini, the first frame of a start from the cache moves from ~0.38 s to ~0.19 s). Without a cached copy, the worker draws the layers on two or three threads at once (half the CPUs; `OMARCHY_AMBIENT_SVG_THREADS` sets it), with the same bytes as one thread: 0.83 s instead of 1.3 s there. The background it fades in from is decoded at the same time on a thread of its own, and a plain WebP (lossy, or lossless without alpha) goes to libwebp directly instead of through gdk-pixbuf's loader, with the same pixels: on a 2015 MacBook Pro, Kyoto Nocturne's first frame without a cached copy, fading in from a 5120x2880 theme WebP, comes after 0.35 s instead of 0.76 s. `OMARCHY_AMBIENT_SVG_CACHE=0` turns the cache off, `OMARCHY_AMBIENT_SVG_CACHE_DIR` moves it and `OMARCHY_AMBIENT_SVG_CACHE_MB` sets its size.
+
 [Writing one](docs/creating-sources.md#html-and-threejs-scenes) takes a page;
 a `source.conf` beside it is optional.
 
@@ -212,6 +214,15 @@ unless `LIBVA_DRIVER_NAME` is set. At 45 fps or less the frame timer alone
 paces presentation (no frame callbacks), and housekeeping sleeps until
 something needs it: steady playback wakes for its frame timer and the
 compositor's buffer releases, not for polling.
+
+A looping clip is damaged only where its picture changes. The first time a
+clip loops, an idle-priority child decodes it once in software and records
+which 64-pixel tiles differ from one frame to the next; the map (a few KiB)
+is kept beside the video cache. Decoding is bit exact, so the frames on
+screen are the same pixel for pixel, while the compositor redraws (and
+re-blurs under a translucent bar) only the parts that move. A frame that
+changes more than about a third of the picture is damaged whole, as before.
+`OMARCHY_AMBIENT_VDIRECT_TILE_DAMAGE=0` turns this off.
 
 Anything it cannot play before its first frame (a clip with sound, the
 selector's previews, a codec or driver without VAAPI, a compositor that

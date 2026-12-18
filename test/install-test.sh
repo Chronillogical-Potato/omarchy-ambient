@@ -307,4 +307,16 @@ for garbled in '' 'zz?'; do
 done
 stub systemctl 'printf "%s\n" "$*" >>"$HOME/systemctl.calls"; exit 1'
 
+# The bundle builder refuses a renderer built with the default features:
+# it links GTK 4 and some 70 libraries no scene uses.
+if command -v cc >/dev/null && command -v readelf >/dev/null && pkg-config --exists gtk4 2>/dev/null; then
+  echo 'int main(void) { return 0; }' >"$scratch/gtk-renderer.c"
+  cc -o "$scratch/gtk-renderer" "$scratch/gtk-renderer.c" -Wl,--no-as-needed $(pkg-config --libs gtk4) 2>/dev/null
+  out=$(bash "$ROOT/contrib/background-selector/make-bundle.sh" "$scratch/gtk-renderer" 0.0.0 "$scratch/bundle-out" 2>&1)
+  status=$?
+  assert "make-bundle refuses a renderer that links GTK 4" test "$status" -ne 0
+  assert "and says how to build it" grep -q -- "--no-default-features" <<<"$out"
+  assert "before building anything" test ! -e "$scratch/bundle-out"
+fi
+
 finish_tests

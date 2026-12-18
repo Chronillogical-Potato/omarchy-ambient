@@ -22,7 +22,9 @@
 #include <malloc.h>
 #include <math.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,9 +32,11 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -66,6 +70,7 @@
 // malloc arenas left behind.
 #define OM_STILL_MAX_THREADS 1
 #include "still_decode.h"
+#include "tile_damage.h"
 #include "transcode.h"
 #include "vdirect_util.h"
 
@@ -150,6 +155,12 @@ typedef struct Output {
     bool rects_valid;
     OmVdYuvState yuv;
     bool yuv_synced;
+    int td_shown;  // 1 + the tile map frame `shown` is; 0 when unknown (damage in full)
+    // Content damage of each step of the loop, for the map, place and margin below.
+    OmTdStep* td_steps;
+    const uint8_t* td_steps_bits;
+    int td_steps_n, td_steps_margin;
+    OmVdRect td_steps_at;
 
     struct Output* next;
 } Output;
@@ -286,6 +297,12 @@ struct App {
     OmVdRect current_content;
     bool first_frame_shown;
     uint64_t presented;
+    // Content damage: which tiles change from frame to frame (tile_damage.h)
+    OmTd td;
+    char td_path[PATH_MAX];  // the file td (or the child mapping it) is for
+    pid_t td_pid;
+    bool td_tried;
+    bool td_off;
 
     // Policy
     bool user_paused, still_paused, occluded, unloaded, battery_paused, stalled;
@@ -1317,24 +1334,100 @@ static bool set_viewport(Output* o, const int32_t src[4], int dw, int dh) {
     return true;
 }
 
-static void damage_for(Output* o, OmVdRect src, bool full) {
+// The tiles that changed since the frame the output shows, as buffer
+// rectangles. -1 when the whole picture is to be damaged.
+static void td_steps_free(Output* o) {
+    free(o->td_steps);
+    o->td_steps = NULL;
+    o->td_steps_bits = NULL;
+    o->td_steps_n = 0;
+}
+
+// The remembered damage of the step to frame k, or NULL when it cannot be
+// kept (no memory). A different map, place or margin starts over.
+static OmTdStep* td_step(App* app, Output* o, OmVdRect content, int margin, int k) {
+    if (o->td_steps_bits != app->td.bits || o->td_steps_n != app->td.n || o->td_steps_margin != margin ||
+        memcmp(&o->td_steps_at, &content, sizeof(content)) != 0) {
+        td_steps_free(o);
+        o->td_steps = malloc(sizeof(OmTdStep) * (size_t)app->td.n);
+        if (!o->td_steps) return NULL;
+        for (int i = 0; i < app->td.n; i++) o->td_steps[i].n = OM_TD_STEP_UNKNOWN;
+        o->td_steps_bits = app->td.bits;
+        o->td_steps_n = app->td.n;
+        o->td_steps_margin = margin;
+        o->td_steps_at = content;
+    }
+    return &o->td_steps[k];
+}
+
+static int content_damage(App* app, Output* o, OmVdRect content, int td_idx, OmVdIRect* out, int max) {
+    if (td_idx < 0 || o->td_shown <= 0 || app->td.n <= 0) return -1;
+    // A scaled copy (the VPP path) is filtered: a changed source pixel moves
+    // the scaled pixels around it, a few taps wide.
+    double scale = fmax(content.w / app->td.w, content.h / app->td.h);
+    int margin = OM_TD_MARGIN + (app->path == OM_VD_PATH_VPP ? (int)ceil(4.0 * fmax(scale, 1.0)) : 0);
+    // One frame on from the one shown (the usual case): the loop has been
+    // through this step before, or is about to remember it.
+    OmTdStep* step = o->td_shown == td_idx ? td_step(app, o, content, margin, td_idx) : NULL;
+    if (step && step->n != OM_TD_STEP_UNKNOWN) {
+        if (step->n > 0) memcpy(out, step->r, sizeof(OmVdIRect) * (size_t)step->n);
+        return step->n;
+    }
+    uint8_t bits[(OM_TD_MAX_TILES + 7) / 8];
+    int n;
+    if (!om_td_union(&app->td, o->td_shown - 1, td_idx, bits)) n = -1;
+    else if (!om_td_any(bits, app->td.tx, app->td.ty)) n = 0;
+    else if (om_td_share(&app->td, bits) > OM_TD_FULL_SHARE) n = -1;
+    else if ((n = om_td_rects(&app->td, bits, content, margin, out, max)) > 0) {
+        n = om_td_coalesce(out, n, OM_TD_SEND_RECTS);
+        if (om_td_area(out, n) > OM_TD_FULL_SHARE * content.w * content.h) n = -1;
+    }
+    if (step) {
+        step->n = (int8_t)n;
+        if (n > 0) memcpy(step->r, out, sizeof(OmVdIRect) * (size_t)n);
+    }
+    return n;
+}
+
+static void damage_for(App* app, Output* o, OmVdRect src, OmVdRect content, int td_idx, bool full) {
     double vis = o->visible_pct;
     bool partial = !full && o->rects_valid && o->rect_count > 0 && vis >= 0 && vis < 99.9;
-    if (!partial) {
+    OmVdIRect changed[OM_TD_MAX_RECTS];
+    int nc = full ? -1 : content_damage(app, o, content, td_idx, changed, OM_TD_MAX_RECTS);
+    if (nc == 0) {
+        // The same picture: one pixel keeps the commit a frame without
+        // redrawing anything that shows.
+        wl_surface_damage_buffer(o->surface, (int)content.x, (int)content.y, 1, 1);
+        return;
+    }
+    if (!partial && nc < 0) {
         wl_surface_damage_buffer(o->surface, 0, 0, INT32_MAX, INT32_MAX);
+        return;
+    }
+    if (!partial) {
+        for (int i = 0; i < nc; i++) wl_surface_damage_buffer(o->surface, changed[i].x, changed[i].y, changed[i].w, changed[i].h);
         return;
     }
     for (int i = 0; i < o->rect_count; i++) {
         OmVdIRect b;
-        if (om_vd_map_damage(src, o->lw, o->lh, o->rects[i], &b)) wl_surface_damage_buffer(o->surface, b.x, b.y, b.w, b.h);
+        if (!om_vd_map_damage(src, o->lw, o->lh, o->rects[i], &b)) continue;
+        if (nc < 0) {
+            wl_surface_damage_buffer(o->surface, b.x, b.y, b.w, b.h);
+            continue;
+        }
+        for (int k = 0; k < nc; k++) {
+            OmVdIRect c;
+            if (om_td_clip(b, changed[k], &c)) wl_surface_damage_buffer(o->surface, c.x, c.y, c.w, c.h);
+        }
     }
 }
 
 // Attaches buf (content = the picture inside it) cover-cropped to the output.
 // A video frame over a video frame with the same crop damages only what the
-// windows above leave visible; anything else is damaged in full.
+// windows above leave visible and, with a tile map (td_idx >= 0, the frame's
+// index in it), only the tiles that changed; anything else is damaged in full.
 static bool attach_cropped(App* app, Output* o, struct wl_buffer* buf, int bw, int bh, OmVdRect content, bool full_damage,
-                           bool is_video) {
+                           bool is_video, int td_idx) {
     int32_t fx[4];
     OmVdRect src = om_vd_cover_crop(0, 0, (int)lround(content.w), (int)lround(content.h), o->lw, o->lh);
     src.x += content.x;
@@ -1342,10 +1435,11 @@ static bool attach_cropped(App* app, Output* o, struct wl_buffer* buf, int bw, i
     if (!om_vd_rect_to_fixed(src, bw, bh, fx)) return false;
     bool crop_changed = set_viewport(o, fx, o->lw, o->lh);
     wl_surface_attach(o->surface, buf, 0, 0);
-    damage_for(o, src, full_damage || crop_changed || !is_video || !o->video_shown || !o->mapped);
+    damage_for(app, o, src, content, td_idx, full_damage || crop_changed || !is_video || !o->video_shown || !o->mapped);
     set_opaque(app, o);
     o->shown = buf;
     o->video_shown = is_video;
+    o->td_shown = is_video && td_idx >= 0 ? td_idx + 1 : 0;
     return true;
 }
 
@@ -1359,6 +1453,7 @@ static void attach_black(App* app, Output* o) {
     set_opaque(app, o);
     o->shown = app->black_buf;
     o->video_shown = false;
+    o->td_shown = 0;
 }
 
 // Frame callbacks pace presentation only above FRAME_CB_MIN_FPS. At 30 fps
@@ -1390,11 +1485,11 @@ static OmVdRect still_rect(App* app) {
 static void show_current(App* app, Output* o) {
     if (!o->configured || o->closed) return;
     if (app->still_on_parent && app->still.buf) {
-        attach_cropped(app, o, app->still.buf, app->still.w, app->still.h, still_rect(app), true, false);
+        attach_cropped(app, o, app->still.buf, app->still.w, app->still.h, still_rect(app), true, false, -1);
     } else if (app->current_buf) {
-        attach_cropped(app, o, app->current_buf, app->current_buf_w, app->current_buf_h, app->current_content, true, true);
+        attach_cropped(app, o, app->current_buf, app->current_buf_w, app->current_buf_h, app->current_content, true, true, -1);
     } else if (app->fade_kind == FADE_FROM_STILL && app->still.buf) {
-        attach_cropped(app, o, app->still.buf, app->still.w, app->still.h, still_rect(app), true, false);
+        attach_cropped(app, o, app->still.buf, app->still.w, app->still.h, still_rect(app), true, false, -1);
     } else if (!app->dec || app->unloaded || now_mono() - o->configured_at > 0.3) {
         attach_black(app, o);
     } else {
@@ -1680,6 +1775,7 @@ static void reg_remove(void* data, struct wl_registry* reg, uint32_t name) {
         if (wl_output_get_version(o->wl_output) >= 3) wl_output_release(o->wl_output);
         else wl_output_destroy(o->wl_output);
         *pp = o->next;
+        td_steps_free(o);
         free(o);
         update_visibility(app);
         app->house_wanted = true;
@@ -2089,6 +2185,286 @@ static const char* decoder_open(App* app, double seek_raw) {
     return NULL;
 }
 
+// ------------------------------------------------------------------ Tile maps (content damage)
+
+extern char** environ;
+
+// Where the tile map of `path` is kept: beside the video cache, named for the
+// file's real path, size and first and last 16 KiB. Not its modification
+// time: the video cache touches the copies it plays, to keep them.
+static bool td_map_path(const char* path, char* out, size_t out_sz) {
+    char dir[PATH_MAX], real[PATH_MAX];
+    struct stat st;
+    if (!om_video_cache_dir(dir, sizeof(dir)) || !realpath(path, real)) return false;
+    int fd = open(real, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+    uint64_t h = om_td_fnv(1469598103934665603ull, real, strlen(real));
+    int64_t size = (int64_t)st.st_size;
+    h = om_td_fnv(h, &size, sizeof(size));
+    uint8_t buf[16 * 1024];
+    for (int part = 0; ok && part < 2; part++) {
+        off_t at = part == 0 ? 0 : (st.st_size > (off_t)sizeof(buf) ? st.st_size - (off_t)sizeof(buf) : 0);
+        ssize_t n = pread(fd, buf, sizeof(buf), at);
+        ok = n >= 0;
+        if (ok) h = om_td_fnv(h, buf, (size_t)n);
+    }
+    close(fd);
+    return ok && snprintf(out, out_sz, "%s/tiles-%016" PRIx64 ".bin", dir, h) < (int)out_sz;
+}
+
+// Whether tile (i, j) differs between two frames of the same format and size.
+static bool td_tile_differs(const AVFrame* a, const AVFrame* b, const AVPixFmtDescriptor* d, const int* ls, int np,
+                            int x0, int y0, int x1, int y1) {
+    for (int p = 0; p < np; p++) {
+        bool chroma = (p == 1 || p == 2) && !(d->flags & AV_PIX_FMT_FLAG_RGB);
+        int sx = chroma ? d->log2_chroma_w : 0, sy = chroma ? d->log2_chroma_h : 0;
+        int pw = AV_CEIL_RSHIFT(a->width, sx);
+        if (pw <= 0 || ls[p] <= 0) continue;
+        int px0 = x0 >> sx, px1 = AV_CEIL_RSHIFT(x1, sx), py0 = y0 >> sy, py1 = AV_CEIL_RSHIFT(y1, sy);
+        size_t b0 = (size_t)px0 * (size_t)ls[p] / (size_t)pw;
+        size_t b1 = ((size_t)px1 * (size_t)ls[p] + (size_t)pw - 1) / (size_t)pw;
+        if (b1 > (size_t)ls[p]) b1 = (size_t)ls[p];
+        if (b1 <= b0) continue;
+        for (int y = py0; y < py1; y++) {
+            const uint8_t* ra = a->data[p] + (ptrdiff_t)y * a->linesize[p] + b0;
+            const uint8_t* rb = b->data[p] + (ptrdiff_t)y * b->linesize[p] + b0;
+            if (memcmp(ra, rb, b1 - b0)) return true;
+        }
+    }
+    return false;
+}
+
+static void td_diff(const OmTd* t, const AVFrame* a, const AVFrame* b, const AVPixFmtDescriptor* d, const int* ls, int np,
+                    uint8_t* out) {
+    memset(out, 0, om_td_frame_bytes(t->tx, t->ty));
+    for (int j = 0; j < t->ty; j++) {
+        for (int i = 0; i < t->tx; i++) {
+            int x0 = i * t->tile, y0 = j * t->tile;
+            int x1 = x0 + t->tile > t->w ? t->w : x0 + t->tile, y1 = y0 + t->tile > t->h ? t->h : y0 + t->tile;
+            if (td_tile_differs(a, b, d, ls, np, x0, y0, x1, y1)) om_td_set(out, j * t->tx + i);
+        }
+    }
+}
+
+static bool td_write(const OmTd* t, const char* out_path) {
+    char tmp[PATH_MAX];
+    if (om_transcode_temp_part(out_path, "", tmp, sizeof(tmp)) != 0) return false;
+    FILE* fp = fopen(tmp, "wb");
+    if (!fp) {
+        unlink(tmp);
+        return false;
+    }
+    int32_t hdr[6] = { t->w, t->h, t->tile, t->tx, t->ty, t->n };
+    size_t fb = om_td_frame_bytes(t->tx, t->ty);
+    uint64_t sum = om_td_fnv(1469598103934665603ull, hdr, sizeof(hdr));
+    sum = om_td_fnv(sum, t->pts, sizeof(double) * (size_t)t->n);
+    sum = om_td_fnv(sum, t->bits, fb * (size_t)t->n);
+    bool ok = fwrite(OM_TD_MAGIC, 1, OM_TD_MAGIC_LEN, fp) == OM_TD_MAGIC_LEN && fwrite(hdr, sizeof(hdr), 1, fp) == 1 &&
+              fwrite(t->pts, sizeof(double), (size_t)t->n, fp) == (size_t)t->n &&
+              fwrite(t->bits, fb, (size_t)t->n, fp) == (size_t)t->n && fwrite(&sum, sizeof(sum), 1, fp) == 1;
+    ok = (fclose(fp) == 0) && ok;
+    if (!ok || rename(tmp, out_path) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+}
+
+static bool td_read(OmTd* t, const char* path) {
+    memset(t, 0, sizeof(*t));
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return false;
+    char magic[OM_TD_MAGIC_LEN];
+    int32_t hdr[6];
+    bool ok = fread(magic, 1, sizeof(magic), fp) == sizeof(magic) && !memcmp(magic, OM_TD_MAGIC, OM_TD_MAGIC_LEN) &&
+              fread(hdr, sizeof(hdr), 1, fp) == 1;
+    if (ok) {
+        t->w = hdr[0], t->h = hdr[1], t->tile = hdr[2], t->tx = hdr[3], t->ty = hdr[4], t->n = hdr[5];
+        ok = t->w > 0 && t->h > 0 && t->tile == OM_TD_TILE && t->tx == (t->w + t->tile - 1) / t->tile &&
+             t->ty == (t->h + t->tile - 1) / t->tile && t->tx * t->ty <= OM_TD_MAX_TILES && t->n >= 2 &&
+             t->n <= OM_TD_MAX_FRAMES;
+    }
+    size_t fb = ok ? om_td_frame_bytes(t->tx, t->ty) : 0;
+    if (ok) {
+        t->pts = malloc(sizeof(double) * (size_t)t->n);
+        t->bits = malloc(fb * (size_t)t->n);
+        uint64_t sum = 0, want;
+        ok = t->pts && t->bits && fread(t->pts, sizeof(double), (size_t)t->n, fp) == (size_t)t->n &&
+             fread(t->bits, fb, (size_t)t->n, fp) == (size_t)t->n && fread(&want, sizeof(want), 1, fp) == 1 &&
+             fgetc(fp) == EOF;
+        if (ok) {
+            sum = om_td_fnv(1469598103934665603ull, hdr, sizeof(hdr));
+            sum = om_td_fnv(sum, t->pts, sizeof(double) * (size_t)t->n);
+            sum = om_td_fnv(sum, t->bits, fb * (size_t)t->n);
+            ok = sum == want;
+        }
+        for (int k = 1; ok && k < t->n; k++) ok = t->pts[k] > t->pts[k - 1];
+    }
+    fclose(fp);
+    if (!ok) om_td_free(t);
+    return ok;
+}
+
+// --analyze-tiles VIDEO MAP: the child that maps a file, at idle priority.
+// Decodes in software, two threads, and compares each frame with the one
+// before it tile by tile, byte for byte.
+static int analyze_tiles(const char* in, const char* out_path) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+    if (getppid() == 1) return 1;
+    setpriority(PRIO_PROCESS, 0, 19);
+    struct sched_param sp = { 0 };
+    sched_setscheduler(0, SCHED_IDLE, &sp);
+    syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, 3 << 13 /* IOPRIO_CLASS_IDLE */);
+    av_log_set_level(AV_LOG_QUIET);
+
+    AVFormatContext* fmt = NULL;
+    AVCodecContext* dec = NULL;
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame *cur = av_frame_alloc(), *prev = av_frame_alloc(), *first = av_frame_alloc();
+    OmTd t = { 0 };
+    int cap = 0, rc = 1;
+    const AVPixFmtDescriptor* desc = NULL;
+    int ls[4] = { 0 }, np = 0;
+    AVDictionary* opts = NULL;
+    av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    if (!pkt || !cur || !prev || !first || avformat_open_input(&fmt, in, NULL, &opts) < 0) goto done;
+    if (avformat_find_stream_info(fmt, NULL) < 0) goto done;
+    int vs = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (vs < 0) goto done;
+    const AVCodec* codec = avcodec_find_decoder(fmt->streams[vs]->codecpar->codec_id);
+    if (!codec || !(dec = avcodec_alloc_context3(codec))) goto done;
+    if (avcodec_parameters_to_context(dec, fmt->streams[vs]->codecpar) < 0) goto done;
+    // Two decoder threads, still at idle priority: the same frames (H.264 and
+    // the rest decode bit-exactly at any thread count), and the map is ready a
+    // third sooner (60 s of 1440p: 11.8 s instead of 17.7 s on a 2015 i5), so
+    // tile damage starts that much earlier. More threads add next to nothing.
+    dec->thread_count = 2;
+    if (avcodec_open2(dec, codec, NULL) < 0) goto done;
+    AVRational tb = fmt->streams[vs]->time_base;
+    bool eof = false;
+    for (;;) {
+        int r = avcodec_receive_frame(dec, cur);
+        if (r == AVERROR(EAGAIN)) {
+            if (eof) break;
+            r = av_read_frame(fmt, pkt);
+            if (r < 0) {
+                eof = true;
+                avcodec_send_packet(dec, NULL);
+            } else {
+                if (pkt->stream_index == vs && avcodec_send_packet(dec, pkt) < 0 && pkt->size > 0) {
+                    av_packet_unref(pkt);
+                    goto done;
+                }
+                av_packet_unref(pkt);
+            }
+            continue;
+        }
+        if (r == AVERROR_EOF) break;
+        if (r < 0 || (cur->flags & AV_FRAME_FLAG_CORRUPT) || cur->decode_error_flags) goto done;
+        if (t.n == 0) {
+            desc = av_pix_fmt_desc_get((enum AVPixelFormat)cur->format);
+            if (!desc || (desc->flags & (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM)))
+                goto done;
+            if (av_image_fill_linesizes(ls, (enum AVPixelFormat)cur->format, cur->width) < 0) goto done;
+            np = av_pix_fmt_count_planes((enum AVPixelFormat)cur->format);
+            t.w = cur->width, t.h = cur->height, t.tile = OM_TD_TILE;
+            t.tx = (t.w + t.tile - 1) / t.tile, t.ty = (t.h + t.tile - 1) / t.tile;
+            if (t.tx * t.ty > OM_TD_MAX_TILES) goto done;
+        } else if (cur->width != t.w || cur->height != t.h || cur->format != first->format) {
+            goto done;  // a stream that changes size or format is damaged in full
+        }
+        if (t.n >= OM_TD_MAX_FRAMES) goto done;
+        if (t.n == cap) {
+            cap = cap ? cap * 2 : 256;
+            double* np2 = realloc(t.pts, sizeof(double) * (size_t)cap);
+            if (!np2) goto done;
+            t.pts = np2;
+            uint8_t* nb = realloc(t.bits, om_td_frame_bytes(t.tx, t.ty) * (size_t)cap);
+            if (!nb) goto done;
+            t.bits = nb;
+        }
+        int64_t ts = cur->best_effort_timestamp != AV_NOPTS_VALUE ? cur->best_effort_timestamp : cur->pts;
+        if (ts == AV_NOPTS_VALUE) goto done;
+        t.pts[t.n] = (double)ts * av_q2d(tb);
+        if (t.n > 0 && t.pts[t.n] <= t.pts[t.n - 1]) goto done;
+        uint8_t* bits = t.bits + om_td_frame_bytes(t.tx, t.ty) * (size_t)t.n;
+        if (t.n == 0) {
+            memset(bits, 0, om_td_frame_bytes(t.tx, t.ty));  // filled in at the end, against the last frame
+            av_frame_move_ref(first, cur);
+        } else {
+            td_diff(&t, t.n == 1 ? first : prev, cur, desc, ls, np, bits);
+            if (t.n > 1) av_frame_unref(prev);
+            av_frame_move_ref(prev, cur);
+        }
+        t.n++;
+    }
+    if (t.n < 2) goto done;
+    td_diff(&t, prev, first, desc, ls, np, t.bits);
+    rc = td_write(&t, out_path) ? 0 : 1;
+done:
+    av_dict_free(&opts);
+    av_frame_free(&cur);
+    av_frame_free(&prev);
+    av_frame_free(&first);
+    av_packet_free(&pkt);
+    avcodec_free_context(&dec);
+    avformat_close_input(&fmt);
+    om_td_free(&t);
+    return rc;
+}
+
+static void td_reset(App* app) {
+    if (app->td_pid > 0) {
+        kill(app->td_pid, SIGKILL);
+        while (waitpid(app->td_pid, NULL, 0) < 0 && errno == EINTR) {
+        }
+    }
+    app->td_pid = 0;
+    app->td_tried = false;
+    app->td_path[0] = '\0';
+    om_td_free(&app->td);
+    for (Output* o = app->outputs; o; o = o->next) {
+        o->td_shown = 0;
+        td_steps_free(o);
+    }
+}
+
+// Loads the tile map of the file being played, or has a child make it once.
+// Only a loop is worth it: a pass shown once is over before the map is.
+static void td_poll(App* app) {
+    if (app->td_off || !app->loop || app->once || app->in_intro || !app->first_frame_shown) return;
+    const char* path = app->play_path[0] ? app->play_path : app->video_path;
+    if (strcmp(app->td_path, path) != 0) {
+        td_reset(app);
+        snprintf(app->td_path, sizeof(app->td_path), "%s", path);
+    }
+    if (app->td.n > 0) return;
+    char map[PATH_MAX];
+    if (app->td_pid > 0) {
+        int st;
+        pid_t r = waitpid(app->td_pid, &st, WNOHANG);
+        if (r == 0 || (r < 0 && errno == EINTR)) return;
+        app->td_pid = 0;
+        if (td_map_path(path, map, sizeof(map)) && td_read(&app->td, map) &&
+            (app->td.w != app->vid_w || app->td.h != app->vid_h))
+            om_td_free(&app->td);
+        return;
+    }
+    if (app->td_tried) return;
+    app->td_tried = true;
+    if (!td_map_path(path, map, sizeof(map))) return;
+    if (td_read(&app->td, map)) {
+        if (app->td.w != app->vid_w || app->td.h != app->vid_h) om_td_free(&app->td);
+        return;
+    }
+    char dir[PATH_MAX];
+    if (!om_video_cache_dir(dir, sizeof(dir)) || !om_mkdir_p(dir)) return;
+    char* argv[] = { app->argv[0], "--analyze-tiles", (char*)path, map, NULL };
+    pid_t pid;
+    if (posix_spawn(&pid, "/proc/self/exe", NULL, NULL, argv, environ) == 0) app->td_pid = pid;
+}
+
 // The next decoded frame (1), the end of a --once file or of an intro (0),
 // or an error (<0).
 // At the end of the demuxer with looping on, the decoder is drained, then the
@@ -2441,14 +2817,14 @@ static bool can_present(const Output* o, double now) {
 }
 
 // The video buffer to every output that can take it now.
-static int present_buffer(App* app, struct wl_buffer* buf, int bw, int bh, OmVdRect content) {
+static int present_buffer(App* app, struct wl_buffer* buf, int bw, int bh, OmVdRect content, int td_idx) {
     double now = now_mono();
     int n = 0;
     for (Output* o = app->outputs; o; o = o->next) {
         if (!can_present(o, now)) continue;
         if (app->fade_kind == FADE_FROM_STILL && !o->sub_surface && o->shown == app->still.buf && app->still.buf)
             sub_create(app, o, 1.0);
-        if (!attach_cropped(app, o, buf, bw, bh, content, false, true)) continue;
+        if (!attach_cropped(app, o, buf, bw, bh, content, false, true, td_idx)) continue;
         commit_with_frame(o);
         n++;
     }
@@ -2472,6 +2848,10 @@ static int present_frame(App* app, AVFrame* f) {
         return -1;
     }
     OmVdRect content = om_vd_visible_rect(f->width, f->height, f->crop_left, f->crop_top);
+    int td_idx = -1;
+    if (f == app->pending && app->td.n > 0 && app->fade_kind == FADE_NONE && (int)lround(content.w) == app->td.w &&
+        (int)lround(content.h) == app->td.h)
+        td_idx = om_td_index(&app->td, app->pending_raw);
     int n;
     if (app->path == OM_VD_PATH_VPP) {
         // The free slot used longest ago: a slot the compositor released a
@@ -2489,7 +2869,7 @@ static int present_frame(App* app, AVFrame* f) {
         }
         if (wr != WRAP_OK) return -1;
         n = present_buffer(app, app->vpp_buf[slot], app->vpp_w, app->vpp_h,
-                           (OmVdRect){ 0, 0, app->vpp_w, app->vpp_h });
+                           (OmVdRect){ 0, 0, app->vpp_w, app->vpp_h }, td_idx);
         if (n <= 0) return n;
         app->vpp_busy[slot] = true;
         app->vpp_since[slot] = now_mono();
@@ -2537,7 +2917,7 @@ static int present_frame(App* app, AVFrame* f) {
         }
         // Buffers are the surfaces' own (coded) size; the viewport crops the picture.
         int bw = app->coded_w > 0 ? app->coded_w : f->width, bh = app->coded_h > 0 ? app->coded_h : f->height;
-        n = present_buffer(app, e->buffer, bw, bh, content);
+        n = present_buffer(app, e->buffer, bw, bh, content, td_idx);
         if (n <= 0) return n;
         if (e->frame) entry_drop_frame(e, app);  // a stale hold the watchdog had let go
         e->frame = f;
@@ -2666,7 +3046,7 @@ static void uevent_drain(App* app) {
 static void finish_to_still(App* app) {
     for (Output* o = app->outputs; o; o = o->next) {
         if (o->configured && !o->closed && o->surface) {
-            attach_cropped(app, o, app->still.buf, app->still.w, app->still.h, still_rect(app), true, false);
+            attach_cropped(app, o, app->still.buf, app->still.w, app->still.h, still_rect(app), true, false, -1);
             commit_with_frame(o);
         }
         sub_destroy(o);
@@ -2902,6 +3282,7 @@ static void video_tick(App* app) {
         }
         app->pending = NULL;
         app->stalled = false;
+        td_poll(app);
         app->last_pts = app->pending_pts;
         app->last_raw = app->pending_raw;
         if (app->to_still[0] && !app->to_still_started && app->once && !app->in_intro && app->duration > 0 &&
@@ -3799,6 +4180,7 @@ static const char* media_swap(App* app, const char* path, const char* play, bool
 }
 
 int main(int argc, char** argv) {
+    if (argc == 4 && !strcmp(argv[1], "--analyze-tiles")) return analyze_tiles(argv[2], argv[3]);
     // One process, one decode thread: two malloc arenas are plenty, freed
     // memory goes back to the kernel early, and large blocks (still
     // decodes, packets) are mmapped so they never pin the heap.
@@ -3827,6 +4209,8 @@ int main(int argc, char** argv) {
     snprintf(app->power_path, sizeof(app->power_path), "%s", env_or("OMARCHY_AMBIENT_POWER_SUPPLIES", "/sys/class/power_supply"));
     app->battery_mode = parse_battery_mode(env_or("OMARCHY_AMBIENT_ON_BATTERY", "full"));
     app->backend_req = om_vd_parse_backend(env_or("OMARCHY_AMBIENT_VDIRECT_PATH", "auto"));
+    app->td_off = !strcmp(env_or("OMARCHY_AMBIENT_VDIRECT_TILE_DAMAGE", "1"), "0");
+
     if (app->backend_req < 0) app->backend_req = OM_VD_REQ_AUTO;
     int fps = 0;
     if (parse_int(env_or("OMARCHY_AMBIENT_SETTING_FPS", ""), &fps) && fps > 0) app->user_fps = fps;
@@ -4091,7 +4475,12 @@ int main(int argc, char** argv) {
             slot[n] = PF_FIXED + i;
             pfd[n++] = (struct pollfd){ app->clients[i].fd, POLLIN, 0 };
         }
-        int pr = poll(pfd, (nfds_t)n, -1);
+        // Work already asked for is not left waiting for the next descriptor
+        // to wake the loop: frame 1 at startup sat here ~340 ms on a 2012
+        // Mac mini until the house timer fired. With a frame timer armed the
+        // tick waits for it as before (a buffer release alone wakes nothing).
+        bool work_now = (app->tick_wanted && app->armed_due <= 0) || app->house_wanted;
+        int pr = poll(pfd, (nfds_t)n, work_now ? 0 : -1);
         if (pr < 0 && errno != EINTR) {
             wl_display_cancel_read(app->dpy);
             app->exit_code = 1;
@@ -4121,7 +4510,7 @@ int main(int argc, char** argv) {
             app->exit_code = 1;
             break;
         }
-        if (pr <= 0) continue;
+        if (pr < 0) continue;
         if (rev[PF_SIG] & POLLIN) {
             struct signalfd_siginfo si;
             while (read(app->sfd, &si, sizeof(si)) == (ssize_t)sizeof(si)) app->quit = true;

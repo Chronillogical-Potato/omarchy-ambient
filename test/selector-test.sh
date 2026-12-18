@@ -21,6 +21,7 @@ assert "the selector command names the packaged files" grep -qF "OMARCHY_AMBIENT
 assert "the scenes ship as built-in sources" test -f "$prefix/share/omarchy-ambient/sources/neon-city/source.conf"
 assert "HTML scenes ship with their host, runtime and Three.js" test -x "$prefix/lib/omarchy-ambient/web/host.py" -a \
   -f "$prefix/lib/omarchy-ambient/web/runtime.js" -a -f "$prefix/lib/omarchy-ambient/web/lib/three/three.core.js"
+assert "and the host ships compiled, for a tree it cannot write to" bash -c 'f=("$1"/__pycache__/scene_host.*.pyc); test -f "$1/scene_host.py" -a -f "${f[0]}"' _ "$prefix/lib/omarchy-ambient/web"
 assert "the bundled HTML scenes ship with their posters" test -f "$prefix/share/omarchy-ambient/sources/crystal-drift/poster.jpg"
 
 # The shell answers a rescan and enables plugins it can see.

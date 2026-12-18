@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 
 #include "layers.h"
+#include "still_probe.h"
+#include "still_webp.h"
 #include "theme.h"
 #include "drm_dpms.h"
 
@@ -2077,15 +2079,21 @@ static bool om_decode_still_to_memfd(int fd, const char* path, int dst_w, int ds
     if (fd < 0 || !path || !*path || dst_w <= 0 || dst_h <= 0) return false;
     if ((int64_t)dst_w * (int64_t)dst_h > OM_SVG_STILL_MAX_PIXELS) return false;
 
+    // The size from the header where the format keeps it there: gdk-pixbuf
+    // decodes a JPEG or WebP in full only to tell it (still_probe.h).
     gint info_w = 0, info_h = 0;
-    if (gdk_pixbuf_get_file_info(path, &info_w, &info_h) != NULL) {
+    if (om_still_probe_dims(path, &info_w, &info_h) ||
+        gdk_pixbuf_get_file_info(path, &info_w, &info_h) != NULL) {
         if (info_w > 0 && info_h > 0 &&
             (int64_t)info_w * (int64_t)info_h > OM_SVG_STILL_MAX_PIXELS) {
             return false;
         }
     }
 
-    GdkPixbuf* raw = gdk_pixbuf_new_from_file(path, NULL);
+    // A simple opaque WebP goes to libwebp itself: the same pixels, without
+    // gdk-pixbuf's loader round trip (still_webp.h).
+    GdkPixbuf* raw = om_webp_load_pixbuf(path, OM_SVG_STILL_MAX_PIXELS);
+    if (!raw) raw = gdk_pixbuf_new_from_file(path, NULL);
     if (!raw) return false;
 
     GdkPixbuf* src = gdk_pixbuf_apply_embedded_orientation(raw);
@@ -2145,6 +2153,57 @@ static bool om_decode_still_to_memfd(int fd, const char* path, int dst_w, int ds
     }
     g_object_unref(dst);
     return ok;
+}
+
+// The still a start fades from is the current background, the same file
+// start after start, and decoding and scaling it is most of a start whose
+// layers come from the cache (a 2880x1800 JPEG: ~290 ms on a 2012 i5). It is
+// kept beside the layers, keyed on the file (real path, device, inode, size,
+// mtime, ctime), the output size and the code. The key is taken before the
+// layers are drawn: drawing them can load libraries, which the code part of
+// a key taken afterwards would then count.
+static bool om_still_cache_key_code(OmLayerKey* key, const char* path, int dst_w, int dst_h,
+                                    const OmLayerKey* code_digest) {
+    char real[PATH_MAX];
+    if (!path || !*path || !realpath(path, real)) return false;
+    uint32_t params[3] = { OM_SVG_STILL_MAGIC, (uint32_t)dst_w, (uint32_t)dst_h };
+    om_layer_key_init(key);
+    om_layer_key_mix_str(key, "omarchy-ambient-svg still");
+    om_layer_key_mix(key, params, sizeof(params));
+    om_layer_key_mix_file_id(key, real);
+    om_layer_key_mix_code_digest(key, code_digest);
+    return key->ok;
+}
+
+__attribute__((unused))
+static bool om_still_cache_key(OmLayerKey* key, const char* path, int dst_w, int dst_h) {
+    return om_still_cache_key_code(key, path, dst_w, dst_h, NULL);
+}
+
+// key: from om_still_cache_key, or NULL to decode without the cache.
+static bool om_decode_still_to_memfd_cached(int fd, const char* path, int dst_w, int dst_h,
+                                            const char* cache_dir, const OmLayerKey* key) {
+    if (cache_dir && key && om_layer_cache_load(cache_dir, key, fd)) return true;
+    bool ok = om_decode_still_to_memfd(fd, path, dst_w, dst_h);
+    if (ok && cache_dir && key) om_layer_cache_store(cache_dir, key, fd);
+    return ok;
+}
+
+// The still the scene fades in from, decoded on a thread of its own while the
+// layers are drawn: the two share nothing but the cache directory, whose
+// writers never collide (per-process, per-key temporary names).
+typedef struct {
+    int fd;
+    const char* path;
+    int dst_w, dst_h;
+    const char* cache_dir;
+    const OmLayerKey* key;
+} OmStillJob;
+
+static void* om_still_job_run(void* arg) {
+    OmStillJob* job = (OmStillJob*)arg;
+    om_decode_still_to_memfd_cached(job->fd, job->path, job->dst_w, job->dst_h, job->cache_dir, job->key);
+    return NULL;
 }
 
 static bool upload_still_from_memfd(App* app, int still_fd) {
@@ -2964,7 +3023,11 @@ int main(int argc, char** argv) {
     app.hypr_fd = -1;
     app.timer_fd = -1;
     app.chosen_output_idx = -1;
-    app.scale_120 = 120;
+    // No fractional scale until the compositor sends one, which Hyprland does
+    // only once the surface shows. Until then the output's own scale sizes
+    // the buffer: the layers are rasterized once, at that size, and at 1x on
+    // a 2x panel they were stretched to twice their pixels for good.
+    app.scale_120 = 0;
     app.int_scale = 1;
     app.visible_pct = 100.0f;
     app.pointer_on_output = true;
@@ -3228,11 +3291,31 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (pid == 0) {
-        int rc = om_rasterize_to_memfd_child(
+        char cache_dir[PATH_MAX];
+        bool cached = om_layer_cache_dir(cache_dir, sizeof(cache_dir));
+        // Snapshot code/library digest once BEFORE spawning still_thread so
+        // concurrent dlopen(libwebp)/gdk-pixbuf in still_thread cannot change
+        // the layer cache key between cold run 1 and warm run 2 (#121).
+        OmLayerKey code_digest;
+        const OmLayerKey* code_ptr = (cached && om_layer_code_digest(&code_digest)) ? &code_digest : NULL;
+        OmLayerKey still_key;
+        bool still_keyed = cached && still_memfd >= 0 &&
+                           om_still_cache_key_code(&still_key, app.from_still_path, app.buf_w, app.buf_h, code_ptr);
+        // The still alongside the layers, not after them: the start waits
+        // for the slower of the two instead of both.
+        OmStillJob still_job = { still_memfd, app.from_still_path, app.buf_w, app.buf_h,
+                                 still_keyed ? cache_dir : NULL, still_keyed ? &still_key : NULL };
+        pthread_t still_thread;
+        bool still_threaded = still_memfd >= 0 &&
+                              pthread_create(&still_thread, NULL, om_still_job_run, &still_job) == 0;
+        int rc = om_rasterize_to_memfd_cached_code(
             memfd, app.scene_path, app.buf_w, app.buf_h,
-            app.on_battery, app.is_preview, app.auto_poster_path);
-        if (rc == 0 && still_memfd >= 0) {
-            om_decode_still_to_memfd(still_memfd, app.from_still_path, app.buf_w, app.buf_h);
+            app.on_battery, app.is_preview, app.auto_poster_path,
+            cached ? cache_dir : NULL, code_ptr);
+        if (still_threaded) {
+            pthread_join(still_thread, NULL);
+        } else if (rc == 0 && still_memfd >= 0) {
+            om_still_job_run(&still_job);
         }
         if (raster_done) *raster_done = now_monotonic();
         _exit(rc);

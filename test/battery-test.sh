@@ -25,9 +25,17 @@ assert_eq "in its own file" "$(cat "$conf/battery.conf")" "on_battery=full"
 assert "nothing runs, so nothing starts again" test ! -e "$HOME/systemd-run.calls"
 
 # The resolution itself, from the supervisor's own functions.
-eval "$(sed -n '/^settings_lines() {/,/^}/p; /^setting() {/,/^}/p; /^battery_mode_named() {/,/^}/p; /^battery_choice() {/,/^}/p; /^battery_mode() {/,/^}/p' "$AMBIENT")"
+eval "$(sed -n '/^plain_scene() {/,/^}/p; /^loose_scene() {/,/^}/p; /^scene_defaults() {/,/^}/p; /^settings_lines() {/,/^}/p; /^load_settings() {/,/^}/p; /^setting_reply() {/,/^}/p; /^page_title_reply() {/,/^}/p; /^setting() {/,/^}/p; /^battery_mode_named() {/,/^}/p; /^conf_last() {/,/^}/p; /^battery_choice() {/,/^}/p; /^battery_mode() {/,/^}/p' "$AMBIENT")"
 BATTERY_CONF=$conf/battery.conf CONFIG_DIR=$conf
 assert_eq "the menu's choice holds for every source" "$(battery_mode amiga "$scratch/sources/amiga")" "full"
+# battery.conf is read with builtins: its last on_battery line counts, also
+# without a final newline, and spaces and comments around it do not.
+printf 'on_battery=off\n  on_battery = 20fps  # note\n' >"$conf/battery.conf"
+assert_eq "the last on_battery line of battery.conf counts" "$(battery_choice)" "20fps"
+printf 'on_battery=off\non_battery=poster' >"$conf/battery.conf"
+assert_eq "also without a final newline" "$(battery_choice)" "poster"
+printf 'on_battery=full\n#on_battery=off\non_batteryx=off\n' >"$conf/battery.conf"
+assert_eq "and only on_battery itself" "$(battery_choice)" "full"
 rm "$conf/battery.conf"
 assert_eq "without one, a source's own on_battery stands" "$(battery_mode amiga "$scratch/sources/amiga")" "off"
 printf 'on_battery=run\n' >"$conf/amiga.conf"
