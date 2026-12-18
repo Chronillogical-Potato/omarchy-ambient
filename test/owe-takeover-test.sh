@@ -678,15 +678,20 @@ assert "claimed intro does not stop active omarchy-ambient.service" bash -c "! g
 assert "claimed intro marker is consumed once" test ! -e "$XDG_RUNTIME_DIR/omarchy-ambient/intro-claimed"
 owed_systemd both
 
-# Boot intro (`owe intro --start first-frame`) must write LOGIN_INTRO_MARKER,
-# launch non-blocking in omarchy-ambient-intro.service, and prevent
-# omarchy-ambient restore from killing/replaying it on the same login session.
+# Boot intro (`owe intro --start first-frame`) must work hand-in-hand with
+# omarchy-theme-bg-boot-intro and startup-cover.qml: when the reversible owe
+# shim precedes /usr/bin/owe in PATH, restore must NOT touch
+# background-intro.session-id or play the intro prematurely behind the cover.
 export HYPRLAND_INSTANCE_SIGNATURE="boot_session_test_1"
-rm -f "$login_marker" "$XDG_RUNTIME_DIR/omarchy-ambient/intro-claimed" "$runs"
+rm -f "$boot_marker" "$login_marker" "$XDG_RUNTIME_DIR/omarchy-ambient/intro-claimed" "$runs"
 "$AMBIENT" owe-takeover on
 assert "owe-takeover writes tagged environment.d PATH shim" grep -qF "# omarchy-ambient-owe-shim" "$XDG_CONFIG_HOME/environment.d/50-omarchy-ambient.conf"
-rm -f "$login_marker" "$runs"
-"$AMBIENT" _owe intro --start first-frame "$login_theme/intros/tide.mp4"
+rm -f "$boot_marker" "$login_marker" "$runs"
+ln -sfn "$login_theme/tide.png" "$link"
+PATH="$HOME/.local/bin:$PATH" "$AMBIENT" restore
+assert "delegated restore leaves background-intro.session-id untouched for BackgroundIntro.qml" test ! -e "$boot_marker"
+assert "delegated restore does not play still intro early behind startup-cover.qml" bash -c "! grep -q -- '--unit=omarchy-ambient-intro' '$runs'"
+PATH="$HOME/.local/bin:$PATH" "$AMBIENT" _owe intro --start first-frame "$login_theme/intros/tide.mp4"
 assert_eq "boot intro records LOGIN_INTRO_MARKER so restore will not replay it" "$(cat "$login_marker" 2>/dev/null)" "$HYPRLAND_INSTANCE_SIGNATURE"
 assert "boot intro launches transient omarchy-ambient-intro unit" grep -q -- '--unit=omarchy-ambient-intro' "$runs"
 : >"$runs"

@@ -2423,6 +2423,19 @@ session_intro_consume() {
   write_session_marker "$BOOT_INTRO_MARKER" || true
 }
 
+# True when Omarchy's boot-intro script can drive the login reveal through our
+# reversible `owe` shim (the shim is installed, resolves first in PATH, and
+# omarchy-theme-bg-boot-intro is present). In that case restore_background must
+# NOT write background-intro.session-id or play the intro early behind
+# startup-cover.qml — letting BackgroundIntro.qml lift the startup cover
+# directly onto frame 1 of the live intro video.
+owe_boot_intro_delegated() {
+  [[ -f $OWE_TAKEOVER_MARKER && -x $OWE_SHIM ]] || return 1
+  grep -qF "$OWE_SHIM_TAG" "$OWE_SHIM" 2>/dev/null || return 1
+  command -v omarchy-theme-bg-boot-intro >/dev/null 2>&1 || return 1
+  [[ $(command -v owe 2>/dev/null) == "$OWE_SHIM" ]]
+}
+
 # What a login brings back: the saved live background, and, while Ambient
 # replaces OWE, the theme intro of the current still, once per session, as
 # owed would have played it. A still whose loop is what was saved gets intro
@@ -2432,6 +2445,23 @@ session_intro_consume() {
 # animations off.
 restore_background() {
   local id= choice= first_login=false target= intro= loop= vbin
+  if owe_boot_intro_delegated; then
+    systemctl --user -q is-active "$UNIT" && return 0
+    id=$(background_selected) || id=
+    [[ -z $id ]] && return 0
+    choice=$(background_choice)
+    # Defer a saved theme loop that has a boot intro to omarchy-theme-bg-boot-intro
+    # -> `owe intro --start first-frame` so the intro plays when startup-cover lifts.
+    if [[ $id == video ]] && target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) &&
+      [[ -f $target ]] && ! is_video_path "$target" && find_theme_intro "$target" >/dev/null &&
+      loop=$(find_theme_loop "$target" || true) && [[ -n $loop && $choice == "$loop" ]] &&
+      vbin=$(video_play_bin 2>/dev/null) && [[ $vbin != "$(video_bin 2>/dev/null)" ]] &&
+      hypr_animations_enabled; then
+      return 0
+    fi
+    start_unit "$id" "$choice"
+    return 0
+  fi
   if [[ -f $OWE_TAKEOVER_MARKER ]]; then
     session_intro_consume
     write_session_marker "$LOGIN_INTRO_MARKER" && first_login=true
@@ -3528,6 +3558,55 @@ owe_intro_cmd() {
   vd_path=$(vdirect_path_env)
   [[ -n $vd_path ]] && export OMARCHY_AMBIENT_VDIRECT_PATH=$vd_path
   target=$(readlink -f "$STATE_DIR/current/background" 2>/dev/null || true)
+  if [[ $start_mode == first-frame ]]; then
+    # Boot/login intro (`omarchy-theme-bg-boot-intro`):
+    # 1) Never clobber an already-running saved live background (GL/SVG/TTFX/Web).
+    if systemctl --user -q is-active "$UNIT" 2>/dev/null; then
+      $print_shown && echo shown
+      return 0
+    fi
+    load_hyprland_plugin >/dev/null 2>&1 || true
+    stop_active_intro
+    mkdir -p "$RUN_DIR"
+    write_session_marker "$LOGIN_INTRO_MARKER" || true
+    claim_intro "$video"
+    # 2) If the saved background is this still's theme loop, launch gapless
+    #    intro -> loop in one vdirect unit right as startup-cover lifts.
+    local saved_id= saved_choice= loop=
+    saved_id=$(background_selected) || saved_id=
+    [[ -z $saved_id ]] || saved_choice=$(background_choice)
+    if [[ -n $target && -f $target ]]; then
+      loop=$(find_theme_loop "$target" || true)
+    fi
+    rm -f "$VIDEO_SOCK"
+    if [[ $saved_id == video && -n $loop && $saved_choice == "$loop" && $vbin != "$(video_bin 2>/dev/null)" ]]; then
+      start_unit video "$loop" "" "$video"
+    else
+      local args=(--namespace omarchy-ambient-video --layer bottom --once --mute --socket "$VIDEO_SOCK")
+      [[ -n $target && -f $target ]] && args+=(--to-still "$target" --to-fade-ms 750)
+      if systemd-run --user --quiet --collect --unit="$INTRO_UNIT" -p KillMode=mixed -p TimeoutStopSec=5 \
+        -E PATH="$PATH" -E WAYLAND_DISPLAY -E HYPRLAND_INSTANCE_SIGNATURE \
+        ${OMARCHY_AMBIENT_VDIRECT_PATH:+-E OMARCHY_AMBIENT_VDIRECT_PATH="$OMARCHY_AMBIENT_VDIRECT_PATH"} \
+        ${OMARCHY_AMBIENT_VDIRECT_FALLBACK:+-E OMARCHY_AMBIENT_VDIRECT_FALLBACK="$OMARCHY_AMBIENT_VDIRECT_FALLBACK"} \
+        "$vbin" "${args[@]}" "$video" >/dev/null 2>&1; then
+        printf 'unit\n' >"$INTRO_PID_FILE"
+      else
+        "$vbin" "${args[@]}" "$video" </dev/null >/dev/null 2>&1 &
+        printf '%s\n' "$!" >"$INTRO_PID_FILE"
+      fi
+    fi
+    local _t _rs
+    for _t in $(seq 1 30); do
+      if [[ -S $VIDEO_SOCK ]]; then
+        _rs=$(video_ipc '{"cmd":"status"}' 2>/dev/null || true)
+        [[ $_rs == *'"ready":true'* ]] && break
+      fi
+      sleep 0.05
+    done
+    $print_shown && echo shown
+    $refresh && on_background_change >/dev/null 2>&1 || true
+    return 0
+  fi
   load_hyprland_plugin >/dev/null 2>&1 || true
   stop_active_intro
   if systemctl --user -q is-active "$UNIT" 2>/dev/null; then
@@ -3542,37 +3621,6 @@ owe_intro_cmd() {
   fi
   local args=(--namespace omarchy-ambient-video --layer bottom --once --mute --socket "$VIDEO_SOCK")
   rm -f "$VIDEO_SOCK"
-  if [[ $start_mode == first-frame ]]; then
-    # Boot/login intro (`omarchy-theme-bg-boot-intro`): mark this login session
-    # as answered so omarchy-ambient-restore.service never kills and replays it,
-    # run vdirect in its own transient unit so it outlives the caller, and
-    # return as soon as frame 1 is on screen so startup-cover.qml reveals
-    # directly onto the live intro video.
-    write_session_marker "$LOGIN_INTRO_MARKER" || true
-    claim_intro "$video"
-    [[ -n $target && -f $target ]] && args+=(--to-still "$target" --to-fade-ms 750)
-    if systemd-run --user --quiet --collect --unit="$INTRO_UNIT" -p KillMode=mixed -p TimeoutStopSec=5 \
-      -E PATH="$PATH" -E WAYLAND_DISPLAY -E HYPRLAND_INSTANCE_SIGNATURE \
-      ${OMARCHY_AMBIENT_VDIRECT_PATH:+-E OMARCHY_AMBIENT_VDIRECT_PATH="$OMARCHY_AMBIENT_VDIRECT_PATH"} \
-      ${OMARCHY_AMBIENT_VDIRECT_FALLBACK:+-E OMARCHY_AMBIENT_VDIRECT_FALLBACK="$OMARCHY_AMBIENT_VDIRECT_FALLBACK"} \
-      "$vbin" "${args[@]}" "$video" >/dev/null 2>&1; then
-      printf 'unit\n' >"$INTRO_PID_FILE"
-    else
-      "$vbin" "${args[@]}" "$video" </dev/null >/dev/null 2>&1 &
-      printf '%s\n' "$!" >"$INTRO_PID_FILE"
-    fi
-    local _t _rs
-    for _t in $(seq 1 30); do
-      if [[ -S $VIDEO_SOCK ]]; then
-        _rs=$(video_ipc '{"cmd":"status"}' 2>/dev/null || true)
-        [[ $_rs == *'"ready":true'* ]] && break
-      fi
-      sleep 0.05
-    done
-    $print_shown && echo shown
-    $refresh && on_background_change >/dev/null 2>&1 || true
-    return 0
-  fi
   [[ -n $target && -f $target ]] && args+=(--to-still "$target" --to-fade-ms 300)
   if $print_shown; then
     "$vbin" "${args[@]}" "$video" </dev/null >/dev/null 2>&1 &
