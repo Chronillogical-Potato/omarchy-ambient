@@ -216,27 +216,47 @@ sources) to split packets with small padding when a VAAPI device decodes,
 as FFmpeg's HEVC decoder already does: no per-frame slice copy into a
 256 KiB RBSP buffer.
 
-### Performance & optimization (`v0.8.0`)
+### Performance & optimization (`v0.8.1`, 100% Zero-Python)
 
-Measured live across **10+ distinct Apple Silicon models in the Omarchy Mac Lab**, **Mac mini Late 2012** (`1920×1080@60Hz`, 1.8 GiB RAM, Intel HD 4000), **MacBook Pro 2015** (`2560×1600@59Hz`, Iris 6100, 8 GB), **Apple M2 Pro 16″** (`3456×2234@120Hz`), and **NODE** (`AMD Ryzen 9 5900X`, 32 GiB, `x86_64` CPU-only) (`omarchy-ambient 0.8.1` **100% zero-Python C11/C++17** + `omarchy-ttfx-layer` zero-GTK4 + optional [`omarchy-hyprland-ambient`](docs/hyprland-plugin.md)):
+Measured live across **all 12 reachable distinct Apple Silicon models in the Omarchy Mac Lab** (A18 Pro MacBook Neo, M1, M1 Pro Dual-4K, M2 Air/13″/Pro/Max, M3 Air/Pro, M4 Base/Pro/Max), **Mac mini Late 2012** (`1920×1080@60Hz`, 1.8 GiB RAM, Intel HD 4000), **MacBook Pro 2015** (`2560×1600@59Hz`, Iris 6100, 8 GB), **Apple M2 Pro 16″** (`3456×2234@120Hz`), and **NODE** (`AMD Ryzen 9 5900X`, 32 GiB, `x86_64` CPU-only) (`omarchy-ambient 0.8.1` **100% zero-Python C11/C++17** + `omarchy-ttfx-layer` zero-GTK4 + optional [`omarchy-hyprland-ambient`](docs/hyprland-plugin.md)):
 
 ![1:1 Stock OWE vs omarchy-ambient v0.8.1 (Zero-Python)](docs/benchmarks/v081-owe-vs-ambient-1to1.png)
 
-#### 1:1 Head-to-Head: Stock OWE vs `omarchy-ambient v0.8.1` (identical stock Omarchy media)
+#### 1:1 Head-to-Head: Stock OWE vs `omarchy-ambient v0.8.1` (16 Physical Machines, Identical Stock Media)
 
-Measured back-to-back on the exact same stock Omarchy theme files (`2-waves.webp`, `1-totoro.mp4`, `1-cosmic.mp4`, `1-color-fade.mp4`, `intros/1-totoro.mp4`) and `owe pause` — comparing total kernel-accounted process-tree PSS (`owed`+`owe-render` vs `omarchy-ambient`+`vdirect`), CPU%, and `wait4` 10-run median CLI/selector latency:
+Measured back-to-back on the exact same stock Omarchy theme files (`2-waves.webp`, `1-totoro.mp4`, `1-cosmic.mp4`, `1-color-fade.mp4`, `intros/1-totoro.mp4`) and `owe pause` — comparing total kernel-accounted process-tree PSS (`owed`+`owe-render` vs `omarchy-ambient`+`vdirect`), CPU%/GPU%, and `wait4` 10-run median CLI/selector latency (`12/12` Mac Lab GUI runs passed `4/4` with `hotswap_same_pid`, `py_files=0`, and `CLEANUP_LEFTOVER_PROCS=none`):
 
-| Machine (Arch / RAM / Display) | Evidence | Still (`2-waves`) OWE → Amb | Video 1 (`1-totoro`) OWE → Amb | Video 2 (`1-cosmic`) OWE → Amb | Video 3 (`1-color-fade`) OWE → Amb | Paused OWE → Amb | Intro (`1-totoro`) OWE → Amb | Selector `preview-list` Py → C++17 |
+| Machine (Arch / RAM / Display) | Evidence / Job ID | Still (`2-waves`) OWE → Amb | Video 1 (`1-totoro`) OWE → Amb | Video 2 (`1-cosmic`) OWE → Amb | Video 3 (`1-color-fade`) OWE → Amb | Paused OWE → Amb | Intro (`1-totoro`) OWE → Amb | Selector `preview-list` Py → C++17 |
 |---|---|---|---|---|---|---|---|---|
-| **Mac Lab M2 Air 15″** (8 GB, 2880×1864@59Hz) | `j1219-082959-17ef` | `87.3` → **`0.0 MiB`** | `195.8` → **`48.9 MiB`** (**4.0×**) | `147.0` → **`49.4 MiB`** (`1.2→0.6%` CPU) | `109.5` → **`41.0 MiB`** (`1.6→0.6%` CPU) | `109.5` → **`35.1 MiB`** | `6.81` → **`5.69 s`** | `28.95` → **`1.38 ms`** (**21.0×**) |
-| **Mac Lab M2 Pro 14″** (16 GB, 3024×1964@120Hz) | `j1219-083009-a2eb` | `88.2` → **`0.0 MiB`** | `196.5` → **`49.1 MiB`** (**4.0×**) | `148.8` → **`50.1 MiB`** (`1.8→0.6%` CPU) | `110.4` → **`41.8 MiB`** (`1.4→1.0%` CPU) | `110.4` → **`35.8 MiB`** | `6.81` → **`5.73 s`** | `46.26` → **`3.45 ms`** (**13.4×**) |
+| **MacBook Neo (`neo2`, A18 Pro)** (8 GB, 2408×1506@59Hz) | `j1219-092655-455e` | `85.3` → **`0.0 MiB`** | `190.7` → **`47.7 MiB`** (**4.0×**) | `143.9` → **`48.1 MiB`** (GPU `32.4→22.9%`) | `107.4` → **`40.0 MiB`** | `107.5` → **`34.0 MiB`** | `6.87` → **`5.69 s`** | `38.09` → **`2.87 ms`** (**13.3×**) |
+| **M1 MBP 13″** (16 GB, 2560×1600@60Hz) | `j1219-092600-abb3` | `85.1` → **`0.0 MiB`** | `192.3` → **`48.0 MiB`** (**4.0×**) | `146.7` → **`48.4 MiB`** (`1.4→0.4%` CPU) | `109.2` → **`40.2 MiB`** | `109.2` → **`34.3 MiB`** | `6.61` → **`5.71 s`** | `32.23` → **`1.65 ms`** (**19.5×**) |
+| **M1 Pro 14″ Dual-4K** (16 GB, 3K@120Hz + 4K@60Hz) | `j1219-112656-0118` | `85.6` → **`0.0 MiB`** | `191.8` → **`47.3 MiB`** (**4.1×**, GPU `1.6→0.5%`) | `142.9` → **`47.8 MiB`** (`2.0→0.8%` CPU) | `108.1` → **`39.7 MiB`** | `108.1` → **`33.6 MiB`** | `6.61` → **`5.67 s`** | `32.90` → **`1.96 ms`** (**16.8×**) |
+| **M2 Air 15″** (8 GB, 2880×1864@59Hz) | `j1219-082959-17ef` | `87.3` → **`0.0 MiB`** | `195.8` → **`48.9 MiB`** (**4.0×**) | `147.0` → **`49.4 MiB`** (`1.2→0.6%` CPU) | `109.5` → **`41.0 MiB`** | `109.5` → **`35.1 MiB`** | `6.81` → **`5.69 s`** | `28.95` → **`1.38 ms`** (**21.0×**) |
+| **M2 MBP 13″ Touch Bar** (16 GB, 2560×1600@60Hz) | `j1219-085138-656a` | `87.5` → **`0.0 MiB`** | `192.6` → **`49.1 MiB`** (**3.9×**) | `144.4` → **`49.7 MiB`** (`1.2→0.8%` CPU) | `105.4` → **`41.6 MiB`** | `105.4` → **`35.6 MiB`** | `6.63` → **`5.68 s`** | `29.40` → **`1.36 ms`** (**21.6×**) |
+| **M2 Pro 14″** (16 GB, 3024×1964@120Hz) | `j1219-083009-a2eb` | `88.2` → **`0.0 MiB`** | `196.5` → **`49.1 MiB`** (**4.0×**) | `148.8` → **`50.1 MiB`** (`1.8→0.6%` CPU) | `110.4` → **`41.8 MiB`** | `110.4` → **`35.8 MiB`** | `6.81` → **`5.73 s`** | `46.26` → **`3.45 ms`** (**13.4×**) |
+| **M2 Max 16″** (32 GB, 3456×2234@120Hz) | `j1219-085128-ca16` | `85.6` → **`0.0 MiB`** | `190.8` → **`47.3 MiB`** (**4.0×**) | `143.2` → **`47.8 MiB`** (`1.2→1.0%` CPU) | `106.2` → **`39.8 MiB`** | `106.2` → **`33.8 MiB`** | `6.81` → **`5.68 s`** | `45.52` → **`3.41 ms`** (**13.3×**) |
+| **M3 Air 13″** (16 GB, 2560×1664@60Hz) | `j1219-092611-5520` | `86.6` → **`0.0 MiB`** | `192.0` → **`47.8 MiB`** (**4.0×**) | `143.8` → **`48.3 MiB`** | `106.9` → **`40.0 MiB`** | `107.0` → **`34.0 MiB`** | `6.63` → **`5.65 s`** | `25.54` → **`1.20 ms`** (**21.3×**) |
+| **M3 Pro 14″** (18 GB, 3024×1964@120Hz) | `j1219-092621-2bca` | `87.6` → **`0.0 MiB`** | `193.0` → **`49.4 MiB`** (**3.9×**) | `146.3` → **`50.0 MiB`** | `108.9` → **`41.8 MiB`** | `108.9` → **`35.9 MiB`** | `6.85` → **`5.66 s`** | `41.00` → **`2.64 ms`** (**15.5×**) |
+| **M4 Base 14″** (16 GB, 3024×1964@120Hz) | `j1219-092632-55ef` | `88.0` → **`0.0 MiB`** | `193.7` → **`49.5 MiB`** (**3.9×**) | `146.9` → **`50.3 MiB`** | `109.2` → **`42.1 MiB`** | `109.3` → **`36.2 MiB`** | `6.81` → **`5.68 s`** | `36.54` → **`2.58 ms`** (**14.2×**) |
+| **M4 Pro 16″** (48 GB, 3456×2234@120Hz) | `j1219-085146-995e` | `84.5` → **`0.0 MiB`** | `190.1` → **`46.6 MiB`** (**4.1×**) | `143.1` → **`46.9 MiB`** (`1.2→0.4%` CPU) | `106.1` → **`38.8 MiB`** | `106.2` → **`32.9 MiB`** | `6.81` → **`5.65 s`** | `24.96` → **`1.60 ms`** (**15.6×**) |
+| **M4 Max 16″** (36 GB, 3456×2234@120Hz) | `j1219-092642-3e21` | `86.7` → **`0.0 MiB`** | `191.9` → **`47.8 MiB`** (**4.0×**, CPU `1.8→0.4%`) | `145.0` → **`48.2 MiB`** | `107.0` → **`40.2 MiB`** | `107.0` → **`34.2 MiB`** | `6.61` → **`5.65 s`** | `24.71` → **`1.58 ms`** (**15.6×**) |
 | **M2 Pro 16″ (5 tiled windows + `ambient.so`)** | Live local (`aarch64`) | `65.5` → **`11.4 MiB`** | `103.6` (`8.9%` CPU) → **`17.5 MiB`** (**`0.0%` CPU**) | `112.2` (`7.9%` CPU) → **`10.9 MiB`** (**`0.0%` CPU**) | `78.5` (`8.5%` CPU) → **`10.9 MiB`** (**`0.0%` CPU**) | `78.6` → **`11.0 MiB`** | — *(occluded)* | `48.19` → **`9.88 ms`** (**4.9×**) |
-| **MBP 2015** (Iris 6100, 8 GB, 2560×1600@59Hz) | Live local (`x86_64`) | `68.9` → **`0.0 MiB`** | `173.1` (`11.1%` CPU / `63%` GPU) → **`24.5 MiB`** (**`3.0%` / `31%`**) | `124.5` (`10.4%` / `64%`) → **`25.3 MiB`** (**`3.7%` / `30%`**) | `88.9` (`9.5%` / `33%`) → **`21.3 MiB`** (**`2.8%` / `25%`**) | `88.9` → **`14.5 MiB`** | `7.07` → **`5.68 s`** | `79.29` → **`5.81 ms`** (**13.6×**) |
-| **Mac mini 2012** (HD 4000, 1.8 GiB, 1080p@60Hz) | Live local (`x86_64`) | `0.9` → **`0.0 MiB`** | `171.2` (`26.1%` CPU / `84%` GPU) → **`12.1 MiB`** (**`2.0%` / `15%`**) | `82.6` (`13.1%` CPU) → **`12.2 MiB`** (**`2.9%` CPU**) | `47.5` (`9.1%` CPU) → **`11.6 MiB`** (**`2.6%` CPU**) | `47.5` → **`9.2 MiB`** | `7.03` → **`5.83 s`** | `104.08` → **`9.49 ms`** (**11.0×**) |
+| **MBP 2015** (Iris 6100, 8 GB, 2560×1600@59Hz) | Live local (`x86_64`) | `68.9` → **`0.0 MiB`** | `173.1` (`11.1%` / `63%` GPU) → **`24.5 MiB`** (**`3.0%` / `31%`**) | `124.5` (`10.4%` / `64%`) → **`25.3 MiB`** (**`3.7%` / `30%`**) | `88.9` (`9.5%` / `33%`) → **`21.3 MiB`** (**`2.8%` / `25%`**) | `88.9` → **`14.5 MiB`** | `7.07` → **`5.68 s`** | `79.29` → **`5.81 ms`** (**13.6×**) |
+| **Mac mini 2012** (HD 4000, 1.8 GiB, 1080p@60Hz) | Live local (`x86_64`) | `0.9` → **`0.0 MiB`** | `171.2` (`26.1%` / `84%` GPU) → **`12.1 MiB`** (**`2.0%` / `15%`**) | `82.6` (`13.1%` CPU) → **`12.2 MiB`** (**`2.9%` CPU**) | `47.5` (`9.1%` CPU) → **`11.6 MiB`** (**`2.6%` CPU**) | `47.5` → **`9.2 MiB`** | `7.03` → **`5.83 s`** | `104.08` → **`9.49 ms`** (**11.0×**) |
 | **NODE** (Ryzen 9 5900X, 32 GB, CPU-only) | Local `wait4` (`x86_64`) | — *(no GPU run)* | `owe-render`: 11 libs (`libmpv`+`libEGL`+`libav*`) vs `vdirect`: 0 EGL/mpv | — | — | — | — | `42.10` → **`4.08 ms`** (**10.3×**) |
 
-Additional `v0.8.1` native `aarch64` Mac Lab builds (`0` warnings, `0` `.py`, `0` `libpython`, 98/98 C11 web self-tests): **M2 13″** (`j1219-064303-bb94`, `1.22 ms`), **M2 Max** (`j1219-063948-2cb3`, `1.34 ms`), **M4 Pro** (`j1219-063955-b074`, `1.24 ms`).
-*Honest trade-off:* Stock `/usr/bin/owe status` (resident C daemon socket) replies in `0.30–1.52 ms` vs Ambient's stateless Bash shim `8.8–32.9 ms` — the explicit trade-off for **0.0 MiB idle RAM** on static wallpapers. Peak selector RSS drops from **18–24 MiB** (Python) to **3.1–5.2 MiB** (C++17), with **10×–53×** latency speedup across `--preview-list`, `--list-themes`, and `--energy-saver-get`.
+*Honest trade-off:* Stock `/usr/bin/owe status` (resident C daemon socket) replies in `0.16–1.52 ms` vs Ambient's stateless Bash shim `7.5–32.9 ms` — the explicit trade-off for **0.0 MiB idle RAM** on static wallpapers. Peak selector RSS drops from **19.1–24.0 MiB** (Python) to **3.1–5.2 MiB** (C++17), with **10×–58×** latency speedup across `--preview-list`, `--list-themes`, and `--energy-saver-get` (down to **`0.37 ms`** on M3 Air).
+
+### Reversed boot-intro shutdown/reboot outro (opt-in)
+
+Turn on a smooth reversed playback of the current wallpaper's theme intro when rebooting or shutting down (closes windows first, plays the reversed intro at configurable speed—default `1.5×`, pre-cached in `~/.cache/omarchy-ambient/outros` with a 150 MiB LRU cap so shutdown itself never blocks—and hands off straight into Omarchy's `ShutdownCover` → Plymouth with zero black flash):
+
+```sh
+omarchy-ambient outro on          # enable at 1.5x (reversible ~/.local/bin/omarchy-system shim)
+omarchy-ambient outro preview     # watch the exact choreography live without rebooting
+omarchy-ambient outro speed 2.0   # adjust playback speed (0.5..4.0)
+omarchy-ambient outro off         # disable and remove the shim
+```
 
 ![omarchy-ambient v0.8.0 Performance Breakthrough](docs/benchmarks/v080-evolution-deck.png)
 
