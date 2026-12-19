@@ -4847,9 +4847,10 @@ static void path_inputs(App* app, OmVdPathIn* in) {
     int h = f ? f->height : app->vid_h;
     bool full = range == AVCOL_RANGE_JPEG;
     bool bt2020 = cs == AVCOL_SPC_BT2020_NCL || cs == AVCOL_SPC_BT2020_CL;
-    in->nv12_ext = app->nv12_ext;
+    bool bg_layer = app->layer <= ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+    in->nv12_ext = app->nv12_ext && bg_layer;
     in->compositor_nv12 =
-        app->dmabuf && (fmt_advertised(app, DRMF_NV12) || (app->nv12_ext && app->yuv_create_immed));
+        app->dmabuf && (fmt_advertised(app, DRMF_NV12) || (in->nv12_ext && app->yuv_create_immed));
     in->hdr_out = app->hdr_output;
     in->hdr_yuv_cm = app->hdr_yuv_cm;
     in->pq = app->pq;

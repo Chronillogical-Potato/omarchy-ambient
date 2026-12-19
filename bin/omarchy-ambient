@@ -3802,7 +3802,7 @@ outro_cache_key() {
   local intro=$1 speed=$2 real stat_sig sum
   real=$(realpath "$intro" 2>/dev/null || echo "$intro")
   stat_sig=$(stat -c '%s:%Y' "$real" 2>/dev/null || echo "0:0")
-  sum=$(printf '%s|%s|%s' "$real" "$stat_sig" "$speed" | sha256sum | awk '{print substr($1,1,16)}')
+  sum=$(printf 'v2|%s|%s|%s' "$real" "$stat_sig" "$speed" | sha256sum | awk '{print substr($1,1,16)}')
   printf '%s-%sx' "$sum" "${speed//./_}"
 }
 
@@ -3838,9 +3838,24 @@ outro_prepare_sync() {
     [[ -s $out ]] && exit 0
     tmp=$(mktemp "$OUTRO_CACHE_DIR/.${key}.XXXXXX.mp4") || exit 1
     trap 'rm -f "$tmp"' EXIT
+    # Preserve every frame cleanly by scaling the output frame rate with speed
+    # (capped at 60 fps), instead of dropping frames at the input 24 fps CFR.
+    local src_fps out_fps
+    src_fps=$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of default=nw=1:nk=1 "$intro" 2>/dev/null || echo "24/1")
+    out_fps=$(awk -v r="$src_fps" -v s="$speed" 'BEGIN {
+      n = split(r, a, "/");
+      fps = (n == 2 && a[2] + 0 > 0) ? (a[1] / a[2]) : (a[1] + 0);
+      if (fps <= 0) fps = 24;
+      of = fps * s;
+      if (of > 60) of = 60;
+      if (of < 12) of = 12;
+      printf "%.3f", of;
+    }')
     ffmpeg -nostdin -y -v error -i "$intro" \
-      -vf "reverse,setpts=PTS/${speed}" -an \
-      -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -movflags +faststart \
+      -vf "reverse,setpts=PTS/${speed}" -r "$out_fps" -an \
+      -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p \
+      -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+      -movflags +faststart \
       "$tmp" || exit 1
     mv -f "$tmp" "$out"
     trap - EXIT
@@ -3883,6 +3898,12 @@ outro_play_clip() {
   rm -f "$outro_sock"
   dur_ms=$(outro_duration_ms "$clip")
   local args=(--namespace omarchy-ambient-video --layer "$layer" --once --keep-open --mute --socket "$outro_sock")
+  # ambient.so only rebinds raw NV12 dmabufs on background/bottom layers;
+  # top/overlay layers must render through EGL (XRGB8888) so Hyprland applies
+  # full color conversion and HDR CM instead of sampling NV12 as GL_RED.
+  if [[ $layer == top || $layer == overlay ]]; then
+    args+=(--backend egl)
+  fi
   [[ -n $target && -f $target ]] && args+=(--from-still "$target" --fade-ms 180)
   "$vbin" "${args[@]}" "$clip" </dev/null >/dev/null 2>&1 &
   vpid=$!
@@ -4026,7 +4047,10 @@ outro_cmd() {
       echo "speed=${1}x"
       if outro_is_enabled && target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) &&
          [[ -f $target ]] && ! is_video_path "$target" && intro=$(find_theme_intro "$target"); then
-        outro_prepare_bg "$intro"
+        echo "preparing reversed outro for $(basename "$intro") (${1}x)..." >&2
+        if clip=$(outro_prepare_sync "$intro" "$1"); then
+          echo "cached=$clip"
+        fi
       fi
       ;;
     prepare)
@@ -4047,6 +4071,9 @@ outro_cmd() {
         echo "Preparing reversed outro for $(basename "$intro") at ${speed}x..." >&2
         clip=$(outro_prepare_sync "$intro" "$speed") || fail "Failed to generate reversed outro (ffmpeg required)"
       fi
+      local dur_s
+      dur_s=$(awk -v ms="$(outro_duration_ms "$clip")" 'BEGIN { printf "%.2f", ms / 1000 }')
+      echo "preview=$(basename "$intro") speed=${speed}x duration=${dur_s}s" >&2
       outro_play_clip "$clip" "$target" top 1 1
       ;;
     status)
