@@ -721,4 +721,41 @@ assert "user-owned ~/.local/bin/omarchy-system is preserved on outro on" grep -q
 assert "user-owned ~/.local/bin/omarchy-system is preserved on outro off" test -f "$outro_shim"
 rm -f "$outro_shim"
 
+# Theme switch with video intro (`owe intro-prepare` -> `ln -nsf` -> `_on-bg-change`
+# -> `owe intro --start first-frame --refresh`):
+# 1) `_on-bg-change` must yield to BackgroundSwitch.qml when `owe intro-prepare`
+#    armed the intro, so it never races or launches a duplicate vdirect.
+# 2) `owe intro --start first-frame --refresh` must launch vdirect directly on
+#    Frame 1 WITHOUT `--from-still`, and must never re-invoke `on_background_change`
+#    to clobber itself.
+# 3) Direct `set-background` on a still with an intro must also omit `--from-still`
+#    and pass `--socket` so Frame 1 is ready before the underlying still swaps.
+"$AMBIENT" owe-takeover on
+rm -f "$XDG_RUNTIME_DIR/omarchy-ambient/intro-claimed" "$XDG_RUNTIME_DIR/omarchy-ambient/intro-shell-owned" "$XDG_RUNTIME_DIR/omarchy-ambient/bg-link-sig"
+: >"$runs"
+"$shim" intro-prepare "$login_theme/intros/dawn.mp4"
+assert "owe intro-prepare records intro-shell-owned marker" grep -qxF "dawn.mp4" "$XDG_RUNTIME_DIR/omarchy-ambient/intro-shell-owned"
+ln -sfn "$login_theme/dawn.png" "$link"
+touch "$link"
+"$AMBIENT" _on-bg-change
+assert "_on-bg-change yields when intro-prepare owns the theme switch" bash -c "! grep -q -- '--unit=omarchy-ambient-intro' '$runs'"
+"$shim" intro --start first-frame --refresh "$login_theme/intros/dawn.mp4"
+assert "theme-switch intro launches transient omarchy-ambient-intro unit" grep -q -- '--unit=omarchy-ambient-intro' "$runs"
+assert "theme-switch intro starts directly on video without --from-still" bash -c "! grep -q -- '--from-still' '$runs'"
+assert "theme-switch intro passes --socket for Frame-1 readiness wait" grep -q -- '--socket' "$runs"
+assert "theme-switch intro launches vdirect only once (no duplicate _on-bg-change)" \
+  bash -c "[[ \$(grep -c -- '--unit=omarchy-ambient-intro' '$runs') -eq 1 ]]"
+# Direct set-background for an intro+still omits --from-still and passes --socket
+: >"$runs"
+rm -f "$XDG_RUNTIME_DIR/omarchy-ambient/intro-claimed" "$XDG_RUNTIME_DIR/omarchy-ambient/intro-shell-owned"
+"$AMBIENT" set-background "$login_theme/dawn.png"
+assert "set-background theme intro omits --from-still" bash -c "! grep -q -- '--from-still' '$runs'"
+assert "set-background theme intro passes --socket" grep -q -- '--socket' "$runs"
+# Direct set-background for an intro+loop also leaves OMARCHY_AMBIENT_FROM_STILL empty
+: >"$runs"
+rm -f "$XDG_RUNTIME_DIR/omarchy-ambient/intro-claimed" "$XDG_RUNTIME_DIR/omarchy-ambient/intro-shell-owned"
+OMARCHY_AMBIENT_VDIRECT_BIN=$scratch/stubs/vdirect-engine "$AMBIENT" set-background "$login_theme/tide.png"
+assert "set-background intro+loop leaves OMARCHY_AMBIENT_FROM_STILL empty" grep -q -- '-E OMARCHY_AMBIENT_FROM_STILL= ' "$runs"
+"$AMBIENT" owe-takeover off
+
 finish_tests

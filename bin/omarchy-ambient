@@ -113,6 +113,9 @@ INTRO_PID_FILE=$RUN_DIR/intro.pid
 # if omarchy-shell's async switchBackground calls `owe intro` for the same clip
 # milliseconds later, owe_intro_cmd skips the duplicate instead of killing the loop.
 INTRO_CLAIMED_FILE=$RUN_DIR/intro-claimed
+# Intro video omarchy-theme-set just prepared (`owe intro-prepare`): tells
+# omarchy-ambient-bg.service not to race BackgroundSwitch.qml's `owe intro`.
+INTRO_SHELL_OWNED_FILE=$RUN_DIR/intro-shell-owned
 INTRO_UNIT=omarchy-ambient-intro
 # The compositor session Omarchy's omarchy-theme-bg-boot-intro last answered
 # for. While Ambient replaces OWE it is written here (session_intro_consume),
@@ -816,6 +819,63 @@ intro_already_claimed() {
   fi
   ((now - mtime > 5)) && rm -f "$INTRO_CLAIMED_FILE"
   return 1
+}
+
+# Non-consuming check for on_background_change: true when BackgroundSwitch.qml
+# (via `owe intro-prepare` / `themeIntroBusy`) or `owe_intro_cmd` already owns
+# this intro switch, so omarchy-ambient-bg.service must not race or restart it.
+intro_owned_by_shell() {
+  local intro=$1 name real claimed= mtime now
+  [[ -n $intro ]] || return 1
+  printf -v now '%(%s)T' -1
+  if [[ -f $INTRO_SHELL_OWNED_FILE ]]; then
+    read -r claimed 2>/dev/null <"$INTRO_SHELL_OWNED_FILE"
+    mtime=$(stat -c %Y "$INTRO_SHELL_OWNED_FILE" 2>/dev/null || echo 0)
+    name=$(basename "$intro")
+    if [[ $claimed == "$name" ]] && ((now - mtime <= 5)); then
+      return 0
+    fi
+    ((now - mtime > 5)) && rm -f "$INTRO_SHELL_OWNED_FILE"
+  fi
+  if [[ -f $INTRO_CLAIMED_FILE ]]; then
+    read -r claimed 2>/dev/null <"$INTRO_CLAIMED_FILE"
+    mtime=$(stat -c %Y "$INTRO_CLAIMED_FILE" 2>/dev/null || echo 0)
+    real=$(realpath "$intro" 2>/dev/null || echo "$intro")
+    if [[ $claimed == "$real" ]] && ((now - mtime <= 5)); then
+      return 0
+    fi
+  fi
+  if command -v omarchy-shell >/dev/null 2>&1 &&
+    [[ $(timeout 0.5 omarchy-shell shell themeIntroBusy 2>/dev/null || true) == pending ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# Wait until vdirect reports its first frame committed on VIDEO_SOCK, plus one
+# compositor vblank so covers/old layers never drop before Frame 1 is scanned out.
+wait_vdirect_first_frame() {
+  local _t _rs
+  for _t in $(seq 1 40); do
+    if [[ -S $VIDEO_SOCK ]]; then
+      _rs=$(video_ipc '{"cmd":"status"}' 2>/dev/null || true)
+      if [[ $_rs == *'"ready":true'* ]]; then
+        sleep 0.03
+        return 0
+      fi
+    fi
+    sleep 0.025
+  done
+  return 1
+}
+
+record_bg_link_sig() {
+  local cur=$STATE_DIR/current/background target sig
+  [[ -e $cur ]] || return 0
+  target=$(realpath "$cur" 2>/dev/null) || return 0
+  sig="$target|$(stat -c '%i:%y' "$cur" 2>/dev/null || echo 0)"
+  ensure_dir "$RUN_DIR"
+  printf '%s\n' "$sig" >"$BG_LINK_SIG"
 }
 
 # The background link now is the one a load in place set, at most 10 s ago.
@@ -2214,7 +2274,11 @@ stop_active_intro() {
 # the first program the supervisor launches (vdirect: gapless into choice).
 start_unit() {
   local id=$1 choice=$2 from_still=${3:-} intro=${4:-} rc=0
-  [[ -n $from_still ]] || from_still=$(capture_outgoing_still 2>/dev/null || true)
+  # Never hold a static --from-still ahead of a theme intro: intros start
+  # directly on Frame 1 so the incoming still never flashes first.
+  if [[ -z $from_still && -z $intro ]]; then
+    from_still=$(capture_outgoing_still 2>/dev/null || true)
+  fi
   # A supervisor that stopped owed for its session leaves it stopped for this one.
   if systemctl --user -q is-active "$UNIT" 2>/dev/null; then
     ensure_dir "$RUN_DIR"
@@ -2313,29 +2377,38 @@ set_background_media() {
     return 0
   fi
   prev=$(capture_outgoing_still 2>/dev/null || true)
+  if [[ -n $prev ]]; then
+    local prev_real
+    prev_real=$(realpath "$prev" 2>/dev/null || echo "$prev")
+    [[ $prev_real == "$target" ]] && prev=""
+  fi
 
   if [[ -n $intro && -x $vbin ]]; then
     load_hyprland_plugin >/dev/null 2>&1 || true
     # Intro and loop in vdirect: one process plays the intro and then the
-    # loop under its last frame (gapless, no still between them). Nothing
-    # here waits for the intro, so omarchy-ambient-bg.service returns at once.
+    # loop under its last frame (gapless, no still between them). Wait for
+    # Frame 1 before updating the underlying still so it never flashes first.
     if $want_loop && [[ $vbin != "$mpv_bin" ]]; then
       hotswap_expect "$target"
       claim_intro "$intro"
-      theme_bg_set "$target" >/dev/null 2>&1 || true
+      outro_prepare_bg "$intro"
       save_background video "$loop"
-      start_unit video "$loop" "$prev" "$intro"
+      rm -f "$VIDEO_SOCK"
+      start_unit video "$loop" "" "$intro"
+      wait_vdirect_first_frame || true
+      theme_bg_set "$target" >/dev/null 2>&1 || true
       return 0
     fi
-    # One-shot intro clip fading from outgoing frame into the new still (0 MiB after EOF).
+    # One-shot intro clip starting directly on Frame 1 and fading into the new
+    # still at EOF (0 MiB after EOF). Never pass --from-still here.
     $want_loop || clear_background
     local intro_args=(--once --mute)
     if ! $want_loop; then
       intro_args+=(--to-still "$target" --to-fade-ms 750)
     fi
-    intro_args+=(--layer bottom --namespace omarchy-ambient-video)
-    [[ -n $prev && -r $prev ]] && intro_args+=(--from-still "$prev" --fade-ms 250)
+    intro_args+=(--layer bottom --namespace omarchy-ambient-video --socket "$VIDEO_SOCK")
     ensure_dir "$RUN_DIR"
+    rm -f "$VIDEO_SOCK"
     # An intro that ends on its still runs in a transient unit of its own:
     # nothing waits for it, and it outlives a oneshot caller such as
     # omarchy-ambient-bg.service (whose leftover processes systemd kills).
@@ -2346,7 +2419,7 @@ set_background_media() {
       printf 'unit\n' >"$INTRO_PID_FILE"
       claim_intro "$intro"
       outro_prepare_bg "$intro"
-      sleep 0.15
+      wait_vdirect_first_frame || true
       systemctl --user stop "$UNIT" 2>/dev/null || true
       theme_bg_set "$target" >/dev/null 2>&1 || true
       return 0
@@ -2356,7 +2429,8 @@ set_background_media() {
     "$vbin" "${intro_args[@]}" "$intro" </dev/null >/dev/null 2>&1 &
     local intro_pid=$!
     printf '%s\n' "$intro_pid" >"$INTRO_PID_FILE"
-    sleep 0.15
+    claim_intro "$intro"
+    wait_vdirect_first_frame || true
     systemctl --user stop "$UNIT" 2>/dev/null || true
     theme_bg_set "$target" >/dev/null 2>&1 || true
     wait "$intro_pid" 2>/dev/null || true
@@ -2736,7 +2810,7 @@ owe_restore() {
   stop_active_intro
   owe_shim_remove
   outro_shim_remove
-  rm -f "$OWE_REPLACING" "$BG_EXPECT_FILE" "$HOTSWAP_EXPECT_FILE" "$BG_LINK_SIG"
+  rm -f "$OWE_REPLACING" "$BG_EXPECT_FILE" "$HOTSWAP_EXPECT_FILE" "$BG_LINK_SIG" "$INTRO_SHELL_OWNED_FILE"
   if [[ -e $BG_WATCH_PATH || -e $BG_WATCH_SERVICE || -e $BG_RESTORE_SERVICE ]]; then
     systemctl --user disable --now "${BG_WATCH_PATH##*/}" >/dev/null 2>&1
     systemctl --user stop "${BG_WATCH_SERVICE##*/}" >/dev/null 2>&1
@@ -2885,7 +2959,7 @@ playing() {
 }
 
 handle_background_link() {
-  local target=$1 loop
+  local target=$1 loop intro
   if background_expected "$target"; then
     return 0
   fi
@@ -2893,9 +2967,13 @@ handle_background_link() {
     playing "$target" && return 0
   else
     loop=$(find_theme_loop "$target")
+    intro=$(find_theme_intro "$target" 2>/dev/null || true)
+    if [[ -n $intro ]] && intro_owned_by_shell "$intro"; then
+      return 0
+    fi
     if [[ -n $loop ]]; then
       playing "$loop" && return 0
-    elif [[ -z $(find_theme_intro "$target") ]]; then
+    elif [[ -z $intro ]]; then
       # A plain still belongs to the shell: end any live Ambient scene/video or
       # in-flight intro so a theme switch to a still always replaces the background.
       stop_active_intro
@@ -3557,39 +3635,70 @@ owe_intro_cmd() {
     esac
   done
   [[ -n $video && -r $video ]] || { echo "Usage: owe intro [--start still|first-frame] [--refresh] [--hold] [--print-shown] <video>" >&2; return 1; }
+  rm -f "$INTRO_SHELL_OWNED_FILE"
   if ! $hold && intro_already_claimed "$video"; then
+    if [[ -S $VIDEO_SOCK || -f $INTRO_PID_FILE ]]; then
+      wait_vdirect_first_frame || true
+    fi
     $print_shown && echo shown
     return 0
   fi
-  local vbin target vd_path
+  local vbin target vd_path mpv_bin
   vbin=$(video_play_bin 2>/dev/null) || { echo "No video engine installed" >&2; return 2; }
+  mpv_bin=$(video_bin 2>/dev/null || true)
   vd_path=$(vdirect_path_env)
   [[ -n $vd_path ]] && export OMARCHY_AMBIENT_VDIRECT_PATH=$vd_path
   target=$(readlink -f "$STATE_DIR/current/background" 2>/dev/null || true)
   if [[ $start_mode == first-frame ]]; then
-    # Boot/login intro (`omarchy-theme-bg-boot-intro`):
-    # 1) Never clobber an already-running saved live background (GL/SVG/TTFX/Web).
-    if systemctl --user -q is-active "$UNIT" 2>/dev/null; then
+    local is_boot=false cur_sid=
+    if ! $refresh; then
+      cur_sid=$(session_id 2>/dev/null || true)
+      if [[ -z $cur_sid || ! -f $LOGIN_INTRO_MARKER || $(<"$LOGIN_INTRO_MARKER") != "$cur_sid" ]]; then
+        is_boot=true
+      fi
+    fi
+    # 1) On boot/login (`omarchy-theme-bg-boot-intro`), never clobber an
+    #    already-running saved live background (GL/SVG/TTFX/Web).
+    if $is_boot && systemctl --user -q is-active "$UNIT" 2>/dev/null; then
       $print_shown && echo shown
       return 0
     fi
     load_hyprland_plugin >/dev/null 2>&1 || true
     stop_active_intro
     mkdir -p "$RUN_DIR"
+    record_bg_link_sig
     write_session_marker "$LOGIN_INTRO_MARKER" || true
     claim_intro "$video"
     outro_prepare_bg "$video"
-    # 2) If the saved background is this still's theme loop, launch gapless
-    #    intro -> loop in one vdirect unit right as startup-cover lifts.
-    local saved_id= saved_choice= loop=
+    # 2) Launch gapless intro -> loop when the target still also has a theme
+    #    loop (on boot only if that loop was saved; on theme/bg switch whenever
+    #    animations and battery allow).
+    local saved_id= saved_choice= loop= want_loop=false launched_loop=false bat_mode
     saved_id=$(background_selected) || saved_id=
     [[ -z $saved_id ]] || saved_choice=$(background_choice)
     if [[ -n $target && -f $target ]]; then
       loop=$(find_theme_loop "$target" || true)
     fi
+    if [[ -n $loop && $vbin != "$mpv_bin" ]]; then
+      if $is_boot; then
+        [[ $saved_id == video && $saved_choice == "$loop" ]] && want_loop=true
+      else
+        if energy_saver_off; then
+          bat_mode=full
+        else
+          bat_mode=$(battery_choice 2>/dev/null || echo 20fps)
+        fi
+        if [[ ${OMARCHY_AMBIENT_NO_LOOP:-0} != 1 ]] && hypr_animations_enabled &&
+          { ! on_battery || [[ $bat_mode == full || $bat_mode == 20fps ]]; }; then
+          want_loop=true
+        fi
+      fi
+    fi
     rm -f "$VIDEO_SOCK"
-    if [[ $saved_id == video && -n $loop && $saved_choice == "$loop" && $vbin != "$(video_bin 2>/dev/null)" ]]; then
+    if $want_loop; then
+      $is_boot || save_background video "$loop"
       start_unit video "$loop" "" "$video"
+      launched_loop=true
     else
       local args=(--namespace omarchy-ambient-video --layer bottom --once --mute --socket "$VIDEO_SOCK")
       [[ -n $target && -f $target ]] && args+=(--to-still "$target" --to-fade-ms 750)
@@ -3604,16 +3713,14 @@ owe_intro_cmd() {
         printf '%s\n' "$!" >"$INTRO_PID_FILE"
       fi
     fi
-    local _t _rs
-    for _t in $(seq 1 30); do
-      if [[ -S $VIDEO_SOCK ]]; then
-        _rs=$(video_ipc '{"cmd":"status"}' 2>/dev/null || true)
-        [[ $_rs == *'"ready":true'* ]] && break
-      fi
-      sleep 0.05
-    done
+    wait_vdirect_first_frame || true
+    # On a theme/background switch to an intro+still, tear down any prior live
+    # unit only after Frame 1 of the intro is already scanned out on screen.
+    if ! $is_boot && ! $launched_loop; then
+      clear_background
+      systemctl --user stop "$UNIT" 2>/dev/null || true
+    fi
     $print_shown && echo shown
-    $refresh && on_background_change >/dev/null 2>&1 || true
     return 0
   fi
   load_hyprland_plugin >/dev/null 2>&1 || true
@@ -3699,7 +3806,10 @@ owe_compat_dispatch() {
       fi
       ;;
     intro-prepare)
-      [[ -n ${1:-} && -r ${1:-} ]] || return 0
+      if [[ -n ${1:-} && -r ${1:-} ]]; then
+        ensure_dir "$RUN_DIR"
+        printf '%s\n' "$(basename "$1")" >"$INTRO_SHELL_OWNED_FILE"
+      fi
       return 0
       ;;
     warm) return 0 ;;
