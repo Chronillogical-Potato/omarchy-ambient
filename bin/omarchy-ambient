@@ -133,6 +133,12 @@ OWE_TAKEOVER_MARKER=$STATE_DIR/ambient-replaced-owe
 OWE_DROPIN=$SYSTEMD_USER_DIR/$OWE_SERVICE.d/50-omarchy-ambient.conf
 BG_WATCH_PATH=$SYSTEMD_USER_DIR/omarchy-ambient-bg.path
 BG_WATCH_SERVICE=$SYSTEMD_USER_DIR/omarchy-ambient-bg.service
+# Opt-in reverse-intro shutdown/reboot outro (`omarchy-ambient outro on`).
+OUTRO_CONF=$CONFIG_DIR/outro.conf
+OUTRO_CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient/outros
+OUTRO_SHIM=${OMARCHY_AMBIENT_OUTRO_SHIM_PATH:-$HOME/.local/bin/omarchy-system}
+OUTRO_SHIM_TAG="# omarchy-ambient-outro-shim"
+OUTRO_CACHE_MAX_BYTES=157286400
 BG_RESTORE_SERVICE=$SYSTEMD_USER_DIR/omarchy-ambient-restore.service
 # The background link Ambient is about to write itself (under a theme loop or
 # intro), so _on-bg-change lets that one write go by. Read once, then gone.
@@ -2339,6 +2345,7 @@ set_background_media() {
       "$vbin" "${intro_args[@]}" "$intro" >/dev/null 2>&1; then
       printf 'unit\n' >"$INTRO_PID_FILE"
       claim_intro "$intro"
+      outro_prepare_bg "$intro"
       sleep 0.15
       systemctl --user stop "$UNIT" 2>/dev/null || true
       theme_bg_set "$target" >/dev/null 2>&1 || true
@@ -2728,6 +2735,7 @@ owe_restore() {
   # An intro still playing (its own unit, or a child) would draw over owed.
   stop_active_intro
   owe_shim_remove
+  outro_shim_remove
   rm -f "$OWE_REPLACING" "$BG_EXPECT_FILE" "$HOTSWAP_EXPECT_FILE" "$BG_LINK_SIG"
   if [[ -e $BG_WATCH_PATH || -e $BG_WATCH_SERVICE || -e $BG_RESTORE_SERVICE ]]; then
     systemctl --user disable --now "${BG_WATCH_PATH##*/}" >/dev/null 2>&1
@@ -3570,6 +3578,7 @@ owe_intro_cmd() {
     mkdir -p "$RUN_DIR"
     write_session_marker "$LOGIN_INTRO_MARKER" || true
     claim_intro "$video"
+    outro_prepare_bg "$video"
     # 2) If the saved background is this still's theme loop, launch gapless
     #    intro -> loop in one vdirect unit right as startup-cover lifts.
     local saved_id= saved_choice= loop=
@@ -3731,7 +3740,335 @@ EOF
   esac
 }
 
-usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
+# --------------------------------------------------------- Shutdown/Reboot Outro
+# Opt-in reverse playback of the current background's theme intro at reboot or
+# shutdown (`omarchy-ambient outro on`), cached in ~/.cache/omarchy-ambient/outros
+# so shutdown itself has zero re-encode delay.
+
+outro_is_enabled() {
+  conf_has_line enabled=yes "$OUTRO_CONF"
+}
+
+outro_speed() {
+  local s
+  s=$(sed -n 's/^[[:space:]]*speed[[:space:]]*=[[:space:]]*\([0-9][0-9]*\(\.[0-9][0-9]*\)\?\).*$/\1/p' "$OUTRO_CONF" 2>/dev/null | tail -n1)
+  [[ -n $s ]] && echo "$s" || echo 1.5
+}
+
+outro_validate_speed() {
+  local s=$1
+  [[ $s =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+  awk -v v="$s" 'BEGIN { exit !(v >= 0.5 && v <= 4.0) }'
+}
+
+outro_write_conf() {
+  local enabled=$1 speed=$2 temp
+  ensure_dir "$CONFIG_DIR"
+  temp=$(mktemp "$OUTRO_CONF.XXXXXX")
+  printf 'enabled=%s\nspeed=%s\n' "$enabled" "$speed" >"$temp"
+  mv -f "$temp" "$OUTRO_CONF"
+}
+
+outro_shim_install() {
+  if [[ -e $OUTRO_SHIM ]] && ! grep -qF "$OUTRO_SHIM_TAG" "$OUTRO_SHIM" 2>/dev/null; then
+    return 0
+  fi
+  mkdir -p "${OUTRO_SHIM%/*}"
+  local tmp
+  tmp=$(mktemp "${OUTRO_SHIM}.XXXXXX") || return 0
+  cat >"$tmp" <<EOF
+#!/bin/bash
+$OUTRO_SHIM_TAG
+if (( \$# == 1 )) && [[ \$1 == reboot || \$1 == shutdown || \$1 == firmware ]] &&
+   [[ -x "$self" && -f "$OUTRO_CONF" ]] && grep -qxF 'enabled=yes' "$OUTRO_CONF" 2>/dev/null; then
+  exec systemd-run --user --collect --quiet --property=Type=exec --property=RuntimeMaxSec=45s \\
+    --setenv=PATH --setenv=WAYLAND_DISPLAY --setenv=HYPRLAND_INSTANCE_SIGNATURE --setenv=OMARCHY_PATH \\
+    "$self" _outro-exit "\$1"
+fi
+[[ -x /usr/share/omarchy/bin/omarchy-system ]] && exec /usr/share/omarchy/bin/omarchy-system "\$@"
+exit 127
+EOF
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$OUTRO_SHIM"
+}
+
+outro_shim_remove() {
+  if [[ -f $OUTRO_SHIM ]] && grep -qF "$OUTRO_SHIM_TAG" "$OUTRO_SHIM" 2>/dev/null; then
+    rm -f "$OUTRO_SHIM"
+  fi
+}
+
+outro_cache_key() {
+  local intro=$1 speed=$2 real stat_sig sum
+  real=$(realpath "$intro" 2>/dev/null || echo "$intro")
+  stat_sig=$(stat -c '%s:%Y' "$real" 2>/dev/null || echo "0:0")
+  sum=$(printf '%s|%s|%s' "$real" "$stat_sig" "$speed" | sha256sum | awk '{print substr($1,1,16)}')
+  printf '%s-%sx' "$sum" "${speed//./_}"
+}
+
+outro_cache_path() {
+  local key
+  key=$(outro_cache_key "$1" "$2")
+  printf '%s/%s.mp4' "$OUTRO_CACHE_DIR" "$key"
+}
+
+outro_cache_prune() {
+  [[ -d $OUTRO_CACHE_DIR ]] || return 0
+  local total=0 sz path
+  while IFS=$'\t' read -r _ sz path; do
+    [[ -n $path && -f $path ]] || continue
+    total=$((total + sz))
+    if (( total > OUTRO_CACHE_MAX_BYTES )); then
+      rm -f "$path"
+    fi
+  done < <(find "$OUTRO_CACHE_DIR" -maxdepth 1 -type f -name '*.mp4' -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -rn)
+}
+
+outro_prepare_sync() {
+  local intro=$1 speed=${2:-$(outro_speed)} out key lock tmp
+  [[ -r $intro ]] || return 1
+  command -v ffmpeg >/dev/null 2>&1 || return 1
+  out=$(outro_cache_path "$intro" "$speed")
+  [[ -s $out ]] && { printf '%s\n' "$out"; return 0; }
+  mkdir -p "$OUTRO_CACHE_DIR" "$RUN_DIR"
+  key=$(outro_cache_key "$intro" "$speed")
+  lock=$RUN_DIR/outro-prep-$key.lock
+  (
+    flock -w 30 9 || exit 1
+    [[ -s $out ]] && exit 0
+    tmp=$(mktemp "$OUTRO_CACHE_DIR/.${key}.XXXXXX.mp4") || exit 1
+    trap 'rm -f "$tmp"' EXIT
+    ffmpeg -nostdin -y -v error -i "$intro" \
+      -vf "reverse,setpts=PTS/${speed}" -an \
+      -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -movflags +faststart \
+      "$tmp" || exit 1
+    mv -f "$tmp" "$out"
+    trap - EXIT
+    outro_cache_prune
+  ) 9>"$lock" || return 1
+  printf '%s\n' "$out"
+}
+
+outro_prepare_bg() {
+  local intro=$1 speed
+  outro_is_enabled || return 0
+  [[ -r $intro ]] || return 0
+  command -v ffmpeg >/dev/null 2>&1 || return 0
+  speed=$(outro_speed)
+  [[ -s $(outro_cache_path "$intro" "$speed") ]] && return 0
+  (
+    command -v ionice >/dev/null 2>&1 && ionice -c 3 -p $$ >/dev/null 2>&1 || true
+    command -v renice >/dev/null 2>&1 && renice -n 19 -p $$ >/dev/null 2>&1 || true
+    outro_prepare_sync "$intro" "$speed" >/dev/null 2>&1
+  ) </dev/null >/dev/null 2>&1 &
+}
+
+outro_duration_ms() {
+  local clip=$1 dur
+  dur=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$clip" 2>/dev/null || true)
+  awk -v d="${dur:-4.5}" 'BEGIN { ms = int(d * 1000 + 0.5); if (ms < 600) ms = 600; if (ms > 12000) ms = 12000; print ms }'
+}
+
+# Play the reversed theme intro clip with synchronized ShutdownCover handoff.
+# Usage: outro_play_clip <clip> <target_still> <layer> <show_cover:0|1> <preview:0|1>
+outro_play_clip() {
+  local clip=$1 target=$2 layer=$3 show_cover=$4 preview=$5
+  local vbin vd_path outro_sock dur_ms fade_lead_ms start_ms now_ms elapsed vpid cover_ms=""
+  vbin=$(video_play_bin 2>/dev/null) || return 1
+  vd_path=$(vdirect_path_env)
+  [[ -n $vd_path ]] && export OMARCHY_AMBIENT_VDIRECT_PATH=$vd_path
+  load_hyprland_plugin >/dev/null 2>&1 || true
+  mkdir -p "$RUN_DIR"
+  outro_sock=$RUN_DIR/outro.sock
+  rm -f "$outro_sock"
+  dur_ms=$(outro_duration_ms "$clip")
+  local args=(--namespace omarchy-ambient-video --layer "$layer" --once --keep-open --mute --socket "$outro_sock")
+  [[ -n $target && -f $target ]] && args+=(--from-still "$target" --fade-ms 180)
+  "$vbin" "${args[@]}" "$clip" </dev/null >/dev/null 2>&1 &
+  vpid=$!
+  if (( preview )); then
+    trap 'kill "$vpid" 2>/dev/null || true; rm -f "$outro_sock"; omarchy-shell -q shell hideShutdownCover 2>/dev/null || true' EXIT INT TERM
+  fi
+  local _t _rs
+  for _t in $(seq 1 25); do
+    kill -0 "$vpid" 2>/dev/null || break
+    if [[ -S $outro_sock ]]; then
+      _rs=$(VIDEO_SOCK=$outro_sock video_ipc '{"cmd":"status"}' 2>/dev/null || true)
+      [[ $_rs == *'"ready":true'* ]] && break
+    fi
+    sleep 0.05
+  done
+  start_ms=$(date +%s%3N)
+  fade_lead_ms=$((dur_ms > 450 ? dur_ms - 320 : dur_ms))
+  while kill -0 "$vpid" 2>/dev/null; do
+    now_ms=$(date +%s%3N)
+    elapsed=$((now_ms - start_ms))
+    (( elapsed >= fade_lead_ms )) && break
+    if [[ -S $outro_sock ]]; then
+      _rs=$(VIDEO_SOCK=$outro_sock video_ipc '{"cmd":"status"}' 2>/dev/null || true)
+      [[ $_rs == *'"eof":true'* ]] && break
+    fi
+    sleep 0.08
+  done
+  if (( show_cover )); then
+    cover_ms=$(omarchy-shell shell showShutdownCover 2>/dev/null || true)
+    if [[ $cover_ms =~ ^[0-9]+$ && $cover_ms -gt 0 ]]; then
+      local wait_ms=$((cover_ms + 100)) wait_sec
+      printf -v wait_sec '%d.%03d' $((wait_ms / 1000)) $((wait_ms % 1000))
+      sleep "$wait_sec"
+    else
+      sleep 0.35
+    fi
+  else
+    wait "$vpid" 2>/dev/null || true
+  fi
+  kill "$vpid" 2>/dev/null || true
+  wait "$vpid" 2>/dev/null || true
+  rm -f "$outro_sock"
+  if (( preview )); then
+    (( show_cover )) && sleep 0.55
+    omarchy-shell -q shell hideShutdownCover 2>/dev/null || true
+    trap - EXIT INT TERM
+  fi
+  return 0
+}
+
+outro_exit_session() {
+  local action=$1
+  local -a command=()
+  case $action in
+    reboot) command=(systemctl reboot --no-wall) ;;
+    firmware) command=(systemctl reboot --firmware-setup --no-wall) ;;
+    shutdown) command=(systemctl poweroff --no-wall) ;;
+    *) exec /usr/share/omarchy/bin/omarchy-system "$action" ;;
+  esac
+
+  if [[ $action == firmware ]]; then
+    local answer
+    answer=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanRebootToFirmwareSetup 2>/dev/null || true)
+    [[ $answer == 's "yes"' ]] || return 1
+  fi
+
+  local target="" intro="" speed clip=""
+  speed=$(outro_speed)
+  if [[ ! -f $STATE_DIR/toggles/background-intros-off ]] && hypr_animations_enabled &&
+     target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) && [[ -f $target ]] &&
+     ! is_video_path "$target" && intro=$(find_theme_intro "$target"); then
+    local candidate
+    candidate=$(outro_cache_path "$intro" "$speed")
+    [[ -s $candidate ]] && clip=$candidate
+  fi
+
+  # No cached reversed outro ready: never delay shutdown; delegate straight to stock omarchy-system.
+  if [[ -z $clip ]]; then
+    exec /usr/share/omarchy/bin/omarchy-system "$action" --inhibited
+  fi
+
+  omarchy-state clear re*-required 2>/dev/null || true
+  # 1) Close all apps first so the clean desktop wallpaper is visible before animating in reverse.
+  systemctl --user stop --no-block omarchy-browser-prewarm.service 2>/dev/null || true
+  timeout 2s omarchy-hyprland-window-close-all --wait 2>/dev/null || true
+  # Stop any active live scene/loop so the outro owns the desktop cleanly.
+  stop_active_intro
+  systemctl --user stop "$UNIT" 2>/dev/null || true
+
+  # Use bottom layer when all windows closed (exact mirror of boot: bar+dock stay cleanly above),
+  # or top layer if a stubborn window remained open so the animation is still visible.
+  local layer=bottom open_wins=0
+  open_wins=$(hyprctl -j clients 2>/dev/null | jq 'length' 2>/dev/null || echo 0)
+  [[ $open_wins =~ ^[0-9]+$ && $open_wins -gt 0 ]] && layer=top
+
+  # 2) Play reversed intro and hand off directly into ShutdownCover.qml on WlrLayer.Overlay.
+  outro_play_clip "$clip" "$target" "$layer" 1 0 || {
+    omarchy-shell shell showShutdownCover >/dev/null 2>&1 || true
+    sleep 0.35
+  }
+
+  # 3) Execute reboot / poweroff while ShutdownCover holds the exact Plymouth logo frame.
+  if ! "${command[@]}"; then
+    omarchy-shell -q shell hideShutdownCover 2>/dev/null || true
+    return 1
+  fi
+}
+
+outro_cmd() {
+  local sub=${1:-status} speed target intro clip
+  shift || true
+  case $sub in
+    on)
+      speed=${1:-$(outro_speed)}
+      outro_validate_speed "$speed" || fail "Speed must be a number between 0.5 and 4.0 (e.g. 1.5)"
+      outro_write_conf yes "$speed"
+      outro_shim_install
+      echo "outro=on speed=${speed}x shim=$OUTRO_SHIM"
+      if target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) && [[ -f $target ]] &&
+         ! is_video_path "$target" && intro=$(find_theme_intro "$target"); then
+        echo "preparing reversed outro for $(basename "$intro") (${speed}x)..." >&2
+        if clip=$(outro_prepare_sync "$intro" "$speed"); then
+          echo "cached=$clip"
+        fi
+      fi
+      ;;
+    off)
+      speed=$(outro_speed)
+      outro_write_conf no "$speed"
+      outro_shim_remove
+      echo "outro=off"
+      ;;
+    speed)
+      [[ -n ${1:-} ]] || { outro_speed; return 0; }
+      outro_validate_speed "$1" || fail "Speed must be a number between 0.5 and 4.0 (e.g. 1.5)"
+      if outro_is_enabled; then
+        outro_write_conf yes "$1"
+      else
+        outro_write_conf no "$1"
+      fi
+      echo "speed=${1}x"
+      if outro_is_enabled && target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) &&
+         [[ -f $target ]] && ! is_video_path "$target" && intro=$(find_theme_intro "$target"); then
+        outro_prepare_bg "$intro"
+      fi
+      ;;
+    prepare)
+      speed=${1:-$(outro_speed)}
+      outro_validate_speed "$speed" || fail "Speed must be a number between 0.5 and 4.0 (e.g. 1.5)"
+      target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) || fail "No current background found"
+      intro=$(find_theme_intro "$target") || fail "Current background has no theme intro video"
+      clip=$(outro_prepare_sync "$intro" "$speed") || fail "Failed to generate reversed outro (ffmpeg required)"
+      echo "$clip"
+      ;;
+    preview)
+      speed=${1:-$(outro_speed)}
+      outro_validate_speed "$speed" || fail "Speed must be a number between 0.5 and 4.0 (e.g. 1.5)"
+      target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) || fail "No current background found"
+      intro=$(find_theme_intro "$target") || fail "Current background has no theme intro video"
+      clip=$(outro_cache_path "$intro" "$speed")
+      if [[ ! -s $clip ]]; then
+        echo "Preparing reversed outro for $(basename "$intro") at ${speed}x..." >&2
+        clip=$(outro_prepare_sync "$intro" "$speed") || fail "Failed to generate reversed outro (ffmpeg required)"
+      fi
+      outro_play_clip "$clip" "$target" top 1 1
+      ;;
+    status)
+      speed=$(outro_speed)
+      local state=off shim_state=absent cached=none
+      outro_is_enabled && state=on
+      [[ -x $OUTRO_SHIM ]] && grep -qF "$OUTRO_SHIM_TAG" "$OUTRO_SHIM" 2>/dev/null && shim_state=installed
+      if target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) && [[ -f $target ]] &&
+         ! is_video_path "$target" && intro=$(find_theme_intro "$target"); then
+        clip=$(outro_cache_path "$intro" "$speed")
+        [[ -s $clip ]] && cached=$clip || cached=pending
+      fi
+      printf 'enabled=%s\nspeed=%sx\nshim=%s\ncached=%s\n' "$state" "$speed" "$shim_state" "$cached"
+      ;;
+    *)
+      echo "Usage: omarchy-ambient outro [on [speed] | off | status | speed [0.5..4.0] | prepare [speed] | preview [speed]]" >&2
+      return 1
+      ;;
+  esac
+}
+
+usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | outro [on [speed]|off|status|speed|prepare|preview] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
 
 case $1 in
   list)
@@ -3848,6 +4185,22 @@ case $1 in
       status) owe_takeover_status ;;
       *) echo "Usage: omarchy-ambient owe-takeover [on|off|status]" >&2; exit 1 ;;
     esac
+    ;;
+  outro)
+    shift
+    outro_cmd "$@"
+    ;;
+  _outro-exit)
+    action=${2:-}
+    if [[ $action == shutdown ]]; then
+      exec systemd-inhibit --what=sleep:idle:handle-lid-switch \
+        --who=Omarchy --why="Shutdown in progress" --mode=block \
+        "$self" _outro-exit-inhibited "$action"
+    fi
+    outro_exit_session "$action"
+    ;;
+  _outro-exit-inhibited)
+    outro_exit_session "${2:-}"
     ;;
   # Run by omarchy-ambient-bg.service; not for people.
   _on-bg-change)

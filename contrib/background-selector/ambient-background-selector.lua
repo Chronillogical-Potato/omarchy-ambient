@@ -17,14 +17,22 @@ o.bind("SUPER + CTRL + T", "Theme selector", theme_cmd)
 -- Keep Ambient's video layer instant on boot/theme handoffs, matching OWE's rule.
 hl.layer_rule({ match = { namespace = "^omarchy-ambient-video$" }, no_anim = true, animation = "none" })
 
--- While Ambient replaces OWE, put ~/.local/bin before /usr/bin in Hyprland's PATH
--- so omarchy-shell and omarchy-theme-bg-boot-intro reach Ambient's reversible `owe` shim.
+-- While Ambient replaces OWE (or shutdown outro is enabled), put ~/.local/bin
+-- ahead of /usr/bin (and ahead of $OMARCHY_PATH/bin when outro is enabled) in
+-- Hyprland's PATH so omarchy-shell and omarchy-menu reach Ambient's reversible shims.
 do
   local home = os.getenv("HOME") or ""
   if home ~= "" then
     local marker = io.open(home .. "/.local/state/omarchy/ambient-replaced-owe", "r")
-    if marker then
-      marker:close()
+    local outro_enabled = false
+    local outro_f = io.open(home .. "/.config/omarchy/ambient/outro.conf", "r")
+    if outro_f then
+      local txt = outro_f:read("*a") or ""
+      outro_f:close()
+      if txt:match("enabled=yes") then outro_enabled = true end
+    end
+    if marker or outro_enabled then
+      if marker then marker:close() end
       local shim_dir = home .. "/.local/bin"
       local omarchy_bin = (os.getenv("OMARCHY_PATH") or "/usr/share/omarchy") .. "/bin"
       local cur = os.getenv("PATH") or "/usr/local/bin:/usr/bin"
@@ -32,7 +40,7 @@ do
       for entry in cur:gmatch("[^:]+") do
         if entry ~= shim_dir then table.insert(kept, entry) end
       end
-      local pos = (kept[1] == omarchy_bin) and 2 or 1
+      local pos = (not outro_enabled and kept[1] == omarchy_bin) and 2 or 1
       table.insert(kept, pos, shim_dir)
       hl.env("PATH", table.concat(kept, ":"))
     end

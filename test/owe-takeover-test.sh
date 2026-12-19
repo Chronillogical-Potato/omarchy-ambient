@@ -701,4 +701,24 @@ assert "restore does not replay boot intro after owe intro --start first-frame" 
 assert "owe-takeover off removes tagged environment.d PATH shim" test ! -e "$XDG_CONFIG_HOME/environment.d/50-omarchy-ambient.conf"
 unset HYPRLAND_INSTANCE_SIGNATURE
 
+# Opt-in reverse-intro shutdown/reboot outro (`omarchy-ambient outro on|off|status|speed`)
+outro_shim=$HOME/.local/bin/omarchy-system
+assert "outro defaults to off" bash -c "'$AMBIENT' outro status | grep -qx 'enabled=off'"
+"$AMBIENT" outro on 1.5 >/dev/null 2>&1
+assert "outro on enables outro.conf at 1.5x" bash -c "grep -qx 'enabled=yes' '$XDG_CONFIG_HOME/omarchy/ambient/outro.conf' && grep -qx 'speed=1.5' '$XDG_CONFIG_HOME/omarchy/ambient/outro.conf'"
+assert "outro on installs tagged reversible omarchy-system shim" grep -qF "# omarchy-ambient-outro-shim" "$outro_shim"
+assert "outro status reports enabled=on and speed=1.5x" bash -c "'$AMBIENT' outro status | grep -qx 'enabled=on' && '$AMBIENT' outro status | grep -qx 'speed=1.5x'"
+assert "outro speed rejects invalid values" bash -c "! '$AMBIENT' outro speed 9.0 >/dev/null 2>&1"
+"$AMBIENT" outro off >/dev/null 2>&1
+assert "outro off disables outro and removes tagged shim" bash -c "grep -qx 'enabled=no' '$XDG_CONFIG_HOME/omarchy/ambient/outro.conf' && test ! -e '$outro_shim'"
+# User-owned ~/.local/bin/omarchy-system without tag is never overwritten or removed
+mkdir -p "$(dirname "$outro_shim")"
+printf '#!/bin/bash\necho user-system\n' >"$outro_shim"
+chmod 755 "$outro_shim"
+"$AMBIENT" outro on 1.5 >/dev/null 2>&1
+assert "user-owned ~/.local/bin/omarchy-system is preserved on outro on" grep -qF "user-system" "$outro_shim"
+"$AMBIENT" outro off >/dev/null 2>&1
+assert "user-owned ~/.local/bin/omarchy-system is preserved on outro off" test -f "$outro_shim"
+rm -f "$outro_shim"
+
 finish_tests
