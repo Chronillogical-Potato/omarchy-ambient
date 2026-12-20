@@ -38,6 +38,7 @@ struct JsglGlContext {
     char *ext_str;
     GLenum synth_error;
     GLuint current_prog;
+    GLuint array_buf_bound;
     GLuint draw_fbo;
     uint64_t draw_calls;
     char tripwire_reason[160];
@@ -84,17 +85,24 @@ static GLuint unwrap_for_delete(JSContextRef ctx, JSValueRef v, uint16_t expecte
     return id;
 }
 
-static GLint unwrap_loc(JSContextRef ctx, JSValueRef v) {
+static void wgl_record_error(JsglGlContext *g, GLenum err) {
+    if (g && g->synth_error == GL_NO_ERROR) g->synth_error = err;
+}
+
+static GLint unwrap_loc_checked(JSContextRef ctx, JsglGlContext *g, JSValueRef v) {
     if (!v || JSValueIsNull(ctx, v) || JSValueIsUndefined(ctx, v)) return -1;
     if (JSValueIsObjectOfClass(ctx, v, g_gl_obj_cls)) {
         JsglGlObj *o = JSObjectGetPrivate((JSObjectRef)v);
-        return (o && o->kind == GLOBJ_UNIFORM_LOC) ? (GLint)o->id : -1;
+        if (o && o->kind == GLOBJ_UNIFORM_LOC) {
+            if (g && o->owner_prog != g->current_prog) {
+                wgl_record_error(g, GL_INVALID_OPERATION);
+                return -1;
+            }
+            return (GLint)o->id;
+        }
     }
+    wgl_record_error(g, GL_INVALID_OPERATION);
     return -1;
-}
-
-static void wgl_record_error(JsglGlContext *g, GLenum err) {
-    if (g && g->synth_error == GL_NO_ERROR) g->synth_error = err;
 }
 
 static void wgl_record_tripwire(JsglGlContext *g, const char *reason) {
@@ -107,23 +115,26 @@ static void wgl_record_tripwire(JsglGlContext *g, const char *reason) {
 static size_t format_channels(GLenum fmt);
 static size_t type_bytes(GLenum type);
 
+static size_t wgl_pixel_bpp(GLenum format, GLenum type) {
+    switch (type) {
+        case GL_UNSIGNED_SHORT_5_6_5:
+        case GL_UNSIGNED_SHORT_4_4_4_4:
+        case GL_UNSIGNED_SHORT_5_5_5_1: return 2;
+        case GL_UNSIGNED_INT_2_10_10_10_REV:
+        case GL_UNSIGNED_INT_10F_11F_11F_REV:
+        case GL_UNSIGNED_INT_5_9_9_9_REV:
+        case GL_UNSIGNED_INT_24_8: return 4;
+        case GL_FLOAT_32_UNSIGNED_INT_24_8_REV: return 8;
+        default: return format_channels(format) * type_bytes(type);
+    }
+}
+
 /* Exact required byte length for GLES3 pixel upload, with alignment & overflow checks. */
 static bool wgl_required_bytes(GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type,
                                int unpack_alignment, size_t *out_bytes) {
     if (w < 0 || h < 0 || d < 0) return false;
     if (w == 0 || h == 0 || d == 0) { *out_bytes = 0; return true; }
-    size_t bpp = 0;
-    switch (type) {
-        case GL_UNSIGNED_SHORT_5_6_5:
-        case GL_UNSIGNED_SHORT_4_4_4_4:
-        case GL_UNSIGNED_SHORT_5_5_5_1: bpp = 2; break;
-        case GL_UNSIGNED_INT_2_10_10_10_REV:
-        case GL_UNSIGNED_INT_10F_11F_11F_REV:
-        case GL_UNSIGNED_INT_5_9_9_9_REV:
-        case GL_UNSIGNED_INT_24_8: bpp = 4; break;
-        case GL_FLOAT_32_UNSIGNED_INT_24_8_REV: bpp = 8; break;
-        default: bpp = format_channels(format) * type_bytes(type); break;
-    }
+    size_t bpp = wgl_pixel_bpp(format, type);
     size_t uw = (size_t)w, uh = (size_t)h, ud = (size_t)d;
     if (uw > SIZE_MAX / bpp) return false;
     size_t row = uw * bpp;
@@ -543,7 +554,21 @@ static JSValueRef wgl_pixel_storei(JSContextRef ctx, JSObjectRef fn, JSObjectRef
     if (p == GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL) { g->unpack_premultiply_alpha = jsgl_to_bool(ctx, av[1]); return JSValueMakeUndefined(ctx); }
     if (p == GL_UNPACK_COLORSPACE_CONVERSION_WEBGL) { return JSValueMakeUndefined(ctx); }
     GLint v = jsgl_to_i32(ctx, av[1]);
-    if (p == GL_UNPACK_ALIGNMENT) g->unpack_alignment = v;
+    if (p == GL_UNPACK_ROW_LENGTH || p == GL_UNPACK_SKIP_ROWS || p == GL_UNPACK_SKIP_PIXELS ||
+        p == GL_UNPACK_IMAGE_HEIGHT || p == GL_UNPACK_SKIP_IMAGES) {
+        /* Reject non-zero unpack stride/skip parameters so wgl_required_bytes cannot be bypassed */
+        if (v != 0) {
+            wgl_record_error(g, GL_INVALID_VALUE);
+            return JSValueMakeUndefined(ctx);
+        }
+    }
+    if (p == GL_UNPACK_ALIGNMENT) {
+        if (v != 1 && v != 2 && v != 4 && v != 8) {
+            wgl_record_error(g, GL_INVALID_VALUE);
+            return JSValueMakeUndefined(ctx);
+        }
+        g->unpack_alignment = v;
+    }
     glPixelStorei(p, v);
     return JSValueMakeUndefined(ctx);
 }
@@ -562,13 +587,26 @@ static JSValueRef wgl_create_buffer(JSContextRef ctx, JSObjectRef fn, JSObjectRe
     return make_gl_obj(ctx, (int32_t)id, GLOBJ_BUFFER);
 }
 static JSValueRef wgl_delete_buffer(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 1) { GLuint id = unwrap_for_delete(ctx, av[0], GLOBJ_BUFFER); if (id) glDeleteBuffers(1, &id); }
+    (void)fn; (void)e;
+    JsglGlContext *g = JSObjectGetPrivate(th);
+    if (ac >= 1) {
+        GLuint id = unwrap_for_delete(ctx, av[0], GLOBJ_BUFFER);
+        if (id) {
+            if (g && g->array_buf_bound == id) g->array_buf_bound = 0;
+            glDeleteBuffers(1, &id);
+        }
+    }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_bind_buffer(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 2) glBindBuffer((GLenum)jsgl_to_u32(ctx, av[0]), unwrap_u32(ctx, av[1]));
+    (void)fn; (void)e;
+    JsglGlContext *g = JSObjectGetPrivate(th);
+    if (ac >= 2) {
+        GLenum target = (GLenum)jsgl_to_u32(ctx, av[0]);
+        GLuint id = unwrap_u32(ctx, av[1]);
+        if (g && target == GL_ARRAY_BUFFER) g->array_buf_bound = id;
+        glBindBuffer(target, id);
+    }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_bind_buffer_base(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
@@ -652,21 +690,34 @@ static JSValueRef wgl_disable_vertex_attrib(JSContextRef ctx, JSObjectRef fn, JS
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_vertex_attrib_pointer(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
+    (void)fn; (void)e;
+    JsglGlContext *g = JSObjectGetPrivate(th);
     if (ac >= 6) {
+        double off_d = jsgl_to_f64(ctx, av[5], -1.0);
+        if (!g || g->array_buf_bound == 0 || !isfinite(off_d) || off_d < 0.0) {
+            /* WebGL2 forbids client-side vertex arrays (prevents arbitrary host memory read!) */
+            wgl_record_error(g, GL_INVALID_OPERATION);
+            return JSValueMakeUndefined(ctx);
+        }
         glVertexAttribPointer(jsgl_to_u32(ctx, av[0]), jsgl_to_i32(ctx, av[1]),
                               normalize_gl_type((GLenum)jsgl_to_u32(ctx, av[2])),
                               jsgl_to_bool(ctx, av[3]), jsgl_to_i32(ctx, av[4]),
-                              (const void *)(uintptr_t)(intptr_t)jsgl_to_f64(ctx, av[5], 0));
+                              (const void *)(uintptr_t)(int64_t)off_d);
     }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_vertex_attrib_ipointer(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
+    (void)fn; (void)e;
+    JsglGlContext *g = JSObjectGetPrivate(th);
     if (ac >= 5) {
+        double off_d = jsgl_to_f64(ctx, av[4], -1.0);
+        if (!g || g->array_buf_bound == 0 || !isfinite(off_d) || off_d < 0.0) {
+            wgl_record_error(g, GL_INVALID_OPERATION);
+            return JSValueMakeUndefined(ctx);
+        }
         glVertexAttribIPointer(jsgl_to_u32(ctx, av[0]), jsgl_to_i32(ctx, av[1]),
                                (GLenum)jsgl_to_u32(ctx, av[2]), jsgl_to_i32(ctx, av[3]),
-                               (const void *)(uintptr_t)(intptr_t)jsgl_to_f64(ctx, av[4], 0));
+                               (const void *)(uintptr_t)(int64_t)off_d);
     }
     return JSValueMakeUndefined(ctx);
 }
@@ -748,8 +799,15 @@ static JSValueRef wgl_create_program(JSContextRef ctx, JSObjectRef fn, JSObjectR
     return make_gl_obj(ctx, (int32_t)glCreateProgram(), GLOBJ_PROGRAM);
 }
 static JSValueRef wgl_delete_program(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 1) { GLuint id = unwrap_for_delete(ctx, av[0], GLOBJ_PROGRAM); if (id) glDeleteProgram(id); }
+    (void)fn; (void)e;
+    JsglGlContext *g = JSObjectGetPrivate(th);
+    if (ac >= 1) {
+        GLuint id = unwrap_for_delete(ctx, av[0], GLOBJ_PROGRAM);
+        if (id) {
+            if (g && g->current_prog == id) g->current_prog = 0;
+            glDeleteProgram(id);
+        }
+    }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_attach_shader(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
@@ -880,56 +938,56 @@ static JSValueRef wgl_get_active_uniform(JSContextRef ctx, JSObjectRef fn, JSObj
 /* ---- Uniforms ---- */
 
 static JSValueRef wgl_uniform1i(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 2) glUniform1i(unwrap_loc(ctx, av[0]), jsgl_to_i32(ctx, av[1]));
+    (void)fn; (void)e;
+    if (ac >= 2) { GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); if (loc >= 0) glUniform1i(loc, jsgl_to_i32(ctx, av[1])); }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_uniform2i(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 3) glUniform2i(unwrap_loc(ctx, av[0]), jsgl_to_i32(ctx, av[1]), jsgl_to_i32(ctx, av[2]));
+    (void)fn; (void)e;
+    if (ac >= 3) { GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); if (loc >= 0) glUniform2i(loc, jsgl_to_i32(ctx, av[1]), jsgl_to_i32(ctx, av[2])); }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_uniform3i(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 4) glUniform3i(unwrap_loc(ctx, av[0]), jsgl_to_i32(ctx, av[1]), jsgl_to_i32(ctx, av[2]), jsgl_to_i32(ctx, av[3]));
+    (void)fn; (void)e;
+    if (ac >= 4) { GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); if (loc >= 0) glUniform3i(loc, jsgl_to_i32(ctx, av[1]), jsgl_to_i32(ctx, av[2]), jsgl_to_i32(ctx, av[3])); }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_uniform4i(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 5) glUniform4i(unwrap_loc(ctx, av[0]), jsgl_to_i32(ctx, av[1]), jsgl_to_i32(ctx, av[2]), jsgl_to_i32(ctx, av[3]), jsgl_to_i32(ctx, av[4]));
+    (void)fn; (void)e;
+    if (ac >= 5) { GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); if (loc >= 0) glUniform4i(loc, jsgl_to_i32(ctx, av[1]), jsgl_to_i32(ctx, av[2]), jsgl_to_i32(ctx, av[3]), jsgl_to_i32(ctx, av[4])); }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_uniform1ui(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 2) glUniform1ui(unwrap_loc(ctx, av[0]), jsgl_to_u32(ctx, av[1]));
+    (void)fn; (void)e;
+    if (ac >= 2) { GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); if (loc >= 0) glUniform1ui(loc, jsgl_to_u32(ctx, av[1])); }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_uniform1f(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 2) glUniform1f(unwrap_loc(ctx, av[0]), (GLfloat)jsgl_to_f64(ctx, av[1], 0));
+    (void)fn; (void)e;
+    if (ac >= 2) { GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); if (loc >= 0) glUniform1f(loc, (GLfloat)jsgl_to_f64(ctx, av[1], 0)); }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_uniform2f(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 3) glUniform2f(unwrap_loc(ctx, av[0]), (GLfloat)jsgl_to_f64(ctx, av[1], 0), (GLfloat)jsgl_to_f64(ctx, av[2], 0));
+    (void)fn; (void)e;
+    if (ac >= 3) { GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); if (loc >= 0) glUniform2f(loc, (GLfloat)jsgl_to_f64(ctx, av[1], 0), (GLfloat)jsgl_to_f64(ctx, av[2], 0)); }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_uniform3f(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 4) glUniform3f(unwrap_loc(ctx, av[0]), (GLfloat)jsgl_to_f64(ctx, av[1], 0), (GLfloat)jsgl_to_f64(ctx, av[2], 0), (GLfloat)jsgl_to_f64(ctx, av[3], 0));
+    (void)fn; (void)e;
+    if (ac >= 4) { GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); if (loc >= 0) glUniform3f(loc, (GLfloat)jsgl_to_f64(ctx, av[1], 0), (GLfloat)jsgl_to_f64(ctx, av[2], 0), (GLfloat)jsgl_to_f64(ctx, av[3], 0)); }
     return JSValueMakeUndefined(ctx);
 }
 static JSValueRef wgl_uniform4f(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
-    (void)fn; (void)th; (void)e;
-    if (ac >= 5) glUniform4f(unwrap_loc(ctx, av[0]), (GLfloat)jsgl_to_f64(ctx, av[1], 0), (GLfloat)jsgl_to_f64(ctx, av[2], 0), (GLfloat)jsgl_to_f64(ctx, av[3], 0), (GLfloat)jsgl_to_f64(ctx, av[4], 0));
+    (void)fn; (void)e;
+    if (ac >= 5) { GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); if (loc >= 0) glUniform4f(loc, (GLfloat)jsgl_to_f64(ctx, av[1], 0), (GLfloat)jsgl_to_f64(ctx, av[2], 0), (GLfloat)jsgl_to_f64(ctx, av[3], 0), (GLfloat)jsgl_to_f64(ctx, av[4], 0)); }
     return JSValueMakeUndefined(ctx);
 }
 
 #define DEF_UNIFORM_FV(N) \
 static JSValueRef wgl_uniform##N##fv(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) { \
-    (void)fn; (void)th; (void)e; \
+    (void)fn; (void)e; \
     if (ac < 2) return JSValueMakeUndefined(ctx); \
-    GLint loc = unwrap_loc(ctx, av[0]); \
+    GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); \
     if (loc < 0) return JSValueMakeUndefined(ctx); \
     size_t off = ac >= 3 ? (size_t)jsgl_to_u32(ctx, av[2]) : 0; \
     size_t len = ac >= 4 ? (size_t)jsgl_to_u32(ctx, av[3]) : 0; \
@@ -946,9 +1004,9 @@ DEF_UNIFORM_FV(4)
 
 #define DEF_UNIFORM_IV(N) \
 static JSValueRef wgl_uniform##N##iv(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) { \
-    (void)fn; (void)th; (void)e; \
+    (void)fn; (void)e; \
     if (ac < 2) return JSValueMakeUndefined(ctx); \
-    GLint loc = unwrap_loc(ctx, av[0]); \
+    GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); \
     if (loc < 0) return JSValueMakeUndefined(ctx); \
     size_t off = ac >= 3 ? (size_t)jsgl_to_u32(ctx, av[2]) : 0; \
     size_t len = ac >= 4 ? (size_t)jsgl_to_u32(ctx, av[3]) : 0; \
@@ -965,9 +1023,9 @@ DEF_UNIFORM_IV(4)
 
 #define DEF_UNIFORM_MAT(N, S) \
 static JSValueRef wgl_uniform_mat##N##fv(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) { \
-    (void)fn; (void)th; (void)e; \
+    (void)fn; (void)e; \
     if (ac < 3) return JSValueMakeUndefined(ctx); \
-    GLint loc = unwrap_loc(ctx, av[0]); \
+    GLint loc = unwrap_loc_checked(ctx, JSObjectGetPrivate(th), av[0]); \
     if (loc < 0) return JSValueMakeUndefined(ctx); \
     GLboolean tr = jsgl_to_bool(ctx, av[1]); \
     size_t off = ac >= 4 ? (size_t)jsgl_to_u32(ctx, av[3]) : 0; \
@@ -1018,18 +1076,33 @@ static uint8_t *convert_cairo_bgra_to_rgba(const uint8_t *src, int w, int h, int
 static void upload_cairo_sub_image2d(JsglGlContext *g, GLenum target, GLint level,
                                      GLint xoff, GLint yoff, GLenum format, GLenum type,
                                      const uint8_t *bgra, int cw, int ch, int stride) {
+    if (type != GL_UNSIGNED_BYTE || (format != GL_RGBA && format != GL_RGB)) {
+        wgl_record_error(g, GL_INVALID_OPERATION);
+        return;
+    }
     static uint8_t strip_buf[65536];
-    int row_bytes = cw * 4;
+    int dst_bpp = (format == GL_RGB) ? 3 : 4;
+    int row_bytes = cw * dst_bpp;
     if (row_bytes <= 0) return;
+    GLint prev_pbo = 0;
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_pbo);
+    if (prev_pbo != 0) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     if (row_bytes > (int)sizeof(strip_buf)) {
-        /* Fallback for ultra-wide textures (>16384 px wide) */
         uint8_t *rgba = convert_cairo_bgra_to_rgba(bgra, cw, ch, stride, g->unpack_flip_y, g->unpack_premultiply_alpha);
         if (rgba) {
+            if (format == GL_RGB) {
+                for (size_t i = 0; i < (size_t)cw * (size_t)ch; i++) {
+                    rgba[i * 3 + 0] = rgba[i * 4 + 0];
+                    rgba[i * 3 + 1] = rgba[i * 4 + 1];
+                    rgba[i * 3 + 2] = rgba[i * 4 + 2];
+                }
+            }
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
             glTexSubImage2D(target, level, xoff, yoff, cw, ch, format, type, rgba);
             glPixelStorei(GL_UNPACK_ALIGNMENT, g->unpack_alignment);
             free(rgba);
         }
+        if (prev_pbo != 0) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)prev_pbo);
         return;
     }
     int strip_h = (int)sizeof(strip_buf) / row_bytes;
@@ -1041,21 +1114,37 @@ static void upload_cairo_sub_image2d(JsglGlContext *g, GLenum target, GLint leve
         for (int dy = 0; dy < chunk; dy++) {
             int dst_y = y + dy;
             int sy = g->unpack_flip_y ? (ch - 1 - dst_y) : dst_y;
-            convert_cairo_row_bgra_to_rgba(bgra + (size_t)sy * (size_t)stride,
-                                           strip_buf + (size_t)dy * (size_t)row_bytes,
-                                           cw, g->unpack_premultiply_alpha);
+            const uint8_t *srow = bgra + (size_t)sy * (size_t)stride;
+            uint8_t *drow = strip_buf + (size_t)dy * (size_t)row_bytes;
+            if (format == GL_RGBA) {
+                convert_cairo_row_bgra_to_rgba(srow, drow, cw, g->unpack_premultiply_alpha);
+            } else {
+                for (int x = 0; x < cw; x++) {
+                    uint8_t b = srow[x * 4 + 0], gg = srow[x * 4 + 1], r = srow[x * 4 + 2], a = srow[x * 4 + 3];
+                    if (!g->unpack_premultiply_alpha && a > 0 && a < 255) {
+                        r = (uint8_t)((r * 255u + a / 2u) / a);
+                        gg = (uint8_t)((gg * 255u + a / 2u) / a);
+                        b = (uint8_t)((b * 255u + a / 2u) / a);
+                    }
+                    drow[x * 3 + 0] = r; drow[x * 3 + 1] = gg; drow[x * 3 + 2] = b;
+                }
+            }
         }
         glTexSubImage2D(target, level, xoff, yoff + y, cw, chunk, format, type, strip_buf);
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, g->unpack_alignment);
+    if (prev_pbo != 0) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, (GLuint)prev_pbo);
 }
 
-static uint8_t *flip_rows_copy(const uint8_t *src, int w, int h, size_t bpp) {
+/* Flip tightly packed output using source unpack_alignment stride (upload with UNPACK_ALIGNMENT=1). */
+static uint8_t *flip_rows_copy_strided(const uint8_t *src, int w, int h, size_t bpp, int unpack_alignment) {
     size_t row_bytes = (size_t)w * bpp;
+    size_t align = (unpack_alignment == 2 || unpack_alignment == 4 || unpack_alignment == 8) ? (size_t)unpack_alignment : 1;
+    size_t src_stride = ((row_bytes + align - 1) / align) * align;
     uint8_t *dst = malloc(row_bytes * (size_t)h);
     if (!dst) return NULL;
     for (int y = 0; y < h; y++) {
-        memcpy(dst + (size_t)y * row_bytes, src + (size_t)(h - 1 - y) * row_bytes, row_bytes);
+        memcpy(dst + (size_t)y * row_bytes, src + (size_t)(h - 1 - y) * src_stride, row_bytes);
     }
     return dst;
 }
@@ -1178,14 +1267,14 @@ static JSValueRef wgl_tex_image2d(JSContextRef ctx, JSObjectRef fn, JSObjectRef 
             }
             pixels = raw + off;
             if (g->unpack_flip_y && w > 0 && h > 1) {
-                size_t bpp = format_channels(format) * type_bytes(type);
-                if (bytes - off >= (size_t)w * (size_t)h * bpp) {
-                    flipped = flip_rows_copy(pixels, w, h, bpp);
-                    if (flipped) pixels = flipped;
-                }
+                size_t bpp = wgl_pixel_bpp(format, type);
+                flipped = flip_rows_copy_strided(pixels, w, h, bpp, g->unpack_alignment);
+                if (flipped) pixels = flipped;
             }
         }
+        if (flipped) glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexImage2D(target, level, internalformat, w, h, border, format, type, pixels);
+        if (flipped) glPixelStorei(GL_UNPACK_ALIGNMENT, g->unpack_alignment);
         free(flipped);
     }
     return JSValueMakeUndefined(ctx);
@@ -1250,13 +1339,13 @@ static JSValueRef wgl_tex_sub_image2d(JSContextRef ctx, JSObjectRef fn, JSObject
         const void *pixels = raw + off;
         uint8_t *flipped = NULL;
         if (g->unpack_flip_y && w > 0 && h > 1) {
-            size_t bpp = format_channels(format) * type_bytes(type);
-            if (bytes - off >= (size_t)w * (size_t)h * bpp) {
-                flipped = flip_rows_copy(pixels, w, h, bpp);
-                if (flipped) pixels = flipped;
-            }
+            size_t bpp = wgl_pixel_bpp(format, type);
+            flipped = flip_rows_copy_strided(pixels, w, h, bpp, g->unpack_alignment);
+            if (flipped) pixels = flipped;
         }
+        if (flipped) glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexSubImage2D(target, level, xoff, yoff, w, h, format, type, pixels);
+        if (flipped) glPixelStorei(GL_UNPACK_ALIGNMENT, g->unpack_alignment);
         free(flipped);
     }
     return JSValueMakeUndefined(ctx);
@@ -1314,7 +1403,20 @@ static JSValueRef wgl_bind_fb(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, 
     JsglGlContext *g = JSObjectGetPrivate(th);
     if (ac >= 2) {
         GLenum target = (GLenum)jsgl_to_u32(ctx, av[0]);
-        GLuint id = unwrap_u32(ctx, av[1]);
+        GLuint id = 0;
+        if (!JSValueIsNull(ctx, av[1]) && !JSValueIsUndefined(ctx, av[1])) {
+            if (!JSValueIsObjectOfClass(ctx, av[1], g_gl_obj_cls)) {
+                wgl_record_error(g, GL_INVALID_OPERATION);
+                return JSValueMakeUndefined(ctx);
+            }
+            JsglGlObj *o = JSObjectGetPrivate((JSObjectRef)av[1]);
+            if (!o || o->kind != GLOBJ_FRAMEBUFFER || o->id <= 0) {
+                /* Reject deleted/mismatched FBO so it never silently binds FBO 0 (live screen)! */
+                wgl_record_error(g, GL_INVALID_OPERATION);
+                return JSValueMakeUndefined(ctx);
+            }
+            id = (GLuint)o->id;
+        }
         if (g && (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER)) g->draw_fbo = id;
         glBindFramebuffer(target, id);
     }
@@ -1441,8 +1543,15 @@ static JSValueRef wgl_draw_elements(JSContextRef ctx, JSObjectRef fn, JSObjectRe
     (void)fn; (void)e;
     JsglGlContext *g = JSObjectGetPrivate(th);
     if (ac >= 4) {
+        double off_d = jsgl_to_f64(ctx, av[3], -1.0);
+        GLint ebo = 0;
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebo);
+        if (ebo == 0 || !isfinite(off_d) || off_d < 0.0) {
+            wgl_record_error(g, GL_INVALID_OPERATION);
+            return JSValueMakeUndefined(ctx);
+        }
         glDrawElements((GLenum)jsgl_to_u32(ctx, av[0]), jsgl_to_i32(ctx, av[1]), (GLenum)jsgl_to_u32(ctx, av[2]),
-                       (const void *)(uintptr_t)(intptr_t)jsgl_to_f64(ctx, av[3], 0));
+                       (const void *)(uintptr_t)(int64_t)off_d);
         if (g) g->draw_calls++;
     }
     return JSValueMakeUndefined(ctx);
@@ -1460,8 +1569,15 @@ static JSValueRef wgl_draw_elements_instanced(JSContextRef ctx, JSObjectRef fn, 
     (void)fn; (void)e;
     JsglGlContext *g = JSObjectGetPrivate(th);
     if (ac >= 5) {
+        double off_d = jsgl_to_f64(ctx, av[3], -1.0);
+        GLint ebo = 0;
+        glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &ebo);
+        if (ebo == 0 || !isfinite(off_d) || off_d < 0.0) {
+            wgl_record_error(g, GL_INVALID_OPERATION);
+            return JSValueMakeUndefined(ctx);
+        }
         glDrawElementsInstanced((GLenum)jsgl_to_u32(ctx, av[0]), jsgl_to_i32(ctx, av[1]), (GLenum)jsgl_to_u32(ctx, av[2]),
-                                (const void *)(uintptr_t)(intptr_t)jsgl_to_f64(ctx, av[3], 0), jsgl_to_i32(ctx, av[4]));
+                                (const void *)(uintptr_t)(int64_t)off_d, jsgl_to_i32(ctx, av[4]));
         if (g) g->draw_calls++;
     }
     return JSValueMakeUndefined(ctx);
@@ -1795,10 +1911,20 @@ bool jsgl_webgl2_self_test(void) {
     free(rgba);
     if (!ok) return false;
 
-    /* 2. Verify wgl_required_bytes alignment & overflow checks */
+    /* 2. Verify wgl_required_bytes alignment, packed bpp, and strided flip */
     size_t req = 0;
     /* 3x2 RGB8 with unpack_alignment=4: row 0 = 9 padded to 12, row 1 = 9 -> 21 bytes */
     if (!wgl_required_bytes(3, 2, 1, GL_RGB, GL_UNSIGNED_BYTE, 4, &req) || req != 21) return false;
+    if (wgl_pixel_bpp(GL_RGB, GL_UNSIGNED_SHORT_5_6_5) != 2) return false;
+    if (wgl_pixel_bpp(GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV) != 8) return false;
+    /* Verify odd-width RGB8 strided flip reads padded row 1 at offset 12, not 9 */
+    uint8_t padded_rgb[21] = {0};
+    padded_rgb[0] = 1; padded_rgb[1] = 2; padded_rgb[2] = 3;      /* row 0 px 0 */
+    padded_rgb[12] = 9; padded_rgb[13] = 8; padded_rgb[14] = 7;   /* row 1 px 0 (aligned to 12!) */
+    uint8_t *fl = flip_rows_copy_strided(padded_rgb, 3, 2, 3, 4);
+    bool fl_ok = fl && fl[0] == 9 && fl[1] == 8 && fl[2] == 7 && fl[9] == 1 && fl[10] == 2 && fl[11] == 3;
+    free(fl);
+    if (!fl_ok) return false;
     /* Negative dims must be rejected */
     if (wgl_required_bytes(-1, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, 4, &req)) return false;
     return true;

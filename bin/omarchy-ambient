@@ -595,9 +595,13 @@ jsgl_gate_stamp() {
     [[ $a != -* ]] && choice=$a
   done
   local sdir=${OMARCHY_AMBIENT_SOURCE_DIR:-$PWD}
-  local bstat key_raw key stamp_dir
+  local out=${OMARCHY_AMBIENT_OUTPUT:-default}
+  local html_file="$sdir/${choice:-index.html}"
+  [[ -d $html_file ]] && html_file="$html_file/index.html"
+  local bstat hstat key_raw key stamp_dir
   bstat=$(stat -c '%Y:%s' "$bin" 2>/dev/null || echo "0:0")
-  key_raw="$bstat|$sdir|$choice"
+  hstat=$(stat -c '%Y:%s' "$html_file" 2>/dev/null || echo "0:0")
+  key_raw="$bstat|$hstat|$sdir|$choice|$out"
   key=$(printf '%s' "$key_raw" | cksum | awk '{print $1"-"$2}')
   stamp_dir="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient/jsgl-gate"
   mkdir -p "$stamp_dir" 2>/dev/null || true
@@ -627,7 +631,7 @@ web_jsgl() {
   bin=$(jsgl_bin) || return 1
   "$bin" --check >/dev/null 2>&1 || return 1
 
-  # Gate A cache + crash-loop breaker keyed on (binary stat, source_dir, choice)
+  # Gate A cache + crash-loop breaker keyed on (binary stat, html stat, source_dir, choice, output)
   local choice="" a stamp prev=""
   for a in "$@"; do
     [[ $a != -* ]] && choice=$a
@@ -639,7 +643,7 @@ web_jsgl() {
   if ! $forced && [[ $prev == fallback || $prev == trying ]]; then
     return 1
   fi
-  if [[ $prev != ok ]]; then
+  if ! $forced && [[ $prev != ok ]]; then
     if ! "$bin" --probe ${choice:+"$choice"} >/dev/null 2>&1; then
       printf 'fallback\n' >"$stamp" 2>/dev/null || true
       return 1
@@ -1890,7 +1894,7 @@ restart() {
     # web/host.py when omarchy-ambient-wpe may have drawn it, then outside a
     # scope of its own.
     if [[ ${scene_kind:-} == web ]]; then
-      if [[ ${OMARCHY_AMBIENT_WEB_ENGINE:-} != webkitgtk ]] && web_wpe >/dev/null; then
+      if [[ ${OMARCHY_AMBIENT_WEB_ENGINE:-} != webkitgtk ]] && { jsgl_bin >/dev/null 2>&1 || web_wpe >/dev/null 2>&1; }; then
         export OMARCHY_AMBIENT_WEB_ENGINE=webkitgtk
       else
         export OMARCHY_AMBIENT_NO_WEB_SCOPE=1
@@ -3570,11 +3574,9 @@ exec_web_host() {
   if jsgl_exec=$(web_jsgl "$@"); then
     web_run=("$jsgl_exec")
     gate_stamp=$(jsgl_gate_stamp "$jsgl_exec" "$@")
-    if host_exec=$(web_bin); then
+    if host_exec=$(web_bin) && [[ -r $layer_lib ]]; then
       export OMARCHY_AMBIENT_JSGL_FALLBACK="$host_exec"
-      if [[ -r $layer_lib ]]; then
-        export OMARCHY_AMBIENT_JSGL_FALLBACK_PRELOAD="$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}"
-      fi
+      export OMARCHY_AMBIENT_JSGL_FALLBACK_PRELOAD="$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}"
     fi
     [[ -n $gate_stamp ]] && export OMARCHY_AMBIENT_JSGL_STAMP="$gate_stamp"
   elif wpe_exec=$(web_wpe "$@"); then

@@ -861,7 +861,7 @@ bool jsgl_page_load_and_run(JSContextRef ctx, JsglPage *page, const char *html_p
     }
     page->html_path = real_html;
     page->base_dir = dirname_dup(real_html);
-    page->ambient_web_dir = ambient_web_dir ? strdup(ambient_web_dir) : NULL;
+    page->ambient_web_dir = ambient_web_dir ? (realpath(ambient_web_dir, NULL) ?: strdup(ambient_web_dir)) : NULL;
 
     size_t hlen = 0;
     char *html = jsgl_read_file_all(real_html, &hlen);
@@ -1225,7 +1225,7 @@ bool jsgl_page_probe(JSContextRef ctx, const char *html_path, const char *ambien
     }
     page.html_path = real_html;
     page.base_dir = dirname_dup(real_html);
-    page.ambient_web_dir = ambient_web_dir ? strdup(ambient_web_dir) : NULL;
+    page.ambient_web_dir = ambient_web_dir ? (realpath(ambient_web_dir, NULL) ?: strdup(ambient_web_dir)) : NULL;
 
     size_t hlen = 0;
     char *html = jsgl_read_file_all(real_html, &hlen);

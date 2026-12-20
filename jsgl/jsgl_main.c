@@ -507,6 +507,8 @@ static const char *JSGL_BOOTSTRAP_JS =
 "      if (k === 'id') this.id = v;\n"
 "      else if (k === 'class') this.className = v;\n"
 "      else if (k === 'hidden') this.hidden = true;\n"
+"      else if (k === 'width' && this.tagName === 'CANVAS') { const n = parseInt(v, 10); if (n > 0) this.width = n; }\n"
+"      else if (k === 'height' && this.tagName === 'CANVAS') { const n = parseInt(v, 10); if (n > 0) this.height = n; }\n"
 "      else if (k.startsWith('data-')) this.dataset[k.slice(5).replace(/-([a-z])/g, (_,c)=>c.toUpperCase())] = v;\n"
 "    }\n"
 "    getAttribute(k){ return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }\n"
@@ -576,9 +578,11 @@ static const char *JSGL_BOOTSTRAP_JS =
 "  const _ambListeners = Object.create(null);\n"
 "  G.ambient = {\n"
 "    version: 1, source: 'web', placement: 'background', output: '',\n"
-"    fps: 60, onBattery: false, scale: 1, settings: Object.create(null), theme: {},\n"
-"    on(ev, fn){ (_ambListeners[ev] || (_ambListeners[ev] = [])).push(fn); },\n"
-"    _emit(ev, data){ for (const fn of (_ambListeners[ev] || [])) { try { fn(data); } catch(e){ console.error(e); } } }\n"
+"    fps: 60, measuredFps: 60, onBattery: false, scale: 1, settings: Object.create(null), theme: {},\n"
+"    on(ev, fn){ (_ambListeners[ev] || (_ambListeners[ev] = [])).push(fn); }\n"
+"  };\n"
+"  G.__jsgl_emit_ambient = function(ev, data){\n"
+"    for (const fn of (_ambListeners[ev] || [])) { try { fn(data); } catch(e){ console.error(e); } }\n"
 "  };\n"
 "  G.__jsgl_dispatch_ptr = function(type, x, y, btn, buttons){\n"
 "    const ev = new Event(type, { clientX: x, clientY: y, button: btn, buttons: buttons });\n"
@@ -650,21 +654,45 @@ static bool detect_on_battery(void) {
     return has_ac && !ac_online;
 }
 
+static void add_theme_watches(int fd) {
+    if (fd < 0) return;
+    const char *home = getenv("HOME");
+    const char *xdg_state = getenv("XDG_STATE_HOME");
+    const char *xdg_config = getenv("XDG_CONFIG_HOME");
+    const char *override = getenv("OMARCHY_AMBIENT_THEME");
+    char p[PATH_MAX];
+    uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+    if (override && override[0]) {
+        inotify_add_watch(fd, override, mask);
+    }
+    if (xdg_state && xdg_state[0]) {
+        snprintf(p, sizeof(p), "%s/omarchy/current", xdg_state);
+        inotify_add_watch(fd, p, mask);
+        snprintf(p, sizeof(p), "%s/omarchy/current/theme", xdg_state);
+        inotify_add_watch(fd, p, mask);
+    } else if (home) {
+        snprintf(p, sizeof(p), "%s/.local/state/omarchy/current", home);
+        inotify_add_watch(fd, p, mask);
+        snprintf(p, sizeof(p), "%s/.local/state/omarchy/current/theme", home);
+        inotify_add_watch(fd, p, mask);
+    }
+    if (xdg_config && xdg_config[0]) {
+        snprintf(p, sizeof(p), "%s/omarchy/current", xdg_config);
+        inotify_add_watch(fd, p, mask);
+        snprintf(p, sizeof(p), "%s/omarchy/current/theme", xdg_config);
+        inotify_add_watch(fd, p, mask);
+    } else if (home) {
+        snprintf(p, sizeof(p), "%s/.config/omarchy/current", home);
+        inotify_add_watch(fd, p, mask);
+        snprintf(p, sizeof(p), "%s/.config/omarchy/current/theme", home);
+        inotify_add_watch(fd, p, mask);
+    }
+}
+
 static int setup_theme_inotify(void) {
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (fd < 0) return -1;
-    const char *home = getenv("HOME");
-    if (!home) return fd;
-    char p[PATH_MAX];
-    uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_ATTRIB | IN_DELETE_SELF;
-    snprintf(p, sizeof(p), "%s/.local/state/omarchy/current", home);
-    inotify_add_watch(fd, p, mask);
-    snprintf(p, sizeof(p), "%s/.local/state/omarchy/current/theme", home);
-    inotify_add_watch(fd, p, mask);
-    snprintf(p, sizeof(p), "%s/.config/omarchy/current", home);
-    inotify_add_watch(fd, p, mask);
-    snprintf(p, sizeof(p), "%s/.config/omarchy/current/theme", home);
-    inotify_add_watch(fd, p, mask);
+    add_theme_watches(fd);
     return fd;
 }
 
@@ -794,7 +822,12 @@ static void update_surface_size(void) {
         jsgl_set_num(g_host.js, global, "innerWidth", g_host.logical_w);
         jsgl_set_num(g_host.js, global, "innerHeight", g_host.logical_h);
         jsgl_set_num(g_host.js, global, "devicePixelRatio", eff_scale);
-        JSStringRef s = JSStringCreateWithUTF8CString("dispatchEvent(new Event('resize'));");
+        JSValueRef amb_v = jsgl_get_prop(g_host.js, global, "ambient");
+        if (amb_v && JSValueIsObject(g_host.js, amb_v)) {
+            jsgl_set_num(g_host.js, (JSObjectRef)amb_v, "scale", eff_scale);
+        }
+        JSStringRef s = JSStringCreateWithUTF8CString(
+            "__jsgl_emit_ambient('scale', ambient.scale); dispatchEvent(new Event('resize'));");
         JSEvaluateScript(g_host.js, s, NULL, NULL, 1, NULL);
         JSStringRelease(s);
     }
@@ -1032,6 +1065,10 @@ static bool init_wayland_and_egl(void) {
 
     if (!g_host.compositor || !g_host.layer_shell) {
         fprintf(stderr, "jsgl: missing wl_compositor or zwlr_layer_shell_v1\n");
+        return false;
+    }
+    if (g_host.target_output_name[0] && !g_host.target_output) {
+        fprintf(stderr, "jsgl: requested output '%s' not found\n", g_host.target_output_name);
         return false;
     }
 
@@ -1386,9 +1423,15 @@ int main(int argc, char **argv) {
     bool use_frame_cb = (g_host.bench_frames == 0 && strcmp(g_host.pause_mode, "none") != 0);
 
     while (!g_quit) {
-        while (wl_display_prepare_read(g_host.display) != 0)
-            wl_display_dispatch_pending(g_host.display);
-        wl_display_flush(g_host.display);
+        while (wl_display_prepare_read(g_host.display) != 0) {
+            if (wl_display_dispatch_pending(g_host.display) < 0) { g_quit = 1; break; }
+        }
+        if (g_quit) break;
+        if (wl_display_flush(g_host.display) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(g_host.display);
+            g_quit = 1;
+            break;
+        }
 
         struct pollfd pfds[3] = {
             { .fd = wl_fd, .events = POLLIN },
@@ -1397,24 +1440,33 @@ int main(int argc, char **argv) {
         };
         int nfds = (g_host.theme_ifd >= 0) ? 3 : 2;
         int pr = poll(pfds, nfds, 100);
+        if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            wl_display_cancel_read(g_host.display);
+            g_quit = 1;
+            break;
+        }
         if (pr > 0 && (pfds[0].revents & POLLIN)) {
-            wl_display_read_events(g_host.display);
-            wl_display_dispatch_pending(g_host.display);
+            if (wl_display_read_events(g_host.display) < 0 ||
+                wl_display_dispatch_pending(g_host.display) < 0) {
+                g_quit = 1;
+                break;
+            }
         } else {
             wl_display_cancel_read(g_host.display);
         }
 
-        /* Live Omarchy theme hot-reload via inotify */
+        /* Live Omarchy theme hot-reload via inotify (re-arms watches after symlink/dir replacement) */
         if (pr > 0 && nfds == 3 && (pfds[2].revents & POLLIN)) {
             char ibuf[2048];
             while (read(g_host.theme_ifd, ibuf, sizeof(ibuf)) > 0) {}
+            add_theme_watches(g_host.theme_ifd);
             OmTheme next_t;
             memset(&next_t, 0, sizeof(next_t));
             om_theme_load(&next_t);
             if (next_t.token_count > 0) {
                 g_host.theme = next_t;
                 apply_theme_to_js(g_host.js, &g_host.theme);
-                JSStringRef em = JSStringCreateWithUTF8CString("ambient._emit('theme', ambient.theme);");
+                JSStringRef em = JSStringCreateWithUTF8CString("__jsgl_emit_ambient('theme', ambient.theme);");
                 JSEvaluateScript(g_host.js, em, NULL, NULL, 1, NULL);
                 JSStringRelease(em);
             }
@@ -1442,7 +1494,9 @@ int main(int argc, char **argv) {
                     if (bat && strncmp(g_host.battery_mode, "20", 2) == 0 && want_fps > 20) want_fps = 20;
                     update_timer_fps(tfd, want_fps);
                     populate_ambient_env(g_host.js);
-                    JSStringRef em = JSStringCreateWithUTF8CString("ambient._emit('battery', ambient.onBattery);");
+                    JSStringRef em = JSStringCreateWithUTF8CString(
+                        "__jsgl_emit_ambient('power', { onBattery: ambient.onBattery });"
+                        "__jsgl_emit_ambient('fps', ambient.fps);");
                     JSEvaluateScript(g_host.js, em, NULL, NULL, 1, NULL);
                     JSStringRelease(em);
                 }
@@ -1466,7 +1520,7 @@ int main(int argc, char **argv) {
             }
             double js_ms = jsgl_now_ms() - f0;
 
-            /* Gate B probation: verify WebGL2 context + draw call + 0 tripwires before presenting */
+            /* Gate B probation: verify WebGL2 context + draw call + 0 tripwires within 2s before presenting */
             if (!g_host.probation_passed) {
                 const char *tw = g_host.tripwire_hit ? g_host.tripwire_reason : jsgl_webgl2_tripwire_reason(g_host.gl);
                 if (tw) {
@@ -1476,9 +1530,9 @@ int main(int argc, char **argv) {
                 if (g_host.gl && jsgl_webgl2_draw_count(g_host.gl) > 0) {
                     g_host.probation_passed = true;
                     write_stamp("ok");
-                } else if (frames >= 3 || (jsgl_now_ms() - bench_t0) > 2000.0) {
+                } else if ((jsgl_now_ms() - bench_t0) > 2000.0) {
                     close(tfd);
-                    return fallback_or_exit75("no WebGL2 draw calls during probation");
+                    return fallback_or_exit75("no WebGL2 draw calls during 2s probation");
                 }
             }
 
@@ -1542,6 +1596,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* On clean SIGTERM/SIGINT before probation finished, clear stale "trying" stamp */
+    if (g_quit && !g_host.probation_passed && g_host.stamp_path[0]) {
+        unlink(g_host.stamp_path);
+    }
     close(tfd);
     teardown_host();
     return 0;

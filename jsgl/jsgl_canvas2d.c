@@ -355,6 +355,8 @@ typedef struct {
     cairo_pattern_t *stroke_grad;
     double line_width;
     double global_alpha;
+    cairo_line_join_t line_join;
+    cairo_line_cap_t line_cap;
     char font[128];
     char text_align[16];
     char text_baseline[16];
@@ -370,6 +372,7 @@ struct JsglCanvas2D {
     int width;
     int height;
     bool uploaded_to_gl;
+    bool has_clip;
     uint64_t last_mutate_frame;
     uint32_t *rle_words;          /* Pairs: (count, argb32_pixel) */
     size_t rle_pairs;
@@ -404,6 +407,8 @@ static void c2d_state_init(C2dState *st) {
     st->stroke_color = (JsglColor){0, 0, 0, 1};
     st->line_width = 1.0;
     st->global_alpha = 1.0;
+    st->line_join = CAIRO_LINE_JOIN_MITER;
+    st->line_cap = CAIRO_LINE_CAP_BUTT;
     snprintf(st->font, sizeof(st->font), "10px sans-serif");
     snprintf(st->text_align, sizeof(st->text_align), "start");
     snprintf(st->text_baseline, sizeof(st->text_baseline), "alphabetic");
@@ -472,13 +477,14 @@ static bool c2d_wake(JsglCanvas2D *c) {
 static JsglCanvas2D *c2d_live_mutate(JSObjectRef obj) {
     JsglCanvas2D *c = JSObjectGetPrivate(obj);
     if (!c || !c2d_wake(c)) return NULL;
+    c->uploaded_to_gl = false;
     c->last_mutate_frame = jsgl_host_frame_no();
     return c;
 }
 
 /* Compress idle uploaded Cairo surface to word-RLE and release backing pages. */
 static size_t c2d_hibernate(JsglCanvas2D *c) {
-    if (!c || !c->surface) return 0;
+    if (!c || !c->surface || c->sp > 0 || c->has_clip) return 0;
     cairo_surface_flush(c->surface);
     const uint8_t *base = cairo_image_surface_get_data(c->surface);
     int stride = cairo_image_surface_get_stride(c->surface);
@@ -568,6 +574,7 @@ static void c2d_reset_dims_lazy(JsglCanvas2D *c, int w, int h) {
     free(c->rle_words); c->rle_words = NULL; c->rle_pairs = 0;
     c->has_saved_ctm = false;
     c->uploaded_to_gl = false;
+    c->has_clip = false;
     while (c->sp > 0) c2d_state_clear(&c->stack[--c->sp]);
     c2d_state_clear(&c->st);
     c2d_state_init(&c->st);
@@ -604,6 +611,8 @@ static void c2d_paint_with_alpha(JsglCanvas2D *c, bool is_stroke, bool preserve)
     c2d_apply_source(c, is_stroke);
     if (is_stroke) {
         cairo_set_line_width(c->cr, c->st.line_width);
+        cairo_set_line_join(c->cr, c->st.line_join);
+        cairo_set_line_cap(c->cr, c->st.line_cap);
         if (preserve) cairo_stroke_preserve(c->cr);
         else cairo_stroke(c->cr);
     } else {
@@ -685,15 +694,19 @@ static JSValueRef c2d_clear_rect(JSContextRef ctx, JSObjectRef fn, JSObjectRef t
     if (!c || argc < 4) return JSValueMakeUndefined(ctx);
     double x = jsgl_to_f64(ctx, argv[0], 0), y = jsgl_to_f64(ctx, argv[1], 0);
     double w = jsgl_to_f64(ctx, argv[2], 0), h = jsgl_to_f64(ctx, argv[3], 0);
-    /* Fast path: full-canvas clearRect on unallocated/hibernated canvas skips decompression */
-    if (!c->surface && x <= 0 && y <= 0 && x + w >= c->width && y + h >= c->height) {
+    /* Fast path: full-canvas clearRect on unallocated/hibernated identity canvas skips decompression */
+    if (!c->surface && !c->has_saved_ctm && c->sp == 0 && !c->has_clip &&
+        x <= 0 && y <= 0 && x + w >= c->width && y + h >= c->height) {
         free(c->rle_words); c->rle_words = NULL; c->rle_pairs = 0;
+        c->uploaded_to_gl = false;
         c->last_mutate_frame = jsgl_host_frame_no();
         return JSValueMakeUndefined(ctx);
     }
     if (!c2d_wake(c)) return JSValueMakeUndefined(ctx);
+    c->uploaded_to_gl = false;
     c->last_mutate_frame = jsgl_host_frame_no();
     cairo_save(c->cr);
+    cairo_new_path(c->cr);
     cairo_set_operator(c->cr, CAIRO_OPERATOR_CLEAR);
     cairo_rectangle(c->cr, x, y, w, h);
     cairo_fill(c->cr);
@@ -729,8 +742,8 @@ static JSValueRef c2d_save(JSContextRef ctx, JSObjectRef fn, JSObjectRef this_ob
     (void)fn; (void)argc; (void)argv; (void)exc;
     JsglCanvas2D *c = c2d_live_mutate(this_obj);
     if (!c) return JSValueMakeUndefined(ctx);
-    cairo_save(c->cr);
     if (c->sp < C2D_STACK_MAX) {
+        cairo_save(c->cr);
         memset(&c->stack[c->sp], 0, sizeof(C2dState));
         c2d_state_copy(&c->stack[c->sp], &c->st);
         c->sp++;
@@ -742,11 +755,12 @@ static JSValueRef c2d_restore(JSContextRef ctx, JSObjectRef fn, JSObjectRef this
     (void)fn; (void)argc; (void)argv; (void)exc;
     JsglCanvas2D *c = c2d_live_mutate(this_obj);
     if (!c) return JSValueMakeUndefined(ctx);
-    cairo_restore(c->cr);
     if (c->sp > 0) {
+        cairo_restore(c->cr);
         c->sp--;
         c2d_state_copy(&c->st, &c->stack[c->sp]);
         c2d_state_clear(&c->stack[c->sp]);
+        if (c->sp == 0) c->has_clip = false;
     }
     return JSValueMakeUndefined(ctx);
 }
@@ -886,6 +900,7 @@ static JSValueRef c2d_clip(JSContextRef ctx, JSObjectRef fn, JSObjectRef this_ob
         if (p && p->svg_d) cairo_apply_svg_path(c->cr, p->svg_d);
     }
     cairo_clip(c->cr);
+    c->has_clip = true;
     return JSValueMakeUndefined(ctx);
 }
 
@@ -982,6 +997,7 @@ static JSValueRef c2d_draw_image(JSContextRef ctx, JSObjectRef fn, JSObjectRef t
     if (!c || argc < 3 || !JSValueIsObject(ctx, argv[0])) return JSValueMakeUndefined(ctx);
     JsglCanvas2D *src = jsgl_canvas2d_from_canvas_obj(ctx, (JSObjectRef)argv[0]);
     if (!src || !c2d_wake(src)) return JSValueMakeUndefined(ctx);
+    src->last_mutate_frame = jsgl_host_frame_no();
     cairo_surface_flush(src->surface);
 
     double sx = 0, sy = 0, sw = src->width, sh = src->height;
@@ -1050,17 +1066,17 @@ static bool c2d_set_property(JSContextRef ctx, JSObjectRef obj, JSStringRef prop
     }
     if (strcmp(name, "lineJoin") == 0) {
         char *s = jsgl_val_to_cstr(ctx, val);
-        if (strcmp(s, "round") == 0) cairo_set_line_join(c->cr, CAIRO_LINE_JOIN_ROUND);
-        else if (strcmp(s, "bevel") == 0) cairo_set_line_join(c->cr, CAIRO_LINE_JOIN_BEVEL);
-        else cairo_set_line_join(c->cr, CAIRO_LINE_JOIN_MITER);
+        if (strcmp(s, "round") == 0) c->st.line_join = CAIRO_LINE_JOIN_ROUND;
+        else if (strcmp(s, "bevel") == 0) c->st.line_join = CAIRO_LINE_JOIN_BEVEL;
+        else c->st.line_join = CAIRO_LINE_JOIN_MITER;
         free(s);
         return true;
     }
     if (strcmp(name, "lineCap") == 0) {
         char *s = jsgl_val_to_cstr(ctx, val);
-        if (strcmp(s, "round") == 0) cairo_set_line_cap(c->cr, CAIRO_LINE_CAP_ROUND);
-        else if (strcmp(s, "square") == 0) cairo_set_line_cap(c->cr, CAIRO_LINE_CAP_SQUARE);
-        else cairo_set_line_cap(c->cr, CAIRO_LINE_CAP_BUTT);
+        if (strcmp(s, "round") == 0) c->st.line_cap = CAIRO_LINE_CAP_ROUND;
+        else if (strcmp(s, "square") == 0) c->st.line_cap = CAIRO_LINE_CAP_SQUARE;
+        else c->st.line_cap = CAIRO_LINE_CAP_BUTT;
         free(s);
         return true;
     }
