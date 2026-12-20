@@ -23,12 +23,15 @@
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 #include <dirent.h>
+
+extern char **environ;
 
 static volatile sig_atomic_t g_quit = 0;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
@@ -56,6 +59,12 @@ void jsgl_log_exception(JSContextRef ctx, JSValueRef exc, const char *where) {
 /* ---- Global host state ---- */
 
 typedef struct {
+    uint32_t id;
+    struct wl_output *wl;
+    char name[64];
+} JsglOutputSlot;
+
+typedef struct {
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_compositor *compositor;
@@ -65,7 +74,10 @@ typedef struct {
     struct wl_seat *seat;
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
+    JsglOutputSlot outputs[16];
+    int output_count;
     struct wl_output *target_output;
+    uint32_t target_output_id;
     char target_output_name[64];
 
     struct wl_surface *surface;
@@ -92,17 +104,41 @@ typedef struct {
     bool frame_pending;
     bool screensaver;
     bool vibes_mode;
+    bool no_cap;
     int target_fps;
+    int effective_fps;
+    bool on_battery;
+    char pause_mode[32];
+    char battery_mode[32];
+    char source_name[128];
     double t0_ms;
 
     JSGlobalContextRef js;
     JsglGlContext *gl;
     JSObjectRef gl_js_obj;
     JSObjectRef gl_canvas;
+    JSObjectRef ptr_dispatch_fn;
+    JSObjectRef key_dispatch_fn;
     JsglPage page;
     OmTheme theme;
     OmFpsHud fps_hud;
     bool shader_trimmed;
+
+    /* Probation (Gate B) & fallback */
+    uint64_t frame_no;
+    size_t native_churn_bytes;
+    double last_trim_ms;
+    bool probation_passed;
+    bool tripwire_hit;
+    char tripwire_reason[160];
+    char fallback_bin[PATH_MAX];
+    char fallback_preload[PATH_MAX];
+    char stamp_path[PATH_MAX];
+    int orig_argc;
+    char **orig_argv;
+
+    /* Live theme inotify */
+    int theme_ifd;
 
     int bench_frames;
     char dump_frame_path[PATH_MAX];
@@ -110,10 +146,25 @@ typedef struct {
 
 static Host g_host;
 
+uint64_t jsgl_host_frame_no(void) { return g_host.frame_no; }
+
+void jsgl_host_tripwire(const char *reason) {
+    g_host.tripwire_hit = true;
+    if (reason && !g_host.tripwire_reason[0]) {
+        snprintf(g_host.tripwire_reason, sizeof(g_host.tripwire_reason), "%s", reason);
+    }
+}
+
+void jsgl_host_note_native_churn(size_t bytes) {
+    g_host.native_churn_bytes += bytes;
+}
+
 /* ---- Telemetry helpers (/proc/self/smaps_rollup + fdinfo GEM) ---- */
 
-static void read_self_memory(double *pss_mib, double *anon_mib, double *file_mib, double *gem_mib) {
+static void read_self_memory(double *pss_mib, double *anon_mib, double *file_mib,
+                             double *gem_mib, double *gem_net_mib) {
     *pss_mib = *anon_mib = *file_mib = *gem_mib = 0.0;
+    if (gem_net_mib) *gem_net_mib = 0.0;
     FILE *f = fopen("/proc/self/smaps_rollup", "r");
     if (f) {
         char line[256];
@@ -128,8 +179,7 @@ static void read_self_memory(double *pss_mib, double *anon_mib, double *file_mib
     DIR *d = opendir("/proc/self/fdinfo");
     if (d) {
         struct dirent *de;
-        double total_kb = 0.0;
-        /* Deduplicate drm-client-id so multiple fds to same DRM client aren't double-counted */
+        double total_kb = 0.0, shared_kb = 0.0;
         long seen_clients[64];
         int seen_n = 0;
         while ((de = readdir(d)) != NULL) {
@@ -140,7 +190,7 @@ static void read_self_memory(double *pss_mib, double *anon_mib, double *file_mib
             if (!ff) continue;
             char line[256];
             long cid = -1;
-            double fd_kb = 0.0;
+            double fd_kb = 0.0, fd_sh_kb = 0.0;
             while (fgets(line, sizeof(line), ff)) {
                 long long v = 0;
                 char unit[16] = {0};
@@ -158,6 +208,18 @@ static void read_self_memory(double *pss_mib, double *anon_mib, double *file_mib
                             else fd_kb += (double)v / 1024.0;
                         }
                     }
+                } else if (strncmp(line, "drm-shared-", 11) == 0 &&
+                           strncmp(line, "drm-shared-stolen-", 18) != 0) {
+                    const char *colon = strchr(line, ':');
+                    if (colon) {
+                        int n = sscanf(colon + 1, " %lld %15s", &v, unit);
+                        if (n >= 1 && v > 0) {
+                            if (n >= 2 && strncasecmp(unit, "MiB", 3) == 0) fd_sh_kb += (double)v * 1024.0;
+                            else if (n >= 2 && strncasecmp(unit, "KiB", 3) == 0) fd_sh_kb += (double)v;
+                            else if (n >= 2 && strncasecmp(unit, "GiB", 3) == 0) fd_sh_kb += (double)v * 1024.0 * 1024.0;
+                            else fd_sh_kb += (double)v / 1024.0;
+                        }
+                    }
                 }
             }
             fclose(ff);
@@ -167,11 +229,13 @@ static void read_self_memory(double *pss_mib, double *anon_mib, double *file_mib
                 if (!dup) {
                     if (seen_n < 64) seen_clients[seen_n++] = cid;
                     total_kb += fd_kb;
+                    shared_kb += fd_sh_kb;
                 }
             }
         }
         closedir(d);
         *gem_mib = total_kb / 1024.0;
+        if (gem_net_mib) *gem_net_mib = (total_kb > shared_kb ? total_kb - shared_kb : 0.0) / 1024.0;
     }
 }
 
@@ -299,8 +363,23 @@ static const char *JSGL_BOOTSTRAP_JS =
 "    static createObjectURL(){ return 'blob:ambient://0'; }\n"
 "    static revokeObjectURL(){}\n"
 "  };\n"
-"  G.TextEncoder = class TextEncoder { encode(s=''){ const b = []; for (let i = 0; i < s.length; i++) b.push(s.charCodeAt(i) & 0xff); return new Uint8Array(b); } };\n"
-"  G.TextDecoder = class TextDecoder { decode(buf){ if (!buf) return ''; const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer || buf); let s = ''; for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return s; } };\n"
+"  G.TextEncoder = class TextEncoder {\n"
+"    encode(s=''){\n"
+"      const u = unescape(encodeURIComponent(String(s)));\n"
+"      const b = new Uint8Array(u.length);\n"
+"      for (let i = 0; i < u.length; i++) b[i] = u.charCodeAt(i);\n"
+"      return b;\n"
+"    }\n"
+"  };\n"
+"  G.TextDecoder = class TextDecoder {\n"
+"    decode(buf){\n"
+"      if (!buf) return '';\n"
+"      const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength || buf.length || 0);\n"
+"      let s = '';\n"
+"      for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);\n"
+"      try { return decodeURIComponent(escape(s)); } catch { return s; }\n"
+"    }\n"
+"  };\n"
 "  G.matchMedia = function(q){ return { matches: false, media: String(q || ''), addEventListener(){}, removeEventListener(){}, addListener(){}, removeListener(){} }; };\n"
 "  G.ResizeObserver = class ResizeObserver { constructor(cb){ this._cb = cb; } observe(){} unobserve(){} disconnect(){} };\n"
 "  G.MutationObserver = class MutationObserver { constructor(cb){ this._cb = cb; } observe(){} disconnect(){} takeRecords(){ return []; } };\n"
@@ -493,14 +572,101 @@ static const char *JSGL_BOOTSTRAP_JS =
 "    createBufferSource(){ const n = new _Node(); n.buffer=null; return n; }\n"
 "  };\n"
 "  G.webkitAudioContext = G.AudioContext;\n"
-"  /* window.ambient theme bridge */\n"
+"  /* window.ambient v1 bridge + zero-eval input dispatchers */\n"
 "  const _ambListeners = Object.create(null);\n"
 "  G.ambient = {\n"
-"    theme: {},\n"
+"    version: 1, source: 'web', placement: 'background', output: '',\n"
+"    fps: 60, onBattery: false, scale: 1, settings: Object.create(null), theme: {},\n"
 "    on(ev, fn){ (_ambListeners[ev] || (_ambListeners[ev] = [])).push(fn); },\n"
-"    _emit(ev, data){ for (const fn of (_ambListeners[ev] || [])) fn(data); }\n"
+"    _emit(ev, data){ for (const fn of (_ambListeners[ev] || [])) { try { fn(data); } catch(e){ console.error(e); } } }\n"
+"  };\n"
+"  G.__jsgl_dispatch_ptr = function(type, x, y, btn, buttons){\n"
+"    const ev = new Event(type, { clientX: x, clientY: y, button: btn, buttons: buttons });\n"
+"    G.dispatchEvent(ev); doc.dispatchEvent(ev);\n"
+"  };\n"
+"  G.__jsgl_dispatch_key = function(type, code, key, repeat){\n"
+"    const ev = new Event(type, { code: code, key: key, repeat: !!repeat });\n"
+"    G.dispatchEvent(ev); doc.dispatchEvent(ev);\n"
 "  };\n"
 "})(globalThis);\n";
+
+static void populate_ambient_env(JSContextRef ctx) {
+    JSObjectRef global = JSContextGetGlobalObject(ctx);
+    JSValueRef amb_v = jsgl_get_prop(ctx, global, "ambient");
+    if (!amb_v || !JSValueIsObject(ctx, amb_v)) return;
+    JSObjectRef amb = (JSObjectRef)amb_v;
+    jsgl_set_prop(ctx, amb, "source", jsgl_str(ctx, g_host.source_name[0] ? g_host.source_name : "web"));
+    jsgl_set_prop(ctx, amb, "placement", jsgl_str(ctx, g_host.screensaver ? "screensaver" : "background"));
+    jsgl_set_prop(ctx, amb, "output", jsgl_str(ctx, g_host.target_output_name));
+    jsgl_set_num(ctx, amb, "fps", (double)(g_host.effective_fps > 0 ? g_host.effective_fps : g_host.target_fps));
+    jsgl_set_prop(ctx, amb, "onBattery", JSValueMakeBoolean(ctx, g_host.on_battery));
+    jsgl_set_num(ctx, amb, "scale", g_host.eff_scale > 0.0 ? g_host.eff_scale : g_host.scale);
+
+    /* Collect OMARCHY_AMBIENT_SETTING_* into ambient.settings (lowercased keys) */
+    JSObjectRef set_obj = JSObjectMake(ctx, NULL, NULL);
+    const char *pfx = "OMARCHY_AMBIENT_SETTING_";
+    size_t plen = strlen(pfx);
+    if (environ) {
+        for (char **ep = environ; *ep; ep++) {
+            if (strncmp(*ep, pfx, plen) != 0) continue;
+            const char *eq = strchr(*ep + plen, '=');
+            if (!eq) continue;
+            size_t klen = (size_t)(eq - (*ep + plen));
+            if (klen == 0 || klen >= 120) continue;
+            char key[128];
+            for (size_t i = 0; i < klen; i++) key[i] = (char)tolower((unsigned char)(*ep + plen)[i]);
+            key[klen] = '\0';
+            jsgl_set_prop(ctx, set_obj, key, jsgl_str(ctx, eq + 1));
+        }
+    }
+    jsgl_set_prop(ctx, amb, "settings", set_obj);
+}
+
+static bool detect_on_battery(void) {
+    const char *ps = getenv("OMARCHY_AMBIENT_POWER_SUPPLIES");
+    if (!ps || !ps[0]) ps = "/sys/class/power_supply";
+    DIR *d = opendir(ps);
+    if (!d) return false;
+    bool has_ac = false, ac_online = false;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char tp[320], op[320], buf[64];
+        snprintf(tp, sizeof(tp), "%s/%s/type", ps, de->d_name);
+        FILE *tf = fopen(tp, "r");
+        if (!tf) continue;
+        bool is_mains = fgets(buf, sizeof(buf), tf) && strncmp(buf, "Mains", 5) == 0;
+        fclose(tf);
+        if (!is_mains) continue;
+        has_ac = true;
+        snprintf(op, sizeof(op), "%s/%s/online", ps, de->d_name);
+        FILE *of = fopen(op, "r");
+        if (of) {
+            if (fgets(buf, sizeof(buf), of) && buf[0] == '1') ac_online = true;
+            fclose(of);
+        }
+    }
+    closedir(d);
+    return has_ac && !ac_online;
+}
+
+static int setup_theme_inotify(void) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return -1;
+    const char *home = getenv("HOME");
+    if (!home) return fd;
+    char p[PATH_MAX];
+    uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_ATTRIB | IN_DELETE_SELF;
+    snprintf(p, sizeof(p), "%s/.local/state/omarchy/current", home);
+    inotify_add_watch(fd, p, mask);
+    snprintf(p, sizeof(p), "%s/.local/state/omarchy/current/theme", home);
+    inotify_add_watch(fd, p, mask);
+    snprintf(p, sizeof(p), "%s/.config/omarchy/current", home);
+    inotify_add_watch(fd, p, mask);
+    snprintf(p, sizeof(p), "%s/.config/omarchy/current/theme", home);
+    inotify_add_watch(fd, p, mask);
+    return fd;
+}
 
 static void apply_theme_to_js(JSContextRef ctx, const OmTheme *theme) {
     JSObjectRef global = JSContextGetGlobalObject(ctx);
@@ -545,9 +711,12 @@ static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, doubl
             }
             fclose(mf);
         }
-        if (mem_kb > 0 && mem_kb <= 4500000L) eff = JSGL_JIT_OFF;
-        else if (!g_host.screensaver && mem_kb > 0 && mem_kb <= 9000000L) eff = JSGL_JIT_BASELINE;
-        else eff = g_host.screensaver ? JSGL_JIT_DFG : JSGL_JIT_OFF;
+        if (mem_kb > 0 && mem_kb <= 4500000L) {
+            /* Baseline JIT gives +30% FPS on old low-RAM Intel (Mini 2012) for only +5 MiB PSS */
+            eff = JSGL_JIT_BASELINE;
+        } else {
+            eff = g_host.vibes_mode ? JSGL_JIT_BASELINE : JSGL_JIT_OFF;
+        }
     }
 
     if (eff == JSGL_JIT_OFF) {
@@ -585,6 +754,8 @@ static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, doubl
     jsgl_set_num(g_host.js, global, "innerWidth", (double)logical_w);
     jsgl_set_num(g_host.js, global, "innerHeight", (double)logical_h);
     jsgl_set_num(g_host.js, global, "devicePixelRatio", scale);
+    g_host.ptr_dispatch_fn = (JSObjectRef)jsgl_get_prop(g_host.js, global, "__jsgl_dispatch_ptr");
+    g_host.key_dispatch_fn = (JSObjectRef)jsgl_get_prop(g_host.js, global, "__jsgl_dispatch_key");
     return true;
 }
 
@@ -596,10 +767,12 @@ static void update_surface_size(void) {
     int bh = (int)lround((double)g_host.logical_h * g_host.scale);
     if (bw < 1) bw = 1;
     if (bh < 1) bh = 1;
-    /* Cap buffer pixels near 1080p in wallpaper mode on 4K displays for low RAM/GPU */
+    /* Cap buffer pixels near 1080p in wallpaper mode (and 1440p in screensaver/vibes) unless --no-cap */
     double eff_scale = g_host.scale;
-    if (!g_host.screensaver && (int64_t)bw * bh > 2048LL * 1280LL) {
-        double ratio = sqrt((double)(1920LL * 1080LL) / (double)((int64_t)bw * bh));
+    int64_t max_px = g_host.screensaver ? (2560LL * 1440LL) : (2048LL * 1280LL);
+    double target_px = g_host.screensaver ? (2560.0 * 1440.0) : (1920.0 * 1080.0);
+    if (!g_host.no_cap && (int64_t)bw * bh > max_px) {
+        double ratio = sqrt(target_px / (double)((int64_t)bw * bh));
         bw = (int)lround(bw * ratio);
         bh = (int)lround(bh * ratio);
         eff_scale = (double)bw / (double)g_host.logical_w;
@@ -657,32 +830,47 @@ static const struct wp_fractional_scale_v1_listener g_frac_listener = {
     .preferred_scale = on_frac_scale,
 };
 
+static double g_ptr_x = 0, g_ptr_y = 0;
+static uint32_t g_ptr_buttons = 0;
+
 static void on_ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
-    (void)d; (void)p; (void)ser; (void)s; (void)x; (void)y;
+    (void)d; (void)p; (void)ser; (void)s;
+    g_ptr_x = wl_fixed_to_double(x);
+    g_ptr_y = wl_fixed_to_double(y);
 }
 static void on_ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *s) {
     (void)d; (void)p; (void)ser; (void)s;
 }
 static void on_ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t sx, wl_fixed_t sy) {
     (void)d; (void)p; (void)t;
-    if (!g_host.js) return;
-    double x = wl_fixed_to_double(sx), y = wl_fixed_to_double(sy);
-    char code[160];
-    snprintf(code, sizeof(code),
-             "dispatchEvent(new Event('pointermove',{clientX:%.2f,clientY:%.2f,buttons:0}));", x, y);
-    JSStringRef s = JSStringCreateWithUTF8CString(code);
-    JSEvaluateScript(g_host.js, s, NULL, NULL, 1, NULL);
-    JSStringRelease(s);
+    g_ptr_x = wl_fixed_to_double(sx);
+    g_ptr_y = wl_fixed_to_double(sy);
+    if (!g_host.js || !g_host.ptr_dispatch_fn) return;
+    JSValueRef args[5] = {
+        jsgl_str(g_host.js, "pointermove"),
+        JSValueMakeNumber(g_host.js, g_ptr_x),
+        JSValueMakeNumber(g_host.js, g_ptr_y),
+        JSValueMakeNumber(g_host.js, 0),
+        JSValueMakeNumber(g_host.js, (double)g_ptr_buttons),
+    };
+    JSObjectCallAsFunction(g_host.js, g_host.ptr_dispatch_fn, NULL, 5, args, NULL);
 }
 static void on_ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t btn, uint32_t state) {
-    (void)d; (void)p; (void)ser; (void)t; (void)btn;
-    if (!g_host.js) return;
+    (void)d; (void)p; (void)ser; (void)t;
+    if (!g_host.js || !g_host.ptr_dispatch_fn) return;
+    int js_btn = (btn == 0x110) ? 0 : (btn == 0x112) ? 1 : (btn == 0x111) ? 2 : 0;
+    uint32_t mask = (js_btn == 0) ? 1u : (js_btn == 2) ? 2u : 4u;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) g_ptr_buttons |= mask;
+    else g_ptr_buttons &= ~mask;
     const char *ev = (state == WL_POINTER_BUTTON_STATE_PRESSED) ? "pointerdown" : "pointerup";
-    char code[128];
-    snprintf(code, sizeof(code), "dispatchEvent(new Event('%s',{button:0}));", ev);
-    JSStringRef s = JSStringCreateWithUTF8CString(code);
-    JSEvaluateScript(g_host.js, s, NULL, NULL, 1, NULL);
-    JSStringRelease(s);
+    JSValueRef args[5] = {
+        jsgl_str(g_host.js, ev),
+        JSValueMakeNumber(g_host.js, g_ptr_x),
+        JSValueMakeNumber(g_host.js, g_ptr_y),
+        JSValueMakeNumber(g_host.js, (double)js_btn),
+        JSValueMakeNumber(g_host.js, (double)g_ptr_buttons),
+    };
+    JSObjectCallAsFunction(g_host.js, g_host.ptr_dispatch_fn, NULL, 5, args, NULL);
 }
 static void on_ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) { (void)d; (void)p; (void)t; (void)a; (void)v; }
 static void on_ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
@@ -737,12 +925,15 @@ static void on_kb_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, 
             break;
     }
     const char *ev = (state == WL_KEYBOARD_KEY_STATE_PRESSED) ? "keydown" : "keyup";
-    char js_ev[256];
-    snprintf(js_ev, sizeof(js_ev), "dispatchEvent(new Event('%s',{code:'%s',key:'%s',repeat:false}));",
-             ev, code_str, key_str[0] == '\'' ? "" : key_str);
-    JSStringRef s = JSStringCreateWithUTF8CString(js_ev);
-    JSEvaluateScript(g_host.js, s, NULL, NULL, 1, NULL);
-    JSStringRelease(s);
+    if (g_host.key_dispatch_fn) {
+        JSValueRef args[4] = {
+            jsgl_str(g_host.js, ev),
+            jsgl_str(g_host.js, code_str),
+            jsgl_str(g_host.js, key_str),
+            JSValueMakeBoolean(g_host.js, false),
+        };
+        JSObjectCallAsFunction(g_host.js, g_host.key_dispatch_fn, NULL, 4, args, NULL);
+    }
 }
 static void on_kb_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
     (void)d; (void)k; (void)ser;
@@ -768,6 +959,37 @@ static void on_seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
 static void on_seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
 static const struct wl_seat_listener g_seat_listener = { .capabilities = on_seat_caps, .name = on_seat_name };
 
+static void on_out_geom(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sp, const char *mk, const char *md, int32_t tr) {
+    (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sp; (void)mk; (void)md; (void)tr;
+}
+static void on_out_mode(void *d, struct wl_output *o, uint32_t f, int32_t w, int32_t h, int32_t r) {
+    (void)d; (void)o; (void)f; (void)w; (void)h; (void)r;
+}
+static void on_out_done(void *d, struct wl_output *o) { (void)d; (void)o; }
+static void on_out_scale(void *d, struct wl_output *o, int32_t f) { (void)d; (void)o; (void)f; }
+static void on_out_name(void *d, struct wl_output *o, const char *name) {
+    JsglOutputSlot *slot = (JsglOutputSlot *)d;
+    if (!slot || !name) return;
+    snprintf(slot->name, sizeof(slot->name), "%s", name);
+    if (g_host.target_output_name[0] && strcmp(name, g_host.target_output_name) == 0) {
+        g_host.target_output = o;
+        g_host.target_output_id = slot->id;
+    }
+}
+static void on_out_desc(void *d, struct wl_output *o, const char *desc) { (void)d; (void)o; (void)desc; }
+static const struct wl_output_listener g_out_listener = {
+    .geometry = on_out_geom, .mode = on_out_mode, .done = on_out_done,
+    .scale = on_out_scale, .name = on_out_name, .description = on_out_desc,
+};
+
+static void on_frame_done(void *d, struct wl_callback *cb, uint32_t time) {
+    (void)d; (void)time;
+    wl_callback_destroy(cb);
+    g_host.frame_cb = NULL;
+    g_host.frame_pending = false;
+}
+static const struct wl_callback_listener g_frame_listener = { .done = on_frame_done };
+
 static void on_reg_global(void *d, struct wl_registry *reg, uint32_t id, const char *iface, uint32_t ver) {
     (void)d;
     if (strcmp(iface, wl_compositor_interface.name) == 0) {
@@ -781,9 +1003,18 @@ static void on_reg_global(void *d, struct wl_registry *reg, uint32_t id, const c
     } else if (strcmp(iface, wl_seat_interface.name) == 0 && !g_host.seat) {
         g_host.seat = wl_registry_bind(reg, id, &wl_seat_interface, ver < 5 ? ver : 5);
         wl_seat_add_listener(g_host.seat, &g_seat_listener, NULL);
+    } else if (strcmp(iface, wl_output_interface.name) == 0 && g_host.output_count < 16) {
+        JsglOutputSlot *slot = &g_host.outputs[g_host.output_count++];
+        slot->id = id;
+        slot->name[0] = '\0';
+        slot->wl = wl_registry_bind(reg, id, &wl_output_interface, ver < 4 ? ver : 4);
+        wl_output_add_listener(slot->wl, &g_out_listener, slot);
     }
 }
-static void on_reg_remove(void *d, struct wl_registry *r, uint32_t id) { (void)d; (void)r; (void)id; }
+static void on_reg_remove(void *d, struct wl_registry *r, uint32_t id) {
+    (void)d; (void)r;
+    if (g_host.target_output_id != 0 && id == g_host.target_output_id) g_quit = 1;
+}
 static const struct wl_registry_listener g_reg_listener = { .global = on_reg_global, .global_remove = on_reg_remove };
 
 static bool init_wayland_and_egl(void) {
@@ -807,7 +1038,7 @@ static bool init_wayland_and_egl(void) {
     g_host.surface = wl_compositor_create_surface(g_host.compositor);
     uint32_t layer = g_host.screensaver ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
     g_host.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
-        g_host.layer_shell, g_host.surface, NULL, layer,
+        g_host.layer_shell, g_host.surface, g_host.target_output, layer,
         g_host.screensaver ? "omarchy-ambient-screensaver" : "omarchy-ambient-jsgl");
     zwlr_layer_surface_v1_set_anchor(g_host.layer_surface,
         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
@@ -844,8 +1075,19 @@ static bool init_wayland_and_egl(void) {
         fprintf(stderr, "jsgl: eglChooseConfig failed\n");
         return false;
     }
-    EGLint ctx_attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
-    g_host.egl_ctx = eglCreateContext(g_host.egl_dpy, g_host.egl_cfg, EGL_NO_CONTEXT, ctx_attrs);
+    const char *egl_exts = eglQueryString(g_host.egl_dpy, EGL_EXTENSIONS);
+    bool has_robust = egl_exts && strstr(egl_exts, "EGL_EXT_create_context_robustness") != NULL;
+    EGLint ctx_attrs_robust[] = {
+        EGL_CONTEXT_CLIENT_VERSION, 3,
+        EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT, EGL_TRUE,
+        EGL_NONE
+    };
+    EGLint ctx_attrs_plain[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+    g_host.egl_ctx = eglCreateContext(g_host.egl_dpy, g_host.egl_cfg, EGL_NO_CONTEXT,
+                                      has_robust ? ctx_attrs_robust : ctx_attrs_plain);
+    if (g_host.egl_ctx == EGL_NO_CONTEXT && has_robust) {
+        g_host.egl_ctx = eglCreateContext(g_host.egl_dpy, g_host.egl_cfg, EGL_NO_CONTEXT, ctx_attrs_plain);
+    }
     if (g_host.egl_ctx == EGL_NO_CONTEXT) {
         fprintf(stderr, "jsgl: eglCreateContext GLES3 failed\n");
         return false;
@@ -858,6 +1100,67 @@ static bool init_wayland_and_egl(void) {
     }
     eglSwapInterval(g_host.egl_dpy, 0);
     return true;
+}
+
+static void teardown_host(void) {
+    if (g_host.theme_ifd >= 0) { close(g_host.theme_ifd); g_host.theme_ifd = -1; }
+    if (g_host.js) {
+        if (g_host.gl_canvas) { JSValueUnprotect(g_host.js, g_host.gl_canvas); g_host.gl_canvas = NULL; }
+        if (g_host.gl_js_obj) { JSValueUnprotect(g_host.js, g_host.gl_js_obj); g_host.gl_js_obj = NULL; }
+        jsgl_webgl2_destroy(g_host.gl); g_host.gl = NULL;
+        jsgl_page_free(&g_host.page);
+        JSGlobalContextRelease(g_host.js); g_host.js = NULL;
+    }
+    if (g_host.egl_dpy != EGL_NO_DISPLAY) {
+        eglMakeCurrent(g_host.egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (g_host.egl_surf != EGL_NO_SURFACE) eglDestroySurface(g_host.egl_dpy, g_host.egl_surf);
+        if (g_host.egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(g_host.egl_dpy, g_host.egl_ctx);
+        eglTerminate(g_host.egl_dpy);
+        g_host.egl_dpy = EGL_NO_DISPLAY;
+    }
+    if (g_host.frame_cb) { wl_callback_destroy(g_host.frame_cb); g_host.frame_cb = NULL; }
+    if (g_host.egl_win) { wl_egl_window_destroy(g_host.egl_win); g_host.egl_win = NULL; }
+    if (g_host.layer_surface) { zwlr_layer_surface_v1_destroy(g_host.layer_surface); g_host.layer_surface = NULL; }
+    if (g_host.viewport) { wp_viewport_destroy(g_host.viewport); g_host.viewport = NULL; }
+    if (g_host.frac_scale) { wp_fractional_scale_v1_destroy(g_host.frac_scale); g_host.frac_scale = NULL; }
+    if (g_host.surface) { wl_surface_destroy(g_host.surface); g_host.surface = NULL; }
+    if (g_host.display) { wl_display_disconnect(g_host.display); g_host.display = NULL; }
+}
+
+static void write_stamp(const char *status) {
+    if (!g_host.stamp_path[0]) return;
+    FILE *f = fopen(g_host.stamp_path, "w");
+    if (f) { fprintf(f, "%s\n", status); fclose(f); }
+}
+
+static int fallback_or_exit75(const char *reason) {
+    fprintf(stderr, "omarchy-ambient-jsgl: fallback (%s)\n", reason ? reason : "gate");
+    write_stamp("fallback");
+    teardown_host();
+    if (g_host.fallback_bin[0] && access(g_host.fallback_bin, X_OK) == 0) {
+        unsetenv("OMARCHY_AMBIENT_JSGL_FALLBACK");
+        if (g_host.fallback_preload[0]) setenv("LD_PRELOAD", g_host.fallback_preload, 1);
+        char **av = calloc((size_t)g_host.orig_argc + 1, sizeof(char *));
+        av[0] = g_host.fallback_bin;
+        int n = 1;
+        for (int i = 1; i < g_host.orig_argc; i++) {
+            /* Strip jsgl-only flags before exec'ing omarchy-ambient-web */
+            if (strncmp(g_host.orig_argv[i], "--jit=", 6) == 0 ||
+                strcmp(g_host.orig_argv[i], "--no-cap") == 0 ||
+                strcmp(g_host.orig_argv[i], "--vibes") == 0) continue;
+            if ((strcmp(g_host.orig_argv[i], "--fps") == 0 ||
+                 strcmp(g_host.orig_argv[i], "--bench-frames") == 0 ||
+                 strcmp(g_host.orig_argv[i], "--dump-frame") == 0) && i + 1 < g_host.orig_argc) {
+                i++;
+                continue;
+            }
+            av[n++] = g_host.orig_argv[i];
+        }
+        av[n] = NULL;
+        execv(g_host.fallback_bin, av);
+        perror("omarchy-ambient-jsgl: execv fallback failed");
+    }
+    return 75;
 }
 
 /* ---- Pure CPU self-test (safe on NODE, zero GPU/Wayland) ---- */
@@ -876,8 +1179,8 @@ static int run_self_test(void) {
     if (!jsgl_esm_self_test(g_host.js)) { fprintf(stderr, "FAIL esm_self_test\n"); return 1; }
     printf("ok   ESM static linker (including real three.module.js + three.core.js)\n");
 
-    double pss = 0, anon = 0, fl = 0, gem = 0;
-    read_self_memory(&pss, &anon, &fl, &gem);
+    double pss = 0, anon = 0, fl = 0, gem = 0, gem_net = 0;
+    read_self_memory(&pss, &anon, &fl, &gem, &gem_net);
     printf("ok   CPU self-test memory: PSS=%.1f MiB (anon=%.1f, file=%.1f)\n", pss, anon, fl);
     JSGlobalContextRelease(g_host.js);
     printf("jsgl self-test: PASS\n");
@@ -900,17 +1203,112 @@ static char *find_ambient_web_dir(const char *argv0) {
     return NULL;
 }
 
+static bool resolve_html_target(const char *arg_path, char *out_path, size_t out_sz) {
+    struct stat st;
+    if (arg_path && arg_path[0]) {
+        if (stat(arg_path, &st) == 0 && S_ISREG(st.st_mode)) {
+            snprintf(out_path, out_sz, "%s", arg_path);
+            return true;
+        }
+        const char *sdir = getenv("OMARCHY_AMBIENT_SOURCE_DIR");
+        if (sdir && sdir[0]) {
+            snprintf(out_path, out_sz, "%s/%s", sdir, arg_path);
+            if (stat(out_path, &st) == 0 && S_ISREG(st.st_mode)) return true;
+            snprintf(out_path, out_sz, "%s/%s/index.html", sdir, arg_path);
+            if (stat(out_path, &st) == 0 && S_ISREG(st.st_mode)) return true;
+        }
+        return false;
+    }
+    const char *sdir = getenv("OMARCHY_AMBIENT_SOURCE_DIR");
+    if (sdir && sdir[0]) {
+        snprintf(out_path, out_sz, "%s/index.html", sdir);
+        if (stat(out_path, &st) == 0 && S_ISREG(st.st_mode)) return true;
+    }
+    return false;
+}
+
+static int run_check(void) {
+    jsc_options_set_boolean("useJIT", FALSE);
+    JSGlobalContextRef ctx = JSGlobalContextCreate(NULL);
+    if (!ctx) return 1;
+    JSGlobalContextRelease(ctx);
+    return 0;
+}
+
+static int run_probe(const char *argv0, const char *arg_path) {
+    char target[PATH_MAX];
+    if (!resolve_html_target(arg_path, target, sizeof(target))) {
+        fprintf(stderr, "jsgl --probe: cannot resolve html target '%s'\n", arg_path ? arg_path : "");
+        return 75;
+    }
+    jsc_options_set_boolean("useJIT", FALSE);
+    JSGlobalContextRef ctx = JSGlobalContextCreate(NULL);
+    if (!ctx) return 75;
+    char *web_dir = find_ambient_web_dir(argv0);
+    char reason[256] = {0};
+    bool ok = jsgl_page_probe(ctx, target, web_dir, false, reason, sizeof(reason));
+    free(web_dir);
+    JSGlobalContextRelease(ctx);
+    if (!ok) {
+        fprintf(stderr, "jsgl --probe: fallback (%s)\n", reason);
+        return 75;
+    }
+    return 0;
+}
+
+static void update_timer_fps(int tfd, int fps) {
+    if (fps < 1) fps = 1;
+    if (fps > 120) fps = 120;
+    g_host.effective_fps = fps;
+    long ns_step = 1000000000L / fps;
+    struct itimerspec its = {
+        .it_interval = { .tv_sec = ns_step / 1000000000L, .tv_nsec = ns_step % 1000000000L },
+        .it_value = { .tv_sec = 0, .tv_nsec = 1000000L },
+    };
+    timerfd_settime(tfd, 0, &its, NULL);
+}
+
 int main(int argc, char **argv) {
     memset(&g_host, 0, sizeof(g_host));
+    g_host.theme_ifd = -1;
     g_host.t0_ms = jsgl_now_ms();
     g_host.target_fps = 60;
+    g_host.orig_argc = argc;
+    g_host.orig_argv = argv;
+    snprintf(g_host.pause_mode, sizeof(g_host.pause_mode), "%s",
+             getenv("OMARCHY_AMBIENT_PAUSE") ? getenv("OMARCHY_AMBIENT_PAUSE") : "stop");
+    snprintf(g_host.battery_mode, sizeof(g_host.battery_mode), "%s",
+             getenv("OMARCHY_AMBIENT_ON_BATTERY") ? getenv("OMARCHY_AMBIENT_ON_BATTERY") : "20fps");
+    if (getenv("OMARCHY_AMBIENT_OUTPUT"))
+        snprintf(g_host.target_output_name, sizeof(g_host.target_output_name), "%s", getenv("OMARCHY_AMBIENT_OUTPUT"));
+    if (getenv("OMARCHY_AMBIENT_SOURCE"))
+        snprintf(g_host.source_name, sizeof(g_host.source_name), "%s", getenv("OMARCHY_AMBIENT_SOURCE"));
+    if (getenv("OMARCHY_AMBIENT_PLACEMENT") && strcmp(getenv("OMARCHY_AMBIENT_PLACEMENT"), "screensaver") == 0)
+        g_host.screensaver = true;
+    if (getenv("OMARCHY_AMBIENT_WEB_MODE") && strcmp(getenv("OMARCHY_AMBIENT_WEB_MODE"), "vibes") == 0)
+        g_host.vibes_mode = true;
+    if (getenv("OMARCHY_AMBIENT_SETTING_FPS")) {
+        int f = atoi(getenv("OMARCHY_AMBIENT_SETTING_FPS"));
+        if (f > 0 && f <= 120) g_host.target_fps = f;
+    }
+    if (getenv("OMARCHY_AMBIENT_JSGL_FALLBACK"))
+        snprintf(g_host.fallback_bin, sizeof(g_host.fallback_bin), "%s", getenv("OMARCHY_AMBIENT_JSGL_FALLBACK"));
+    if (getenv("OMARCHY_AMBIENT_JSGL_FALLBACK_PRELOAD"))
+        snprintf(g_host.fallback_preload, sizeof(g_host.fallback_preload), "%s", getenv("OMARCHY_AMBIENT_JSGL_FALLBACK_PRELOAD"));
+    if (getenv("OMARCHY_AMBIENT_JSGL_STAMP"))
+        snprintf(g_host.stamp_path, sizeof(g_host.stamp_path), "%s", getenv("OMARCHY_AMBIENT_JSGL_STAMP"));
+
     JsglJitMode jit_mode = JSGL_JIT_AUTO;
-    const char *html_path = NULL;
+    const char *html_arg = NULL;
+    bool probe_mode = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--self-test") == 0) return run_self_test();
+        else if (strcmp(argv[i], "--check") == 0) return run_check();
+        else if (strcmp(argv[i], "--probe") == 0) probe_mode = true;
         else if (strcmp(argv[i], "--screensaver") == 0) g_host.screensaver = true;
         else if (strcmp(argv[i], "--vibes") == 0) g_host.vibes_mode = true;
+        else if (strcmp(argv[i], "--no-cap") == 0) g_host.no_cap = true;
         else if (strcmp(argv[i], "--jit=off") == 0) jit_mode = JSGL_JIT_OFF;
         else if (strcmp(argv[i], "--jit=baseline") == 0) jit_mode = JSGL_JIT_BASELINE;
         else if (strcmp(argv[i], "--jit=dfg") == 0) jit_mode = JSGL_JIT_DFG;
@@ -918,31 +1316,42 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) g_host.target_fps = atoi(argv[++i]);
         else if (strcmp(argv[i], "--bench-frames") == 0 && i + 1 < argc) g_host.bench_frames = atoi(argv[++i]);
         else if (strcmp(argv[i], "--dump-frame") == 0 && i + 1 < argc) snprintf(g_host.dump_frame_path, sizeof(g_host.dump_frame_path), "%s", argv[++i]);
-        else if (argv[i][0] != '-') html_path = argv[i];
+        else if (argv[i][0] != '-') html_arg = argv[i];
     }
 
-    if (!html_path) {
-        fprintf(stderr, "usage: omarchy-ambient-jsgl [--self-test] [--screensaver] [--jit=off|baseline|dfg|auto] [--fps N] [--bench-frames N] [--dump-frame out.png] <index.html>\n");
+    if (probe_mode) return run_probe(argv[0], html_arg);
+
+    char html_path[PATH_MAX];
+    if (!resolve_html_target(html_arg, html_path, sizeof(html_path))) {
+        fprintf(stderr, "usage: omarchy-ambient-jsgl [--check] [--probe] [--self-test] [--screensaver] [--no-cap] [--jit=off|baseline|dfg|auto] [--fps N] [--bench-frames N] [--dump-frame out.png] [index.html|choice]\n");
         return 2;
     }
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
 
-    if (!init_wayland_and_egl()) return 1;
+    if (!init_wayland_and_egl()) return fallback_or_exit75("wayland/egl init failed");
     if (!init_js_vm(jit_mode, g_host.logical_w, g_host.logical_h,
-                    g_host.eff_scale > 0.0 ? g_host.eff_scale : g_host.scale)) return 1;
+                    g_host.eff_scale > 0.0 ? g_host.eff_scale : g_host.scale)) {
+        return fallback_or_exit75("jsc vm init failed");
+    }
+
+    g_host.on_battery = detect_on_battery();
+    g_host.effective_fps = g_host.target_fps;
+    if (g_host.on_battery && strncmp(g_host.battery_mode, "20", 2) == 0 && g_host.effective_fps > 20)
+        g_host.effective_fps = 20;
 
     om_theme_load(&g_host.theme);
+    populate_ambient_env(g_host.js);
     apply_theme_to_js(g_host.js, &g_host.theme);
+    g_host.theme_ifd = setup_theme_inotify();
 
     char *web_dir = find_ambient_web_dir(argv[0]);
     char err[512] = {0};
     double t_load0 = jsgl_now_ms();
     if (!jsgl_page_load_and_run(g_host.js, &g_host.page, html_path, web_dir, err, sizeof(err))) {
-        fprintf(stderr, "omarchy-ambient-jsgl: load failed: %s\n", err);
         free(web_dir);
-        return 75;
+        return fallback_or_exit75(err);
     }
     free(web_dir);
     double t_load_ms = jsgl_now_ms() - t_load0;
@@ -953,20 +1362,17 @@ int main(int argc, char **argv) {
     JSValueRef exc = NULL;
     JSEvaluateScript(g_host.js, ev_code, NULL, NULL, 1, &exc);
     JSStringRelease(ev_code);
-    if (exc) jsgl_log_exception(g_host.js, exc, "DOMContentLoaded");
+    if (exc) {
+        jsgl_log_exception(g_host.js, exc, "DOMContentLoaded");
+        return fallback_or_exit75("DOMContentLoaded exception");
+    }
 
     JSObjectRef global = JSContextGetGlobalObject(g_host.js);
     JSObjectRef tick_fn = (JSObjectRef)jsgl_get_prop(g_host.js, global, "__jsgl_tick");
     JSObjectRef timer_fn = (JSObjectRef)jsgl_get_prop(g_host.js, global, "__jsgl_run_timers");
 
     int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-    int fps = g_host.target_fps > 0 ? g_host.target_fps : 60;
-    long ns_step = 1000000000L / fps;
-    struct itimerspec its = {
-        .it_interval = { .tv_sec = ns_step / 1000000000L, .tv_nsec = ns_step % 1000000000L },
-        .it_value = { .tv_sec = 0, .tv_nsec = 1000000L },
-    };
-    timerfd_settime(tfd, 0, &its, NULL);
+    update_timer_fps(tfd, g_host.effective_fps);
 
     int wl_fd = wl_display_get_fd(g_host.display);
     int frames = 0;
@@ -974,17 +1380,23 @@ int main(int argc, char **argv) {
     double steady_js_ms = 0.0;
     int steady_frames = 0;
     double bench_t0 = jsgl_now_ms();
+    double last_bat_check = bench_t0;
+    int exc_burst = 0;
+    double exc_window_ms = bench_t0;
+    bool use_frame_cb = (g_host.bench_frames == 0 && strcmp(g_host.pause_mode, "none") != 0);
 
     while (!g_quit) {
         while (wl_display_prepare_read(g_host.display) != 0)
             wl_display_dispatch_pending(g_host.display);
         wl_display_flush(g_host.display);
 
-        struct pollfd pfds[2] = {
+        struct pollfd pfds[3] = {
             { .fd = wl_fd, .events = POLLIN },
             { .fd = tfd, .events = POLLIN },
+            { .fd = g_host.theme_ifd, .events = POLLIN },
         };
-        int pr = poll(pfds, 2, 100);
+        int nfds = (g_host.theme_ifd >= 0) ? 3 : 2;
+        int pr = poll(pfds, nfds, 100);
         if (pr > 0 && (pfds[0].revents & POLLIN)) {
             wl_display_read_events(g_host.display);
             wl_display_dispatch_pending(g_host.display);
@@ -992,39 +1404,109 @@ int main(int argc, char **argv) {
             wl_display_cancel_read(g_host.display);
         }
 
+        /* Live Omarchy theme hot-reload via inotify */
+        if (pr > 0 && nfds == 3 && (pfds[2].revents & POLLIN)) {
+            char ibuf[2048];
+            while (read(g_host.theme_ifd, ibuf, sizeof(ibuf)) > 0) {}
+            OmTheme next_t;
+            memset(&next_t, 0, sizeof(next_t));
+            om_theme_load(&next_t);
+            if (next_t.token_count > 0) {
+                g_host.theme = next_t;
+                apply_theme_to_js(g_host.js, &g_host.theme);
+                JSStringRef em = JSStringCreateWithUTF8CString("ambient._emit('theme', ambient.theme);");
+                JSEvaluateScript(g_host.js, em, NULL, NULL, 1, NULL);
+                JSStringRelease(em);
+            }
+        }
+
         if (pr > 0 && (pfds[1].revents & POLLIN)) {
             uint64_t exp = 0;
             if (read(tfd, &exp, sizeof(exp)) < 0) {}
 
+            /* Occlusion / DPMS-off pause: do not render while compositor holds wl_surface.frame */
+            if (use_frame_cb && g_host.probation_passed && g_host.frame_pending) {
+                continue;
+            }
+
             double f0 = jsgl_now_ms();
             double now = f0 - g_host.t0_ms;
+
+            /* Periodic battery status check (every 10s) */
+            if (f0 - last_bat_check >= 10000.0) {
+                last_bat_check = f0;
+                bool bat = detect_on_battery();
+                if (bat != g_host.on_battery) {
+                    g_host.on_battery = bat;
+                    int want_fps = g_host.target_fps;
+                    if (bat && strncmp(g_host.battery_mode, "20", 2) == 0 && want_fps > 20) want_fps = 20;
+                    update_timer_fps(tfd, want_fps);
+                    populate_ambient_env(g_host.js);
+                    JSStringRef em = JSStringCreateWithUTF8CString("ambient._emit('battery', ambient.onBattery);");
+                    JSEvaluateScript(g_host.js, em, NULL, NULL, 1, NULL);
+                    JSStringRelease(em);
+                }
+            }
+
             JSValueRef arg[1] = { JSValueMakeNumber(g_host.js, now) };
             JSValueRef tex = NULL;
             JSObjectCallAsFunction(g_host.js, timer_fn, NULL, 1, arg, &tex);
-            if (tex) jsgl_log_exception(g_host.js, tex, "timers");
+            if (tex) {
+                jsgl_log_exception(g_host.js, tex, "timers");
+                if (!g_host.probation_passed) { close(tfd); return fallback_or_exit75("timer exception during probation"); }
+            }
 
             JSValueRef rex = NULL;
             JSObjectCallAsFunction(g_host.js, tick_fn, NULL, 1, arg, &rex);
             if (rex) {
                 jsgl_log_exception(g_host.js, rex, "rAF");
-                if (frames == 0) return 75;
+                if (!g_host.probation_passed) { close(tfd); return fallback_or_exit75("rAF exception during probation"); }
+                if (f0 - exc_window_ms > 1000.0) { exc_window_ms = f0; exc_burst = 0; }
+                if (++exc_burst > 10) { close(tfd); return fallback_or_exit75("rAF exception storm"); }
             }
             double js_ms = jsgl_now_ms() - f0;
+
+            /* Gate B probation: verify WebGL2 context + draw call + 0 tripwires before presenting */
+            if (!g_host.probation_passed) {
+                const char *tw = g_host.tripwire_hit ? g_host.tripwire_reason : jsgl_webgl2_tripwire_reason(g_host.gl);
+                if (tw) {
+                    close(tfd);
+                    return fallback_or_exit75(tw);
+                }
+                if (g_host.gl && jsgl_webgl2_draw_count(g_host.gl) > 0) {
+                    g_host.probation_passed = true;
+                    write_stamp("ok");
+                } else if (frames >= 3 || (jsgl_now_ms() - bench_t0) > 2000.0) {
+                    close(tfd);
+                    return fallback_or_exit75("no WebGL2 draw calls during probation");
+                }
+            }
 
             if (g_host.bench_frames > 0 && frames + 1 >= g_host.bench_frames && g_host.dump_frame_path[0]) {
                 dump_framebuffer_png(g_host.dump_frame_path, g_host.buf_w, g_host.buf_h);
             }
 
-            eglSwapBuffers(g_host.egl_dpy, g_host.egl_surf);
+            if (g_host.probation_passed) {
+                if (use_frame_cb && !g_host.frame_pending) {
+                    g_host.frame_cb = wl_surface_frame(g_host.surface);
+                    wl_callback_add_listener(g_host.frame_cb, &g_frame_listener, NULL);
+                    g_host.frame_pending = true;
+                }
+                eglSwapBuffers(g_host.egl_dpy, g_host.egl_surf);
+            }
             double frame_ms = jsgl_now_ms() - f0;
 
             frames++;
+            g_host.frame_no = (uint64_t)frames;
             sum_js_ms += js_ms;
             sum_frame_ms += frame_ms;
             if (frames >= 15) {
                 steady_js_ms += js_ms;
                 steady_frames++;
             }
+
+            /* Hibernate idle uploaded Cairo surfaces after 4 frames */
+            jsgl_canvas2d_sweep(g_host.frame_no);
 
             if (frames == 10 && !g_host.shader_trimmed) {
                 glReleaseShaderCompiler();
@@ -1033,39 +1515,34 @@ int main(int argc, char **argv) {
                 malloc_trim(0);
 #endif
                 g_host.shader_trimmed = true;
+                g_host.last_trim_ms = f0;
+                g_host.native_churn_bytes = 0;
+            } else if (g_host.native_churn_bytes >= (4u << 20) && (f0 - g_host.last_trim_ms) >= 1000.0) {
+                JSGarbageCollect(g_host.js);
+#ifdef __GLIBC__
+                malloc_trim(0);
+#endif
+                g_host.last_trim_ms = f0;
+                g_host.native_churn_bytes = 0;
             }
 
             if (g_host.bench_frames > 0 && frames >= g_host.bench_frames) {
                 double elapsed_s = (jsgl_now_ms() - bench_t0) / 1000.0;
-                double pss = 0, anon = 0, fl = 0, gem = 0;
-                read_self_memory(&pss, &anon, &fl, &gem);
-                printf("JSGL_BENCH: html=%s buf=%dx%d load_ms=%.1f frames=%d fps=%.1f js_ms=%.2f steady_js_ms=%.2f frame_ms=%.2f pss_mib=%.1f anon_mib=%.1f file_mib=%.1f gem_mib=%.1f\n",
+                double pss = 0, anon = 0, fl = 0, gem = 0, gem_net = 0;
+                read_self_memory(&pss, &anon, &fl, &gem, &gem_net);
+                printf("JSGL_BENCH: html=%s buf=%dx%d load_ms=%.1f frames=%d fps=%.1f js_ms=%.2f steady_js_ms=%.2f frame_ms=%.2f pss_mib=%.1f anon_mib=%.1f file_mib=%.1f gem_mib=%.1f gem_net_mib=%.1f\n",
                        html_path, g_host.buf_w, g_host.buf_h, t_load_ms, frames,
                        elapsed_s > 0 ? frames / elapsed_s : 0.0,
                        sum_js_ms / frames,
                        steady_frames > 0 ? steady_js_ms / steady_frames : sum_js_ms / frames,
                        sum_frame_ms / frames,
-                       pss, anon, fl, gem);
+                       pss, anon, fl, gem, gem_net);
                 break;
             }
         }
     }
 
     close(tfd);
-    if (g_host.gl_canvas) JSValueUnprotect(g_host.js, g_host.gl_canvas);
-    if (g_host.gl_js_obj) JSValueUnprotect(g_host.js, g_host.gl_js_obj);
-    jsgl_webgl2_destroy(g_host.gl);
-    jsgl_page_free(&g_host.page);
-    JSGlobalContextRelease(g_host.js);
-    if (g_host.egl_dpy != EGL_NO_DISPLAY) {
-        eglMakeCurrent(g_host.egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        if (g_host.egl_surf != EGL_NO_SURFACE) eglDestroySurface(g_host.egl_dpy, g_host.egl_surf);
-        if (g_host.egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(g_host.egl_dpy, g_host.egl_ctx);
-        eglTerminate(g_host.egl_dpy);
-    }
-    if (g_host.egl_win) wl_egl_window_destroy(g_host.egl_win);
-    if (g_host.layer_surface) zwlr_layer_surface_v1_destroy(g_host.layer_surface);
-    if (g_host.surface) wl_surface_destroy(g_host.surface);
-    if (g_host.display) wl_display_disconnect(g_host.display);
+    teardown_host();
     return 0;
 }

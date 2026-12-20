@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,13 +77,22 @@ static inline double jsgl_to_f64(JSContextRef ctx, JSValueRef val, double fallba
 }
 
 static inline int32_t jsgl_to_i32(JSContextRef ctx, JSValueRef val) {
-    return (int32_t)(int64_t)jsgl_to_f64(ctx, val, 0.0);
+    double d = jsgl_to_f64(ctx, val, 0.0);
+    if (!isfinite(d) || d == 0.0) return 0;
+    double t = trunc(d);
+    double m = fmod(t, 4294967296.0);
+    if (m < 0.0) m += 4294967296.0;
+    if (m >= 2147483648.0) m -= 4294967296.0;
+    return (int32_t)m;
 }
 
 static inline uint32_t jsgl_to_u32(JSContextRef ctx, JSValueRef val) {
     double d = jsgl_to_f64(ctx, val, 0.0);
-    if (d < 0.0) return (uint32_t)(int64_t)d;
-    return (uint32_t)d;
+    if (!isfinite(d) || d == 0.0) return 0;
+    double t = trunc(d);
+    double m = fmod(t, 4294967296.0);
+    if (m < 0.0) m += 4294967296.0;
+    return (uint32_t)m;
 }
 
 static inline bool jsgl_to_bool(JSContextRef ctx, JSValueRef val) {
@@ -160,6 +170,8 @@ JSObjectRef jsgl_webgl2_create(JSContextRef ctx, int width, int height, JsglGlCo
 void jsgl_webgl2_resize(JsglGlContext *gl, int width, int height);
 void jsgl_webgl2_destroy(JsglGlContext *gl);
 void jsgl_webgl2_set_preview_mask(JsglGlContext *gl, int skew_px);
+uint64_t jsgl_webgl2_draw_count(JsglGlContext *gl);
+const char *jsgl_webgl2_tripwire_reason(JsglGlContext *gl);
 bool jsgl_webgl2_self_test(void);
 
 /* ---- Canvas 2D subsystem (jsgl_canvas2d.c) ---- */
@@ -167,6 +179,8 @@ void jsgl_canvas2d_init_globals(JSContextRef ctx);
 JSObjectRef jsgl_canvas2d_create_context(JSContextRef ctx, JSObjectRef canvas_obj, int width, int height);
 JsglCanvas2D *jsgl_canvas2d_from_canvas_obj(JSContextRef ctx, JSObjectRef canvas_obj);
 const uint8_t *jsgl_canvas2d_get_bgra(JsglCanvas2D *c2d, int *out_w, int *out_h, int *out_stride);
+void jsgl_canvas2d_mark_uploaded(JsglCanvas2D *c2d, uint64_t frame_no);
+size_t jsgl_canvas2d_sweep(uint64_t frame_no);
 void jsgl_canvas2d_sync_size(JSContextRef ctx, JSObjectRef canvas_obj, JsglCanvas2D *c2d);
 bool jsgl_canvas2d_self_test(JSContextRef ctx);
 
@@ -174,11 +188,15 @@ bool jsgl_canvas2d_self_test(JSContextRef ctx);
 char *jsgl_read_file_all(const char *path, size_t *out_len);
 char *jsgl_esm_transform(const char *src, size_t src_len, size_t *out_len);
 bool jsgl_page_load_and_run(JSContextRef ctx, JsglPage *page, const char *html_path, const char *ambient_web_dir, char *err_buf, size_t err_sz);
+bool jsgl_page_probe(JSContextRef ctx, const char *html_path, const char *ambient_web_dir, bool allow_vibes_audio, char *reason_buf, size_t reason_sz);
 void jsgl_page_free(JsglPage *page);
 bool jsgl_esm_self_test(JSContextRef ctx);
 
 /* ---- Main/Host hooks callable from WebGL/Canvas ---- */
 void jsgl_host_on_canvas_resize(int width, int height);
+void jsgl_host_tripwire(const char *reason);
+uint64_t jsgl_host_frame_no(void);
+void jsgl_host_note_native_churn(size_t bytes);
 void jsgl_log_exception(JSContextRef ctx, JSValueRef exc, const char *where);
 double jsgl_now_ms(void);
 

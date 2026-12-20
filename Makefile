@@ -135,7 +135,7 @@ MORPH_QSB := $(SHADER_DIR)/morphcard.frag.qsb
 QSB_TARGETS := --glsl "100 es,120,150,300 es" --hlsl 50 --msl 12
 HAVE_QSB := $(shell [ -x $(QT_LIBEXEC)/bin/qsb ] && echo yes)
 
-all: $(LAYER) $(DISMISS) $(SVG) $(GL) $(SELECTOR_BIN) web video vdirect wpe native shaders
+all: $(LAYER) $(DISMISS) $(SVG) $(GL) $(SELECTOR_BIN) web jsgl video vdirect wpe native shaders
 
 $(BUILD):
 	mkdir -p $@
@@ -282,6 +282,9 @@ install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) web video vdirect wpe
 	if [ -x $(WPE) ]; then \
 		install -Dm755 $(WPE) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/omarchy-ambient-wpe; \
 	fi
+	if [ -x $(JSGL) ]; then \
+		install -Dm755 $(JSGL) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/omarchy-ambient-jsgl; \
+	fi
 	if [ -x $(WEB) ]; then \
 		install -Dm755 $(WEB) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/omarchy-ambient-web; \
 	fi
@@ -353,4 +356,4 @@ test:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all web video vdirect wpe native shaders install install-core install-selector uninstall test clean
+.PHONY: all web jsgl video vdirect wpe native shaders install install-core install-selector uninstall test clean

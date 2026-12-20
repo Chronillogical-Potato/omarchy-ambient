@@ -52,6 +52,7 @@ if [[ -d $root/sources ]]; then
   svg_host=$root/build/omarchy-ambient-svg
   gl_host=$root/build/omarchy-ambient-gl
   wpe_host=$root/build/omarchy-ambient-wpe
+  jsgl_host=$root/build/omarchy-ambient-jsgl
   video_host=$root/build/omarchy-ambient-video
   vdirect_host=$root/build/omarchy-ambient-vdirect
 else
@@ -62,6 +63,7 @@ else
   svg_host=$root/lib/omarchy-ambient/svg/omarchy-ambient-svg
   gl_host=$root/lib/omarchy-ambient/gl/omarchy-ambient-gl
   wpe_host=$root/lib/omarchy-ambient/web/omarchy-ambient-wpe
+  jsgl_host=$root/lib/omarchy-ambient/web/omarchy-ambient-jsgl
   video_host=$root/lib/omarchy-ambient/video/omarchy-ambient-video
   vdirect_host=$root/lib/omarchy-ambient/video/omarchy-ambient-vdirect
 fi
@@ -569,6 +571,82 @@ wpe_bin() {
     [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
   done
   return 1
+}
+
+# Locates omarchy-ambient-jsgl, the browserless C11 JSC + WebGL2/GLES3 host.
+jsgl_bin() {
+  if [[ -n ${OMARCHY_AMBIENT_JSGL_BIN+x} ]]; then
+    [[ -n $OMARCHY_AMBIENT_JSGL_BIN && -x $OMARCHY_AMBIENT_JSGL_BIN ]] && echo "$OMARCHY_AMBIENT_JSGL_BIN" && return 0
+    return 1
+  fi
+  local candidate
+  for candidate in ${OMARCHY_AMBIENT_LIB:+"$OMARCHY_AMBIENT_LIB/web/omarchy-ambient-jsgl" "$OMARCHY_AMBIENT_LIB/omarchy-ambient-jsgl"} \
+    "$jsgl_host" "$HOME/.local/lib/omarchy-ambient/web/omarchy-ambient-jsgl" /usr/lib/omarchy-ambient/web/omarchy-ambient-jsgl \
+    /usr/local/lib/omarchy-ambient/web/omarchy-ambient-jsgl "$root/build/omarchy-ambient-jsgl"; do
+    [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
+  done
+  return 1
+}
+
+jsgl_gate_stamp() {
+  local bin=$1; shift
+  local choice="" a
+  for a in "$@"; do
+    [[ $a != -* ]] && choice=$a
+  done
+  local sdir=${OMARCHY_AMBIENT_SOURCE_DIR:-$PWD}
+  local bstat key_raw key stamp_dir
+  bstat=$(stat -c '%Y:%s' "$bin" 2>/dev/null || echo "0:0")
+  key_raw="$bstat|$sdir|$choice"
+  key=$(printf '%s' "$key_raw" | cksum | awk '{print $1"-"$2}')
+  stamp_dir="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient/jsgl-gate"
+  mkdir -p "$stamp_dir" 2>/dev/null || true
+  printf '%s/%s.stamp\n' "$stamp_dir" "$key"
+}
+
+# web_jsgl [host arguments]: prints omarchy-ambient-jsgl when Gate A (--probe)
+# and the crash-loop breaker approve running this HTML scene natively without
+# WebKit. Fails closed (returns 1) on previews/posters, Game Vibes (until Phase
+# 2 HUD + Phase 3 PipeWire audio land), NVIDIA-only hosts, or any probe/crash
+# failure — unless engine=jsgl / OMARCHY_AMBIENT_WEB_ENGINE=jsgl forces opt-in.
+web_jsgl() {
+  local engine=${OMARCHY_AMBIENT_SETTING_ENGINE:-} pref=${OMARCHY_AMBIENT_WEB_ENGINE:-auto} bin
+  [[ ${engine,,} != webkitgtk && ${engine,,} != wpe && $pref != webkitgtk && $pref != wpe ]] || return 1
+  [[ " $* " != *" --preview "* && " $* " != *" --poster "* ]] || return 1
+  local forced=false
+  [[ ${engine,,} == jsgl || $pref == jsgl ]] && forced=true
+  # Phase 1: keep Game Vibes / Arcade on omarchy-ambient-web by default until
+  # Phase 2 HUD + Worker + Phase 3 PipeWire audio ship.
+  if ! $forced && [[ ${OMARCHY_AMBIENT_WEB_MODE:-} == vibes || ${OMARCHY_AMBIENT_SETTING_VIBES:-0} == 1 ]]; then
+    return 1
+  fi
+  # Keep NVIDIA-only hosts on WebKitGTK unless explicitly opted in.
+  if ! $forced && [[ -z ${OMARCHY_AMBIENT_JSGL_BIN+x} ]] && declare -F drm_nvidia_only >/dev/null 2>&1 && drm_nvidia_only; then
+    return 1
+  fi
+  bin=$(jsgl_bin) || return 1
+  "$bin" --check >/dev/null 2>&1 || return 1
+
+  # Gate A cache + crash-loop breaker keyed on (binary stat, source_dir, choice)
+  local choice="" a stamp prev=""
+  for a in "$@"; do
+    [[ $a != -* ]] && choice=$a
+  done
+  stamp=$(jsgl_gate_stamp "$bin" "$@")
+  if [[ -r $stamp ]]; then
+    IFS= read -r prev <"$stamp" || true
+  fi
+  if ! $forced && [[ $prev == fallback || $prev == trying ]]; then
+    return 1
+  fi
+  if [[ $prev != ok ]]; then
+    if ! "$bin" --probe ${choice:+"$choice"} >/dev/null 2>&1; then
+      printf 'fallback\n' >"$stamp" 2>/dev/null || true
+      return 1
+    fi
+  fi
+  printf 'trying\n' >"$stamp" 2>/dev/null || true
+  echo "$bin"
 }
 
 # web_wpe [host arguments]: prints omarchy-ambient-wpe when it draws this
@@ -3485,11 +3563,21 @@ memo_source_settings() {
 # `omarchy-ambient web`: the HTML scene host, drawn through the layer library.
 # The live preview runs it from here too instead of starting this script again.
 exec_web_host() {
-  # omarchy-ambient-wpe draws the scene when it is here and can run. It
-  # takes what omarchy-ambient-web takes, without the layer library: its layer
-  # surface is its own.
-  local web_run=() web_preload=${LD_PRELOAD:-} wpe_exec host_exec
-  if wpe_exec=$(web_wpe "$@"); then
+  # Prefer omarchy-ambient-jsgl when Gate A passes (zero browser, ~43-60 MiB),
+  # with Gate B automatic execve fallback to omarchy-ambient-web on any runtime
+  # tripwire or unsupported API, keeping the exact same PID and systemd scope.
+  local web_run=() web_preload=${LD_PRELOAD:-} jsgl_exec wpe_exec host_exec gate_stamp=""
+  if jsgl_exec=$(web_jsgl "$@"); then
+    web_run=("$jsgl_exec")
+    gate_stamp=$(jsgl_gate_stamp "$jsgl_exec" "$@")
+    if host_exec=$(web_bin); then
+      export OMARCHY_AMBIENT_JSGL_FALLBACK="$host_exec"
+      if [[ -r $layer_lib ]]; then
+        export OMARCHY_AMBIENT_JSGL_FALLBACK_PRELOAD="$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}"
+      fi
+    fi
+    [[ -n $gate_stamp ]] && export OMARCHY_AMBIENT_JSGL_STAMP="$gate_stamp"
+  elif wpe_exec=$(web_wpe "$@"); then
     web_run=("$wpe_exec")
   else
     host_exec=$(web_bin) || fail "The HTML scene host is not built or installed; run make in $root"

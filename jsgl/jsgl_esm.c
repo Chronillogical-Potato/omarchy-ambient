@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <limits.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* ---- Growable string buffer ---- */
 
@@ -473,20 +474,66 @@ static bool path_is_within(const char *child, const char *root) {
     return child[rlen] == '\0' || child[rlen] == '/';
 }
 
+static bool is_allowed_vibes_three_spec(const char *spec) {
+    return strcmp(spec, "../three.min.js") == 0 ||
+           strcmp(spec, "../../shared/three.min.js") == 0 ||
+           strcmp(spec, "./three.min.js") == 0 ||
+           strcmp(spec, "three.min.js") == 0;
+}
+
+static bool realpath_matches_allowed_vibes_three(const JsglPage *page, const char *real) {
+    if (!real) return false;
+    const char *omarchy = getenv("OMARCHY_PATH");
+    if (!omarchy || !omarchy[0]) omarchy = "/usr/share/omarchy";
+    const char *home = getenv("HOME");
+
+    char cands[5][PATH_MAX];
+    int n = 0;
+    if (page->base_dir && page->base_dir[0]) {
+        snprintf(cands[n++], PATH_MAX, "%s/../three.min.js", page->base_dir);
+        snprintf(cands[n++], PATH_MAX, "%s/../../shared/three.min.js", page->base_dir);
+    }
+    snprintf(cands[n++], PATH_MAX, "%s/default/games/vibes/three.min.js", omarchy);
+    if (home && home[0]) {
+        snprintf(cands[n++], PATH_MAX, "%s/Games/vibes/three.min.js", home);
+    }
+    for (int i = 0; i < n; i++) {
+        char *allowed = realpath(cands[i], NULL);
+        if (allowed) {
+            bool match = (strcmp(real, allowed) == 0);
+            free(allowed);
+            if (match) return true;
+        }
+    }
+    return false;
+}
+
 static char *resolve_specifier(JsglPage *page, const char *from_dir, const char *raw_spec) {
     if (!raw_spec || !raw_spec[0]) return NULL;
     const char *spec = raw_spec;
 
-    /* 1. Check importmap exact or prefix match */
+    /* Reject remote URLs outright — zero network access by design */
+    if (strncmp(spec, "http://", 7) == 0 || strncmp(spec, "https://", 8) == 0 ||
+        strncmp(spec, "//", 2) == 0 || strncmp(spec, "data:", 5) == 0) {
+        return NULL;
+    }
+
+    /* 1. Check importmap exact match */
     for (size_t i = 0; i < page->import_count; i++) {
         if (strcmp(spec, page->imports[i].from) == 0) {
             spec = page->imports[i].to;
             break;
         }
     }
+    if (strncmp(spec, "http://", 7) == 0 || strncmp(spec, "https://", 8) == 0 ||
+        strncmp(spec, "//", 2) == 0) {
+        return NULL;
+    }
 
     char candidate[PATH_MAX];
-    bool allow_parent = false;
+    bool ambient_req = false;
+    bool vibes_three_req = is_allowed_vibes_three_spec(spec);
+
     if (strncmp(spec, "/_ambient/", 10) == 0 && page->ambient_web_dir) {
         const char *rel = spec + 10;
         if (strncmp(rel, "three/", 6) == 0) {
@@ -494,36 +541,44 @@ static char *resolve_specifier(JsglPage *page, const char *from_dir, const char 
         } else {
             snprintf(candidate, sizeof(candidate), "%s/%s", page->ambient_web_dir, rel);
         }
-        allow_parent = true;
+        ambient_req = true;
     } else if (spec[0] == '/') {
         snprintf(candidate, sizeof(candidate), "%s%s", page->base_dir, spec);
     } else {
-        /* Allow ../three.min.js / ../../shared/three.min.js next to Game Vibes */
-        if (strstr(spec, "three.min.js") != NULL) allow_parent = true;
         snprintf(candidate, sizeof(candidate), "%s/%s", from_dir ? from_dir : page->base_dir, spec);
     }
 
     char *real = realpath(candidate, NULL);
-    if (!real && strstr(spec, "three.min.js") != NULL) {
-        /* Fallback to system shipped three.min.js */
-        real = realpath("/usr/share/omarchy/default/games/vibes/three.min.js", NULL);
-        allow_parent = true;
+    if (!real && vibes_three_req) {
+        const char *omarchy = getenv("OMARCHY_PATH");
+        if (!omarchy || !omarchy[0]) omarchy = "/usr/share/omarchy";
+        char sys_three[PATH_MAX];
+        snprintf(sys_three, sizeof(sys_three), "%s/default/games/vibes/three.min.js", omarchy);
+        real = realpath(sys_three, NULL);
     }
     if (!real) return NULL;
 
-    if (!allow_parent) {
+    /* ALWAYS enforce strict realpath containment — zero bypasses */
+    bool ok = false;
+    char *amb_real = page->ambient_web_dir ? realpath(page->ambient_web_dir, NULL) : NULL;
+    char *from_real = from_dir ? realpath(from_dir, NULL) : NULL;
+    bool from_is_ambient = (amb_real && from_real && path_is_within(from_real, amb_real));
+    if (ambient_req || from_is_ambient) {
+        ok = amb_real && path_is_within(real, amb_real);
+    } else {
         char *root_real = realpath(page->base_dir, NULL);
-        bool ok = root_real && path_is_within(real, root_real);
-        if (!ok && page->ambient_web_dir) {
-            char *amb_real = realpath(page->ambient_web_dir, NULL);
-            ok = amb_real && path_is_within(real, amb_real);
-            free(amb_real);
-        }
+        ok = root_real && path_is_within(real, root_real);
         free(root_real);
-        if (!ok) {
-            free(real);
-            return NULL;
+        if (!ok && vibes_three_req) {
+            ok = realpath_matches_allowed_vibes_three(page, real);
         }
+    }
+    free(amb_real);
+    free(from_real);
+
+    if (!ok) {
+        free(real);
+        return NULL;
     }
     return real;
 }
@@ -575,8 +630,9 @@ static JSObjectRef make_importer_for_dir(JSContextRef ctx, JsglPage *page, const
     return JSObjectMake(ctx, g_imp_fn_cls, ic);
 }
 
-static JSValueRef eval_esm_source(JSContextRef ctx, JsglPage *page, const char *src, size_t src_len,
-                                  const char *dir, const char *source_url, JSValueRef *exc) {
+static JSValueRef eval_esm_source_into(JSContextRef ctx, JsglPage *page, const char *src, size_t src_len,
+                                       const char *dir, const char *source_url, JSObjectRef exports_obj,
+                                       JSValueRef *exc) {
     size_t tlen = 0;
     char *wrapped = jsgl_esm_transform(src, src_len, &tlen);
     if (!wrapped) return JSValueMakeUndefined(ctx);
@@ -590,10 +646,15 @@ static JSValueRef eval_esm_source(JSContextRef ctx, JsglPage *page, const char *
     if (*exc || !factory || !JSValueIsObject(ctx, factory)) {
         return JSValueMakeUndefined(ctx);
     }
-    JSObjectRef exports_obj = JSObjectMake(ctx, NULL, NULL);
     JSObjectRef imp_fn = make_importer_for_dir(ctx, page, dir);
     JSValueRef call_args[2] = { exports_obj, imp_fn };
     return JSObjectCallAsFunction(ctx, (JSObjectRef)factory, NULL, 2, call_args, exc);
+}
+
+static JSValueRef eval_esm_source(JSContextRef ctx, JsglPage *page, const char *src, size_t src_len,
+                                  const char *dir, const char *source_url, JSValueRef *exc) {
+    JSObjectRef exports_obj = JSObjectMake(ctx, NULL, NULL);
+    return eval_esm_source_into(ctx, page, src, src_len, dir, source_url, exports_obj, exc);
 }
 
 static JSValueRef eval_esm_file(JSContextRef ctx, JsglPage *page, const char *canon_path, JSValueRef *exc) {
@@ -625,15 +686,19 @@ static JSValueRef eval_esm_file(JSContextRef ctx, JsglPage *page, const char *ca
         return JSValueMakeUndefined(ctx);
     }
 
+    /* Populate cache BEFORE evaluation so circular imports never recurse forever */
+    JSObjectRef exports_obj = JSObjectMake(ctx, NULL, NULL);
+    JSObjectSetProperty(ctx, cache, key, exports_obj, kJSPropertyAttributeNone, NULL);
+
     char *dir = dirname_dup(canon_path);
-    JSValueRef mod = eval_esm_source(ctx, page, src, flen, dir, canon_path, exc);
+    JSValueRef mod = eval_esm_source_into(ctx, page, src, flen, dir, canon_path, exports_obj, exc);
     free(dir);
     free(src);
-    if (!*exc && mod) {
-        JSObjectSetProperty(ctx, cache, key, mod, kJSPropertyAttributeNone, NULL);
+    if (*exc) {
+        JSObjectDeleteProperty(ctx, cache, key, NULL);
     }
     JSStringRelease(key);
-    return mod;
+    return *exc ? JSValueMakeUndefined(ctx) : (mod ? mod : (JSValueRef)exports_obj);
 }
 
 /* ---- Parse <script type="importmap"> using JSC's native JSON.parse ---- */
@@ -909,6 +974,374 @@ void jsgl_page_free(JsglPage *page) {
     memset(page, 0, sizeof(*page));
 }
 
+/* ---- Gate A: Headless static preflight probe (pure CPU, no Wayland/EGL) ---- */
+
+static bool probe_scan_html_tags(xmlNode *node, HtmlWalkOut *out, char *reason, size_t rsz) {
+    for (xmlNode *cur = node; cur; cur = cur->next) {
+        if (cur->type != XML_ELEMENT_NODE) continue;
+        const char *tag = (const char *)cur->name;
+        if (strcasecmp(tag, "img") == 0 || strcasecmp(tag, "video") == 0 ||
+            strcasecmp(tag, "audio") == 0 || strcasecmp(tag, "iframe") == 0 ||
+            strcasecmp(tag, "object") == 0 || strcasecmp(tag, "embed") == 0) {
+            snprintf(reason, rsz, "unsupported HTML media/frame tag <%s>", tag);
+            return false;
+        }
+        if (strcasecmp(tag, "link") == 0) {
+            xmlChar *href = xmlGetProp(cur, (const xmlChar *)"href");
+            if (href) {
+                const char *h = (const char *)href;
+                if (strncmp(h, "http://", 7) == 0 || strncmp(h, "https://", 8) == 0 || strncmp(h, "//", 2) == 0) {
+                    snprintf(reason, rsz, "remote stylesheet/link '%s'", h);
+                    xmlFree(href);
+                    return false;
+                }
+                xmlFree(href);
+            }
+        }
+        if (strcasecmp(tag, "script") == 0) {
+            xmlChar *type = xmlGetProp(cur, (const xmlChar *)"type");
+            xmlChar *src = xmlGetProp(cur, (const xmlChar *)"src");
+            xmlChar *content = xmlNodeGetContent(cur);
+            walk_add_script(out, (const char *)type, (const char *)src, (const char *)content);
+            if (type) xmlFree(type);
+            if (src) xmlFree(src);
+            if (content) xmlFree(content);
+            continue;
+        }
+        if (!probe_scan_html_tags(cur->children, out, reason, rsz)) return false;
+    }
+    return true;
+}
+
+static bool is_ident_start(char c) {
+    return isalpha((unsigned char)c) || c == '_' || c == '$';
+}
+
+static bool probe_scan_js_tokens(const char *src, size_t len, bool is_library,
+                                 bool allow_vibes_audio, char *reason, size_t rsz) {
+    /* Library bundles like three.module.js / three.min.js contain unused loader helpers
+     * (fetch, Image, AudioContext, Worker) that are never invoked unless page code calls them. */
+    if (is_library) return true;
+
+    size_t i = 0;
+    while (i < len) {
+        char c = src[i];
+        /* Skip line comment */
+        if (c == '/' && i + 1 < len && src[i + 1] == '/') {
+            i += 2;
+            while (i < len && src[i] != '\n') i++;
+            continue;
+        }
+        /* Skip block comment */
+        if (c == '/' && i + 1 < len && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < len && !(src[i] == '*' && src[i + 1] == '/')) i++;
+            i += (i + 1 < len) ? 2 : 1;
+            continue;
+        }
+        /* Skip string literals */
+        if (c == '\'' || c == '"' || c == '`') {
+            char q = c;
+            i++;
+            while (i < len && src[i] != q) {
+                if (src[i] == '\\' && i + 1 < len) { i += 2; continue; }
+                if (q != '`' && (src[i] == '\n' || src[i] == '\r')) break;
+                i++;
+            }
+            if (i < len) i++;
+            continue;
+        }
+        /* Identifier token */
+        if (is_ident_start(c)) {
+            size_t start = i;
+            i++;
+            while (i < len && is_ident_char(src[i])) i++;
+            size_t tlen = i - start;
+            /* Check if preceded by '.' (property access, not standalone global) */
+            bool is_prop = false;
+            size_t p = start;
+            while (p > 0 && isspace((unsigned char)src[p - 1])) p--;
+            if (p > 0 && src[p - 1] == '.') is_prop = true;
+
+            /* Peek next non-space char */
+            size_t nxt = i;
+            while (nxt < len && isspace((unsigned char)src[nxt])) nxt++;
+            char nc = (nxt < len) ? src[nxt] : 0;
+
+            if (!is_prop) {
+                if (tlen == 5 && memcmp(src + start, "fetch", 5) == 0 && nc == '(') {
+                    snprintf(reason, rsz, "uses unsupported fetch()");
+                    return false;
+                }
+                if (tlen == 14 && memcmp(src + start, "XMLHttpRequest", 14) == 0) {
+                    snprintf(reason, rsz, "uses unsupported XMLHttpRequest");
+                    return false;
+                }
+                if (tlen == 9 && memcmp(src + start, "WebSocket", 9) == 0) {
+                    snprintf(reason, rsz, "uses unsupported WebSocket");
+                    return false;
+                }
+                if ((tlen == 6 && memcmp(src + start, "Worker", 6) == 0) ||
+                    (tlen == 12 && memcmp(src + start, "SharedWorker", 12) == 0)) {
+                    snprintf(reason, rsz, "uses unsupported Worker");
+                    return false;
+                }
+                if (tlen == 9 && memcmp(src + start, "indexedDB", 9) == 0) {
+                    snprintf(reason, rsz, "uses unsupported indexedDB");
+                    return false;
+                }
+                if (tlen == 5 && memcmp(src + start, "Image", 5) == 0 && nc == '(') {
+                    snprintf(reason, rsz, "uses unsupported Image()");
+                    return false;
+                }
+                if (tlen == 13 && memcmp(src + start, "TextureLoader", 13) == 0) {
+                    snprintf(reason, rsz, "uses unsupported TextureLoader");
+                    return false;
+                }
+                if (tlen == 6 && memcmp(src + start, "import", 6) == 0 && nc == '(') {
+                    snprintf(reason, rsz, "uses unsupported dynamic import()");
+                    return false;
+                }
+                if (!allow_vibes_audio &&
+                    ((tlen == 12 && memcmp(src + start, "AudioContext", 12) == 0) ||
+                     (tlen == 18 && memcmp(src + start, "webkitAudioContext", 18) == 0))) {
+                    snprintf(reason, rsz, "uses AudioContext (Phase 3 PipeWire audio not yet enabled)");
+                    return false;
+                }
+            } else {
+                if (tlen == 9 && memcmp(src + start, "innerHTML", 9) == 0 && nc == '=') {
+                    snprintf(reason, rsz, "uses unsupported element.innerHTML mutation");
+                    return false;
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+    return true;
+}
+
+typedef struct {
+    char **paths;
+    size_t count;
+    size_t cap;
+} ProbeVisited;
+
+static bool probe_visited_has(const ProbeVisited *v, const char *p) {
+    for (size_t i = 0; i < v->count; i++) {
+        if (strcmp(v->paths[i], p) == 0) return true;
+    }
+    return false;
+}
+
+static void probe_visited_add(ProbeVisited *v, const char *p) {
+    if (v->count >= v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 16;
+        v->paths = realloc(v->paths, v->cap * sizeof(char *));
+    }
+    v->paths[v->count++] = strdup(p);
+}
+
+static bool probe_check_esm_source(JSContextRef ctx, JsglPage *page, ProbeVisited *vis,
+                                   const char *src, size_t src_len, const char *dir,
+                                   const char *source_url, bool is_library,
+                                   bool allow_vibes_audio, char *reason, size_t rsz) {
+    if (!probe_scan_js_tokens(src, src_len, is_library, allow_vibes_audio, reason, rsz)) {
+        return false;
+    }
+    size_t tlen = 0;
+    char *wrapped = jsgl_esm_transform(src, src_len, &tlen);
+    if (!wrapped) {
+        snprintf(reason, rsz, "ESM transform failed for %s", source_url);
+        return false;
+    }
+
+    JSStringRef code = JSStringCreateWithUTF8CString(wrapped);
+    JSStringRef url = JSStringCreateWithUTF8CString(source_url);
+    JSValueRef exc = NULL;
+    bool syn = JSCheckScriptSyntax(ctx, code, url, 1, &exc);
+    JSStringRelease(code);
+    JSStringRelease(url);
+    if (!syn || exc) {
+        char *es = exc ? jsgl_val_to_cstr(ctx, exc) : strdup("syntax error");
+        snprintf(reason, rsz, "syntax check failed in %s: %s", source_url, es);
+        free(es);
+        free(wrapped);
+        return false;
+    }
+
+    /* Recursively verify every __jsgl_import("...") target resolves inside jail */
+    const char *p = wrapped;
+    const char *needle = "__jsgl_import(\"";
+    size_t nlen = strlen(needle);
+    bool ok = true;
+    while (ok && (p = strstr(p, needle)) != NULL) {
+        p += nlen;
+        const char *end = strchr(p, '"');
+        if (!end) break;
+        char *spec = strndup(p, (size_t)(end - p));
+        p = end + 1;
+        char *resolved = resolve_specifier(page, dir, spec);
+        if (!resolved) {
+            snprintf(reason, rsz, "unresolvable or out-of-jail module import '%s'", spec);
+            free(spec);
+            ok = false;
+            break;
+        }
+        free(spec);
+        if (!probe_visited_has(vis, resolved)) {
+            probe_visited_add(vis, resolved);
+            size_t flen = 0;
+            char *msrc = jsgl_read_file_all(resolved, &flen);
+            if (!msrc) {
+                snprintf(reason, rsz, "cannot read module '%s'", resolved);
+                free(resolved);
+                ok = false;
+                break;
+            }
+            bool child_lib = (page->ambient_web_dir && path_is_within(resolved, page->ambient_web_dir)) ||
+                             realpath_matches_allowed_vibes_three(page, resolved);
+            char *mdir = dirname_dup(resolved);
+            ok = probe_check_esm_source(ctx, page, vis, msrc, flen, mdir, resolved,
+                                        child_lib, allow_vibes_audio, reason, rsz);
+            free(mdir);
+            free(msrc);
+        }
+        free(resolved);
+    }
+
+    free(wrapped);
+    return ok;
+}
+
+bool jsgl_page_probe(JSContextRef ctx, const char *html_path, const char *ambient_web_dir,
+                     bool allow_vibes_audio, char *reason_buf, size_t reason_sz) {
+    JsglPage page;
+    memset(&page, 0, sizeof(page));
+    char *real_html = realpath(html_path, NULL);
+    if (!real_html) {
+        snprintf(reason_buf, reason_sz, "cannot resolve html path: %s", html_path);
+        return false;
+    }
+    page.html_path = real_html;
+    page.base_dir = dirname_dup(real_html);
+    page.ambient_web_dir = ambient_web_dir ? strdup(ambient_web_dir) : NULL;
+
+    size_t hlen = 0;
+    char *html = jsgl_read_file_all(real_html, &hlen);
+    if (!html) {
+        snprintf(reason_buf, reason_sz, "cannot read html file: %s", real_html);
+        jsgl_page_free(&page);
+        return false;
+    }
+
+    htmlDocPtr doc = htmlReadMemory(html, (int)hlen, real_html, "UTF-8",
+                                    HTML_PARSE_RECOVER | HTML_PARSE_NOERROR | HTML_PARSE_NOWARNING | HTML_PARSE_NONET);
+    free(html);
+    if (!doc) {
+        snprintf(reason_buf, reason_sz, "libxml2 parse failed");
+        jsgl_page_free(&page);
+        return false;
+    }
+
+    HtmlWalkOut walk;
+    memset(&walk, 0, sizeof(walk));
+    sb_init(&walk.css, 64);
+    bool ok = probe_scan_html_tags(xmlDocGetRootElement(doc), &walk, reason_buf, reason_sz);
+    xmlFreeDoc(doc);
+
+    if (ok && walk.count == 0) {
+        snprintf(reason_buf, reason_sz, "page has no <script> tags");
+        ok = false;
+    }
+
+    /* Parse importmaps */
+    for (size_t i = 0; ok && i < walk.count; i++) {
+        if (strcasecmp(walk.items[i].type, "importmap") == 0 && walk.items[i].inline_code) {
+            parse_importmap(ctx, &page, walk.items[i].inline_code);
+        }
+    }
+
+    ProbeVisited vis = {0};
+    for (size_t i = 0; ok && i < walk.count; i++) {
+        JsglScriptTag *st = &walk.items[i];
+        if (strcasecmp(st->type, "importmap") == 0) continue;
+        bool is_module = (strcasecmp(st->type, "module") == 0);
+        if (st->src && st->src[0]) {
+            char *resolved = resolve_specifier(&page, page.base_dir, st->src);
+            if (!resolved) {
+                snprintf(reason_buf, reason_sz, "cannot resolve script src='%s'", st->src);
+                ok = false;
+                break;
+            }
+            bool is_lib = (page.ambient_web_dir && path_is_within(resolved, page.ambient_web_dir)) ||
+                          realpath_matches_allowed_vibes_three(&page, resolved);
+            size_t slen = 0;
+            char *src = jsgl_read_file_all(resolved, &slen);
+            if (!src) {
+                snprintf(reason_buf, reason_sz, "cannot read script '%s'", resolved);
+                free(resolved);
+                ok = false;
+                break;
+            }
+            if (is_module) {
+                char *mdir = dirname_dup(resolved);
+                ok = probe_check_esm_source(ctx, &page, &vis, src, slen, mdir, resolved,
+                                            is_lib, allow_vibes_audio, reason_buf, reason_sz);
+                free(mdir);
+            } else {
+                ok = probe_scan_js_tokens(src, slen, is_lib, allow_vibes_audio, reason_buf, reason_sz);
+                if (ok) {
+                    JSStringRef code = JSStringCreateWithUTF8CString(src);
+                    JSStringRef url = JSStringCreateWithUTF8CString(resolved);
+                    JSValueRef exc = NULL;
+                    if (!JSCheckScriptSyntax(ctx, code, url, 1, &exc) || exc) {
+                        snprintf(reason_buf, reason_sz, "syntax error in %s", resolved);
+                        ok = false;
+                    }
+                    JSStringRelease(code);
+                    JSStringRelease(url);
+                }
+            }
+            free(src);
+            free(resolved);
+        } else if (st->inline_code && st->inline_code[0]) {
+            if (is_module) {
+                ok = probe_check_esm_source(ctx, &page, &vis, st->inline_code, strlen(st->inline_code),
+                                            page.base_dir, page.html_path, false, allow_vibes_audio,
+                                            reason_buf, reason_sz);
+            } else {
+                ok = probe_scan_js_tokens(st->inline_code, strlen(st->inline_code), false,
+                                          allow_vibes_audio, reason_buf, reason_sz);
+                if (ok) {
+                    JSStringRef code = JSStringCreateWithUTF8CString(st->inline_code);
+                    JSStringRef url = JSStringCreateWithUTF8CString(page.html_path);
+                    JSValueRef exc = NULL;
+                    if (!JSCheckScriptSyntax(ctx, code, url, 1, &exc) || exc) {
+                        snprintf(reason_buf, reason_sz, "syntax error in inline script");
+                        ok = false;
+                    }
+                    JSStringRelease(code);
+                    JSStringRelease(url);
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < vis.count; i++) free(vis.paths[i]);
+    free(vis.paths);
+    for (size_t i = 0; i < walk.count; i++) {
+        free(walk.items[i].type);
+        free(walk.items[i].src);
+        free(walk.items[i].inline_code);
+    }
+    free(walk.items);
+    free(walk.css.data);
+    free(walk.title);
+    jsgl_page_free(&page);
+    return ok;
+}
+
 bool jsgl_esm_self_test(JSContextRef ctx) {
     /* 1. Transform synthetic ESM with named/aliased imports & exports */
     const char *sample =
@@ -926,7 +1359,92 @@ bool jsgl_esm_self_test(JSContextRef ctx) {
     free(t);
     if (!ok) return false;
 
-    /* 2. Actually evaluate real web/lib/three/three.module.js (+ three.core.js) if present */
+    /* 2. Security: module jail escape MUST be rejected */
+    {
+        JsglPage p;
+        memset(&p, 0, sizeof(p));
+        p.base_dir = realpath(".", NULL);
+        p.ambient_web_dir = realpath("web", NULL);
+        char *esc1 = resolve_specifier(&p, p.base_dir, "/_ambient/../../../../../../etc/passwd");
+        char *esc2 = resolve_specifier(&p, p.base_dir, "../../../../../../etc/passwd");
+        char *esc3 = resolve_specifier(&p, p.base_dir, "https://example.com/evil.js");
+        char *esc4 = resolve_specifier(&p, p.base_dir, "../../../../../../etc/three.min.js");
+        jsgl_page_free(&p);
+        if (esc1 || esc2 || esc3 || esc4) {
+            free(esc1); free(esc2); free(esc3); free(esc4);
+            fprintf(stderr, "esm_self_test: jail escape NOT blocked!\n");
+            return false;
+        }
+    }
+
+    /* 3. Circular import must terminate without stack overflow */
+    {
+        char tmpdir[] = "/tmp/jsgl-circ-XXXXXX";
+        if (mkdtemp(tmpdir)) {
+            char pa[PATH_MAX], pb[PATH_MAX];
+            snprintf(pa, sizeof(pa), "%s/a.js", tmpdir);
+            snprintf(pb, sizeof(pb), "%s/b.js", tmpdir);
+            FILE *fa = fopen(pa, "w");
+            FILE *fb = fopen(pb, "w");
+            if (fa && fb) {
+                fputs("import { b } from './b.js'; export const a = 1; export const gotB = b;\n", fa);
+                fputs("import { a } from './a.js'; export const b = 2;\n", fb);
+            }
+            if (fa) fclose(fa);
+            if (fb) fclose(fb);
+            JsglPage p;
+            memset(&p, 0, sizeof(p));
+            p.base_dir = realpath(tmpdir, NULL);
+            JSValueRef exc = NULL;
+            JSValueRef mod = eval_esm_file(ctx, &p, pa, &exc);
+            jsgl_page_free(&p);
+            unlink(pa); unlink(pb); rmdir(tmpdir);
+            if (exc || !mod || !JSValueIsObject(ctx, mod)) return false;
+            if (jsgl_to_i32(ctx, jsgl_get_prop(ctx, (JSObjectRef)mod, "a")) != 1) return false;
+        }
+    }
+
+    /* 4. Gate A --probe: must pass crystal-drift & signal-field, reject fetch/Worker */
+    {
+        struct stat st;
+        if (stat("sources/crystal-drift/index.html", &st) == 0 && stat("web/lib/three/three.module.js", &st) == 0) {
+            char *wdir = realpath("web", NULL);
+            char reason[256] = {0};
+            bool pass_cd = jsgl_page_probe(ctx, "sources/crystal-drift/index.html", wdir, false, reason, sizeof(reason));
+            if (!pass_cd) {
+                fprintf(stderr, "esm_self_test: probe rejected crystal-drift: %s\n", reason);
+                free(wdir);
+                return false;
+            }
+            bool pass_sf = jsgl_page_probe(ctx, "sources/signal-field/index.html", wdir, false, reason, sizeof(reason));
+            if (!pass_sf) {
+                fprintf(stderr, "esm_self_test: probe rejected signal-field: %s\n", reason);
+                free(wdir);
+                return false;
+            }
+            /* Synthetic page using fetch() must be rejected */
+            char tmpdir[] = "/tmp/jsgl-probe-XXXXXX";
+            if (mkdtemp(tmpdir)) {
+                char ph[PATH_MAX];
+                snprintf(ph, sizeof(ph), "%s/index.html", tmpdir);
+                FILE *fh = fopen(ph, "w");
+                if (fh) {
+                    fputs("<html><body><script>fetch('data.json').then(r=>r.json());</script></body></html>", fh);
+                    fclose(fh);
+                }
+                bool pass_bad = jsgl_page_probe(ctx, ph, wdir, false, reason, sizeof(reason));
+                unlink(ph); rmdir(tmpdir);
+                if (pass_bad) {
+                    fprintf(stderr, "esm_self_test: probe failed to reject fetch()\n");
+                    free(wdir);
+                    return false;
+                }
+            }
+            free(wdir);
+        }
+    }
+
+    /* 5. Actually evaluate real web/lib/three/three.module.js (+ three.core.js) if present */
     struct stat st;
     if (stat("web/lib/three/three.module.js", &st) == 0) {
         JsglPage p;
