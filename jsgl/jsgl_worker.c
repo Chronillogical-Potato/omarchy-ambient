@@ -689,7 +689,22 @@ void jsgl_worker_drain(JSContextRef ctx) {
 
 void jsgl_worker_shutdown_all(JSContextRef ctx) {
     for (JsglWorker *w = g_workers_head; w; w = w->next) {
-        worker_terminate_impl(ctx, w);
+        bool was = atomic_exchange(&w->terminated, true);
+        if (!was) {
+            pthread_mutex_lock(&w->mtx);
+            pthread_cond_broadcast(&w->cv);
+            pthread_mutex_unlock(&w->mtx);
+            if (w->thread_started) {
+                /* Process is exiting: detach so Q/SIGTERM never blocks on a long SDF sculpt */
+                pthread_detach(w->thread);
+                w->thread_started = false;
+            }
+            if (g_active_workers > 0) g_active_workers--;
+            if (w->main_obj && ctx) {
+                JSValueUnprotect(ctx, w->main_obj);
+                w->main_obj = NULL;
+            }
+        }
     }
     if (g_worker_efd >= 0) {
         close(g_worker_efd);

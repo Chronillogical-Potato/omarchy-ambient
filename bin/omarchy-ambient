@@ -610,20 +610,15 @@ jsgl_gate_stamp() {
 
 # web_jsgl [host arguments]: prints omarchy-ambient-jsgl when Gate A (--probe)
 # and the crash-loop breaker approve running this HTML scene natively without
-# WebKit. Fails closed (returns 1) on previews/posters, Game Vibes (until Phase
-# 2 HUD + Phase 3 PipeWire audio land), NVIDIA-only hosts, or any probe/crash
-# failure — unless engine=jsgl / OMARCHY_AMBIENT_WEB_ENGINE=jsgl forces opt-in.
+# WebKit (wallpapers and Game Vibes). Fails closed (returns 1) on previews,
+# posters, NVIDIA-only hosts, or any probe/crash failure — unless engine=jsgl /
+# OMARCHY_AMBIENT_WEB_ENGINE=jsgl forces opt-in.
 web_jsgl() {
   local engine=${OMARCHY_AMBIENT_SETTING_ENGINE:-} pref=${OMARCHY_AMBIENT_WEB_ENGINE:-auto} bin
   [[ ${engine,,} != webkitgtk && ${engine,,} != wpe && $pref != webkitgtk && $pref != wpe ]] || return 1
   [[ " $* " != *" --preview "* && " $* " != *" --poster "* ]] || return 1
   local forced=false
   [[ ${engine,,} == jsgl || $pref == jsgl ]] && forced=true
-  # Phase 1: keep Game Vibes / Arcade on omarchy-ambient-web by default until
-  # Phase 2 HUD + Worker + Phase 3 PipeWire audio ship.
-  if ! $forced && [[ ${OMARCHY_AMBIENT_WEB_MODE:-} == vibes || ${OMARCHY_AMBIENT_SETTING_VIBES:-0} == 1 ]]; then
-    return 1
-  fi
   # Keep NVIDIA-only hosts on WebKitGTK unless explicitly opted in.
   if ! $forced && [[ -z ${OMARCHY_AMBIENT_JSGL_BIN+x} ]] && declare -F drm_nvidia_only >/dev/null 2>&1 && drm_nvidia_only; then
     return 1

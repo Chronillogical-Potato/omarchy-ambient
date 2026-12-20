@@ -36,11 +36,22 @@ if (cd "$ROOT" && "$BIN" --probe "$TMP/bad_img.html" 2>/dev/null); then
   echo "FAIL: --probe accepted <img>" >&2; exit 1
 fi
 
-cat >"$TMP/bad_worker.html" <<'EOF'
-<!doctype html><html><body><script>const w = new Worker('w.js');</script></body></html>
+cat >"$TMP/bad_shared_worker.html" <<'EOF'
+<!doctype html><html><body><script>const w = new SharedWorker('w.js');</script></body></html>
 EOF
-if (cd "$ROOT" && "$BIN" --probe "$TMP/bad_worker.html" 2>/dev/null); then
-  echo "FAIL: --probe accepted Worker" >&2; exit 1
+if (cd "$ROOT" && "$BIN" --probe "$TMP/bad_shared_worker.html" 2>/dev/null); then
+  echo "FAIL: --probe accepted SharedWorker" >&2; exit 1
+fi
+
+cat >"$TMP/good_vibes.html" <<'EOF'
+<!doctype html><html><body><div id="hud"></div><script>
+const ac = new AudioContext();
+const w = new Worker(URL.createObjectURL(new Blob(['self.onmessage=()=>{}'])));
+document.getElementById('hud').innerHTML = '<span>OK</span>';
+</script></body></html>
+EOF
+if ! (cd "$ROOT" && "$BIN" --probe "$TMP/good_vibes.html"); then
+  echo "FAIL: --probe rejected supported Worker + AudioContext + innerHTML" >&2; exit 1
 fi
 
 cat >"$TMP/bad_jail.html" <<'EOF'
@@ -75,10 +86,15 @@ XDG_CACHE_HOME="$TMP/cache" bash -c '
   got=$(web_jsgl index.html)
   [[ $got == "'"$BIN"'" ]] || { echo "FAIL: ok stamp did not pass" >&2; exit 1; }
 
-  # Previews, posters, vibes mode, engine=webkitgtk, and NVIDIA-only must fail closed
+  # Game Vibes now route through jsgl once Gate A passes
+  printf "ok\n" >"$stamp"
+  got=$(OMARCHY_AMBIENT_WEB_MODE=vibes web_jsgl index.html)
+  [[ $got == "'"$BIN"'" ]] || { echo "FAIL: vibes did not route through jsgl, got $got" >&2; exit 1; }
+  printf "ok\n" >"$stamp"
+
+  # Previews, posters, engine=webkitgtk, and NVIDIA-only must fail closed
   if web_jsgl --preview 12 index.html >/dev/null 2>&1; then echo "FAIL: preview not excluded" >&2; exit 1; fi
   if web_jsgl --poster /tmp/x.png index.html >/dev/null 2>&1; then echo "FAIL: poster not excluded" >&2; exit 1; fi
-  if OMARCHY_AMBIENT_WEB_MODE=vibes web_jsgl index.html >/dev/null 2>&1; then echo "FAIL: vibes not excluded in Phase 1" >&2; exit 1; fi
   if OMARCHY_AMBIENT_WEB_ENGINE=webkitgtk web_jsgl index.html >/dev/null 2>&1; then echo "FAIL: webkitgtk override ignored" >&2; exit 1; fi
   drm_nvidia_only() { return 0; }
   if web_jsgl index.html >/dev/null 2>&1; then echo "FAIL: nvidia-only not excluded" >&2; exit 1; fi

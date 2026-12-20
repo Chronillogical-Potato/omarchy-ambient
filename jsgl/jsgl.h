@@ -189,6 +189,7 @@ char *jsgl_read_file_all(const char *path, size_t *out_len);
 char *jsgl_esm_transform(const char *src, size_t src_len, size_t *out_len);
 bool jsgl_page_load_and_run(JSContextRef ctx, JsglPage *page, const char *html_path, const char *ambient_web_dir, char *err_buf, size_t err_sz);
 bool jsgl_page_probe(JSContextRef ctx, const char *html_path, const char *ambient_web_dir, bool allow_vibes_audio, char *reason_buf, size_t reason_sz);
+void jsgl_dom_set_inner_html(JSContextRef ctx, JSObjectRef elem, const char *html);
 void jsgl_page_free(JsglPage *page);
 bool jsgl_esm_self_test(JSContextRef ctx);
 
@@ -197,6 +198,18 @@ int jsgl_worker_init(JSContextRef ctx, double t0_ms);
 void jsgl_worker_drain(JSContextRef ctx);
 void jsgl_worker_shutdown_all(JSContextRef ctx);
 bool jsgl_worker_self_test(JSContextRef ctx);
+
+/* ---- Dirty-Checked Cairo/Pango HUD Overlay (jsgl_hud.c) ---- */
+void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int buf_h, int logical_w, int logical_h);
+bool jsgl_hud_on_pointer_motion(double x, double y);
+bool jsgl_hud_on_pointer_click(JSContextRef ctx, double x, double y);
+void jsgl_hud_invalidate(void);
+void jsgl_hud_destroy(JSContextRef ctx);
+
+/* ---- Lazy PipeWire 5-Node Web Audio Synth (jsgl_audio.c) ---- */
+void jsgl_audio_init(JSContextRef ctx);
+void jsgl_audio_shutdown(void);
+bool jsgl_audio_self_test(JSContextRef ctx);
 
 /* ---- Main/Host hooks callable from WebGL/Canvas ---- */
 void jsgl_host_on_canvas_resize(int width, int height);

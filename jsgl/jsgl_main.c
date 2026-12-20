@@ -119,10 +119,12 @@ typedef struct {
     JSObjectRef gl_canvas;
     JSObjectRef ptr_dispatch_fn;
     JSObjectRef key_dispatch_fn;
+    JSObjectRef wheel_dispatch_fn;
     JsglPage page;
     OmTheme theme;
     OmFpsHud fps_hud;
     bool shader_trimmed;
+    char storage_path[PATH_MAX];
 
     /* Probation (Gate B) & fallback */
     uint64_t frame_no;
@@ -346,6 +348,116 @@ static JSValueRef native_quit(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, 
     return JSValueMakeUndefined(ctx);
 }
 
+static JSValueRef native_set_inner_html(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
+    (void)fn; (void)th; (void)e;
+    if (ac >= 2 && JSValueIsObject(ctx, av[0])) {
+        char *html = jsgl_val_to_cstr(ctx, av[1]);
+        jsgl_dom_set_inner_html(ctx, (JSObjectRef)av[0], html);
+        free(html);
+    }
+    return JSValueMakeUndefined(ctx);
+}
+
+static void init_storage_path(const char *html_path) {
+    g_host.storage_path[0] = '\0';
+    const char *xdg = getenv("XDG_STATE_HOME");
+    const char *home = getenv("HOME");
+    char dir[PATH_MAX];
+    if (xdg && xdg[0]) {
+        snprintf(dir, sizeof(dir), "%s/omarchy/ambient/storage", xdg);
+    } else if (home && home[0]) {
+        snprintf(dir, sizeof(dir), "%s/.local/state/omarchy/ambient/storage", home);
+    } else {
+        return;
+    }
+    /* Create parent dirs best-effort */
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = '\0'; mkdir(tmp, 0700); *p = '/'; }
+    }
+    mkdir(tmp, 0700);
+
+    /* Key name: source_name if set, else parent dir + basename of html_path */
+    char key[128] = {0};
+    const char *src = g_host.source_name[0] ? g_host.source_name : html_path;
+    if (src && src[0]) {
+        /* If path ends in /index.html, use parent directory name */
+        const char *slash = strrchr(src, '/');
+        const char *pick = src;
+        size_t plen = strlen(src);
+        if (slash && strcmp(slash + 1, "index.html") == 0 && slash > src) {
+            const char *prev = slash - 1;
+            while (prev > src && *prev != '/') prev--;
+            pick = (*prev == '/') ? prev + 1 : prev;
+            plen = (size_t)(slash - pick);
+        } else if (slash) {
+            pick = slash + 1;
+            plen = strlen(pick);
+        }
+        size_t out = 0;
+        for (size_t i = 0; i < plen && out + 1 < sizeof(key); i++) {
+            unsigned char c = (unsigned char)pick[i];
+            key[out++] = (isalnum(c) || c == '-' || c == '_') ? (char)c : '_';
+        }
+        key[out] = '\0';
+    }
+    if (!key[0]) snprintf(key, sizeof(key), "default");
+    size_t dlen = strlen(dir), klen = strlen(key);
+    if (dlen + klen + 16 < sizeof(g_host.storage_path)) {
+        memcpy(g_host.storage_path, dir, dlen);
+        g_host.storage_path[dlen] = '/';
+        memcpy(g_host.storage_path + dlen + 1, key, klen);
+        memcpy(g_host.storage_path + dlen + 1 + klen, ".json", 6);
+    }
+}
+
+static JSValueRef native_ls_load(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
+    (void)fn; (void)th; (void)ac; (void)av; (void)e;
+    if (!g_host.storage_path[0]) return jsgl_str(ctx, "{}");
+    int fd = open(g_host.storage_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return jsgl_str(ctx, "{}");
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 262144) {
+        close(fd);
+        return jsgl_str(ctx, "{}");
+    }
+    char *buf = malloc((size_t)st.st_size + 1);
+    if (!buf) { close(fd); return jsgl_str(ctx, "{}"); }
+    ssize_t n = read(fd, buf, (size_t)st.st_size);
+    close(fd);
+    if (n <= 0) { free(buf); return jsgl_str(ctx, "{}"); }
+    buf[n] = '\0';
+    JSValueRef ret = jsgl_str(ctx, buf);
+    free(buf);
+    return ret;
+}
+
+static JSValueRef native_ls_save(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
+    (void)fn; (void)th; (void)e;
+    if (!g_host.storage_path[0] || ac < 1) return JSValueMakeUndefined(ctx);
+    char *json = jsgl_val_to_cstr(ctx, av[0]);
+    size_t len = strlen(json);
+    if (len > 262144) { free(json); return JSValueMakeUndefined(ctx); }
+    char tmp[PATH_MAX + 32];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", g_host.storage_path, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        size_t off = 0;
+        bool ok = true;
+        while (off < len) {
+            ssize_t w = write(fd, json + off, len - off);
+            if (w <= 0) { ok = false; break; }
+            off += (size_t)w;
+        }
+        close(fd);
+        if (ok) rename(tmp, g_host.storage_path);
+        else unlink(tmp);
+    }
+    free(json);
+    return JSValueMakeUndefined(ctx);
+}
+
 /* ---- Minimal JS Browser/DOM/Event/rAF/Audio Shim ---- */
 
 static const char *JSGL_BOOTSTRAP_JS =
@@ -398,11 +510,23 @@ static const char *JSGL_BOOTSTRAP_JS =
 "  G.history = { length: 2, back: function(){ __jsgl_quit(); } };\n"
 "  G.location = { href: 'ambient://index.html', hash: '', search: '', pathname: '/index.html', origin: 'ambient://' };\n"
 "  const _ls = Object.create(null);\n"
+"  let _lsLoaded = false;\n"
+"  function _lsEnsure(){\n"
+"    if (_lsLoaded) return; _lsLoaded = true;\n"
+"    try {\n"
+"      const raw = __jsgl_ls_load();\n"
+"      const obj = raw ? JSON.parse(raw) : null;\n"
+"      if (obj && typeof obj === 'object') { for (const k of Object.keys(obj)) _ls[k] = String(obj[k]); }\n"
+"    } catch {}\n"
+"  }\n"
+"  function _lsFlush(){\n"
+"    try { const out = {}; for (const k in _ls) out[k] = _ls[k]; __jsgl_ls_save(JSON.stringify(out)); } catch {}\n"
+"  }\n"
 "  G.localStorage = {\n"
-"    getItem(k){ return Object.prototype.hasOwnProperty.call(_ls, k) ? _ls[k] : null; },\n"
-"    setItem(k,v){ _ls[String(k)] = String(v); },\n"
-"    removeItem(k){ delete _ls[String(k)]; },\n"
-"    clear(){ for (const k in _ls) delete _ls[k]; }\n"
+"    getItem(k){ _lsEnsure(); return Object.prototype.hasOwnProperty.call(_ls, k) ? _ls[k] : null; },\n"
+"    setItem(k,v){ _lsEnsure(); _ls[String(k)] = String(v); _lsFlush(); },\n"
+"    removeItem(k){ _lsEnsure(); delete _ls[String(k)]; _lsFlush(); },\n"
+"    clear(){ _lsEnsure(); for (const k in _ls) delete _ls[k]; _lsFlush(); }\n"
 "  };\n"
 "  G.URLSearchParams = class URLSearchParams {\n"
 "    constructor(s='') {\n"
@@ -503,6 +627,8 @@ static const char *JSGL_BOOTSTRAP_JS =
 "    set width(v){ this._w = v | 0; if (this.tagName === 'CANVAS') __jsgl_canvas_resize(this, this._w, this._h); }\n"
 "    get height(){ return this._h; }\n"
 "    set height(v){ this._h = v | 0; if (this.tagName === 'CANVAS') __jsgl_canvas_resize(this, this._w, this._h); }\n"
+"    get innerHTML(){ return this.textContent || ''; }\n"
+"    set innerHTML(v){ __jsgl_set_inner_html(this, v == null ? '' : String(v)); }\n"
 "    get clientWidth(){ return this.tagName === 'CANVAS' ? G.innerWidth : this._w; }\n"
 "    get clientHeight(){ return this.tagName === 'CANVAS' ? G.innerHeight : this._h; }\n"
 "    getBoundingClientRect(){\n"
@@ -569,19 +695,6 @@ static const char *JSGL_BOOTSTRAP_JS =
 "  doc.querySelector = (s) => docEl.querySelector(s);\n"
 "  doc.querySelectorAll = (s) => docEl.querySelectorAll(s);\n"
 "  G.document = doc;\n"
-"  /* Phase 0 silent AudioContext stub so Game Vibes audio calls never throw */\n"
-"  class _Param { constructor(v=0){ this.value=v; } setValueAtTime(){} linearRampToValueAtTime(){} exponentialRampToValueAtTime(){} }\n"
-"  class _Node { connect(){ return this; } disconnect(){} start(){} stop(){} }\n"
-"  G.AudioContext = class AudioContext {\n"
-"    constructor(){ this.state='running'; this.currentTime=0; this.sampleRate=48000; this.destination=new _Node(); }\n"
-"    resume(){ return Promise.resolve(); }\n"
-"    createGain(){ const n = new _Node(); n.gain = new _Param(1); return n; }\n"
-"    createOscillator(){ const n = new _Node(); n.type='sine'; n.frequency = new _Param(440); return n; }\n"
-"    createBiquadFilter(){ const n = new _Node(); n.type='lowpass'; n.frequency = new _Param(1000); n.Q = new _Param(1); return n; }\n"
-"    createBuffer(ch, len, sr){ const arr = new Float32Array(len|0); return { length: len|0, sampleRate: sr||48000, getChannelData(){ return arr; } }; }\n"
-"    createBufferSource(){ const n = new _Node(); n.buffer=null; return n; }\n"
-"  };\n"
-"  G.webkitAudioContext = G.AudioContext;\n"
 "  /* window.ambient v1 bridge + zero-eval input dispatchers */\n"
 "  const _ambListeners = Object.create(null);\n"
 "  G.ambient = {\n"
@@ -593,8 +706,26 @@ static const char *JSGL_BOOTSTRAP_JS =
 "    for (const fn of (_ambListeners[ev] || [])) { try { fn(data); } catch(e){ console.error(e); } }\n"
 "  };\n"
 "  G.__jsgl_dispatch_ptr = function(type, x, y, btn, buttons){\n"
-"    const ev = new Event(type, { clientX: x, clientY: y, button: btn, buttons: buttons });\n"
-"    G.dispatchEvent(ev); doc.dispatchEvent(ev);\n"
+"    const ev = new Event(type, { clientX: x, clientY: y, button: btn, buttons: buttons, bubbles: true });\n"
+"    const c = doc.querySelector('canvas');\n"
+"    if (c) { ev.target = c; c.dispatchEvent(ev); }\n"
+"    if (!ev._stopped) doc.dispatchEvent(ev);\n"
+"    if (!ev._stopped) G.dispatchEvent(ev);\n"
+"  };\n"
+"  G.__jsgl_dispatch_click = function(target, x, y){\n"
+"    const ev = new Event('click', { clientX: x, clientY: y, button: 0, buttons: 0, bubbles: true });\n"
+"    ev.target = target;\n"
+"    let cur = target;\n"
+"    while (cur && !ev._stopped) { cur.dispatchEvent(ev); cur = cur.parentElement; }\n"
+"    if (!ev._stopped) doc.dispatchEvent(ev);\n"
+"    if (!ev._stopped) G.dispatchEvent(ev);\n"
+"  };\n"
+"  G.__jsgl_dispatch_wheel = function(x, y, dy){\n"
+"    const ev = new Event('wheel', { clientX: x, clientY: y, deltaY: dy, deltaX: 0, deltaMode: 0, bubbles: true });\n"
+"    const c = doc.querySelector('canvas');\n"
+"    if (c) { ev.target = c; c.dispatchEvent(ev); }\n"
+"    if (!ev._stopped) doc.dispatchEvent(ev);\n"
+"    if (!ev._stopped) G.dispatchEvent(ev);\n"
 "  };\n"
 "  G.__jsgl_dispatch_key = function(type, code, key, repeat){\n"
 "    const ev = new Event(type, { code: code, key: key, repeat: !!repeat });\n"
@@ -777,6 +908,9 @@ static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, doubl
     jsgl_set_fn(g_host.js, global, "__jsgl_get_context", native_get_context);
     jsgl_set_fn(g_host.js, global, "__jsgl_canvas_resize", native_canvas_resize);
     jsgl_set_fn(g_host.js, global, "__jsgl_quit", native_quit);
+    jsgl_set_fn(g_host.js, global, "__jsgl_set_inner_html", native_set_inner_html);
+    jsgl_set_fn(g_host.js, global, "__jsgl_ls_load", native_ls_load);
+    jsgl_set_fn(g_host.js, global, "__jsgl_ls_save", native_ls_save);
     jsgl_canvas2d_init_globals(g_host.js);
 
     JSStringRef boot = JSStringCreateWithUTF8CString(JSGL_BOOTSTRAP_JS);
@@ -787,11 +921,13 @@ static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, doubl
         jsgl_log_exception(g_host.js, exc, "bootstrap");
         return false;
     }
+    jsgl_audio_init(g_host.js);
     jsgl_set_num(g_host.js, global, "innerWidth", (double)logical_w);
     jsgl_set_num(g_host.js, global, "innerHeight", (double)logical_h);
     jsgl_set_num(g_host.js, global, "devicePixelRatio", scale);
     g_host.ptr_dispatch_fn = (JSObjectRef)jsgl_get_prop(g_host.js, global, "__jsgl_dispatch_ptr");
     g_host.key_dispatch_fn = (JSObjectRef)jsgl_get_prop(g_host.js, global, "__jsgl_dispatch_key");
+    g_host.wheel_dispatch_fn = (JSObjectRef)jsgl_get_prop(g_host.js, global, "__jsgl_dispatch_wheel");
     g_host.worker_efd = jsgl_worker_init(g_host.js, g_host.t0_ms);
     return true;
 }
@@ -887,6 +1023,7 @@ static void on_ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t 
     (void)d; (void)p; (void)t;
     g_ptr_x = wl_fixed_to_double(sx);
     g_ptr_y = wl_fixed_to_double(sy);
+    jsgl_hud_on_pointer_motion(g_ptr_x, g_ptr_y);
     if (!g_host.js || !g_host.ptr_dispatch_fn) return;
     JSValueRef args[5] = {
         jsgl_str(g_host.js, "pointermove"),
@@ -904,6 +1041,9 @@ static void on_ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t 
     uint32_t mask = (js_btn == 0) ? 1u : (js_btn == 2) ? 2u : 4u;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) g_ptr_buttons |= mask;
     else g_ptr_buttons &= ~mask;
+    if (js_btn == 0 && state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        if (jsgl_hud_on_pointer_click(g_host.js, g_ptr_x, g_ptr_y)) return;
+    }
     const char *ev = (state == WL_POINTER_BUTTON_STATE_PRESSED) ? "pointerdown" : "pointerup";
     JSValueRef args[5] = {
         jsgl_str(g_host.js, ev),
@@ -914,7 +1054,16 @@ static void on_ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t 
     };
     JSObjectCallAsFunction(g_host.js, g_host.ptr_dispatch_fn, NULL, 5, args, NULL);
 }
-static void on_ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) { (void)d; (void)p; (void)t; (void)a; (void)v; }
+static void on_ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {
+    (void)d; (void)p; (void)t;
+    if (a != WL_POINTER_AXIS_VERTICAL_SCROLL || !g_host.js || !g_host.wheel_dispatch_fn) return;
+    JSValueRef args[3] = {
+        JSValueMakeNumber(g_host.js, g_ptr_x),
+        JSValueMakeNumber(g_host.js, g_ptr_y),
+        JSValueMakeNumber(g_host.js, wl_fixed_to_double(v)),
+    };
+    JSObjectCallAsFunction(g_host.js, g_host.wheel_dispatch_fn, NULL, 3, args, NULL);
+}
 static void on_ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
 static void on_ptr_axis_src(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
 static void on_ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d; (void)p; (void)t; (void)a; }
@@ -950,19 +1099,41 @@ static void on_kb_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, 
     char key_str[32] = {0};
     xkb_state_key_get_utf8(g_host.xkb_state, key + 8, key_str, sizeof(key_str));
     const char *code_str = "";
+    char kc[16] = {0};
     switch (sym) {
         case XKB_KEY_space: code_str = "Space"; snprintf(key_str, sizeof(key_str), " "); break;
         case XKB_KEY_Escape: code_str = "Escape"; snprintf(key_str, sizeof(key_str), "Escape"); break;
-        case XKB_KEY_Return: code_str = "Enter"; snprintf(key_str, sizeof(key_str), "Enter"); break;
+        case XKB_KEY_Return: case XKB_KEY_KP_Enter: code_str = "Enter"; snprintf(key_str, sizeof(key_str), "Enter"); break;
+        case XKB_KEY_BackSpace: code_str = "Backspace"; snprintf(key_str, sizeof(key_str), "Backspace"); break;
+        case XKB_KEY_Tab: code_str = "Tab"; snprintf(key_str, sizeof(key_str), "Tab"); break;
         case XKB_KEY_Left: code_str = "ArrowLeft"; snprintf(key_str, sizeof(key_str), "ArrowLeft"); break;
         case XKB_KEY_Right: code_str = "ArrowRight"; snprintf(key_str, sizeof(key_str), "ArrowRight"); break;
         case XKB_KEY_Up: code_str = "ArrowUp"; snprintf(key_str, sizeof(key_str), "ArrowUp"); break;
         case XKB_KEY_Down: code_str = "ArrowDown"; snprintf(key_str, sizeof(key_str), "ArrowDown"); break;
+        case XKB_KEY_Shift_L: code_str = "ShiftLeft"; snprintf(key_str, sizeof(key_str), "Shift"); break;
+        case XKB_KEY_Shift_R: code_str = "ShiftRight"; snprintf(key_str, sizeof(key_str), "Shift"); break;
+        case XKB_KEY_Control_L: code_str = "ControlLeft"; snprintf(key_str, sizeof(key_str), "Control"); break;
+        case XKB_KEY_Control_R: code_str = "ControlRight"; snprintf(key_str, sizeof(key_str), "Control"); break;
+        case XKB_KEY_Alt_L: code_str = "AltLeft"; snprintf(key_str, sizeof(key_str), "Alt"); break;
+        case XKB_KEY_Alt_R: code_str = "AltRight"; snprintf(key_str, sizeof(key_str), "Alt"); break;
+        case XKB_KEY_minus: code_str = "Minus"; break;
+        case XKB_KEY_equal: code_str = "Equal"; break;
+        case XKB_KEY_bracketleft: code_str = "BracketLeft"; break;
+        case XKB_KEY_bracketright: code_str = "BracketRight"; break;
         default:
             if (sym >= 'a' && sym <= 'z') {
-                static char kc[16];
                 snprintf(kc, sizeof(kc), "Key%c", (char)(sym - 32));
                 code_str = kc;
+            } else if (sym >= 'A' && sym <= 'Z') {
+                snprintf(kc, sizeof(kc), "Key%c", (char)sym);
+                code_str = kc;
+            } else if (sym >= '0' && sym <= '9') {
+                snprintf(kc, sizeof(kc), "Digit%c", (char)sym);
+                code_str = kc;
+            } else if (sym >= XKB_KEY_F1 && sym <= XKB_KEY_F12) {
+                snprintf(kc, sizeof(kc), "F%u", (unsigned)(sym - XKB_KEY_F1 + 1));
+                code_str = kc;
+                snprintf(key_str, sizeof(key_str), "%s", kc);
             }
             break;
     }
@@ -1149,10 +1320,12 @@ static bool init_wayland_and_egl(void) {
 }
 
 static void teardown_host(void) {
+    jsgl_audio_shutdown();
     if (g_host.theme_ifd >= 0) { close(g_host.theme_ifd); g_host.theme_ifd = -1; }
     if (g_host.js) {
         jsgl_worker_shutdown_all(g_host.js);
         g_host.worker_efd = -1;
+        jsgl_hud_destroy(g_host.js);
         if (g_host.gl_canvas) { JSValueUnprotect(g_host.js, g_host.gl_canvas); g_host.gl_canvas = NULL; }
         if (g_host.gl_js_obj) { JSValueUnprotect(g_host.js, g_host.gl_js_obj); g_host.gl_js_obj = NULL; }
         jsgl_webgl2_destroy(g_host.gl); g_host.gl = NULL;
@@ -1230,6 +1403,9 @@ static int run_self_test(void) {
     if (!jsgl_worker_self_test(g_host.js)) { fprintf(stderr, "FAIL worker_self_test\n"); return 1; }
     printf("ok   Worker pthread + binary structuredClone + TypedArray zero-copy transfer\n");
 
+    if (!jsgl_audio_self_test(g_host.js)) { fprintf(stderr, "FAIL audio_self_test\n"); return 1; }
+    printf("ok   PipeWire 5-node Web Audio synth (Osc + Gain + Biquad + BufferSource)\n");
+
     double pss = 0, anon = 0, fl = 0, gem = 0, gem_net = 0;
     read_self_memory(&pss, &anon, &fl, &gem, &gem_net);
     printf("ok   CPU self-test memory: PSS=%.1f MiB (anon=%.1f, file=%.1f)\n", pss, anon, fl);
@@ -1297,7 +1473,7 @@ static int run_probe(const char *argv0, const char *arg_path) {
     if (!ctx) return 75;
     char *web_dir = find_ambient_web_dir(argv0);
     char reason[256] = {0};
-    bool ok = jsgl_page_probe(ctx, target, web_dir, false, reason, sizeof(reason));
+    bool ok = jsgl_page_probe(ctx, target, web_dir, true, reason, sizeof(reason));
     free(web_dir);
     JSGlobalContextRelease(ctx);
     if (!ok) {
@@ -1383,6 +1559,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sig);
 
     if (!init_wayland_and_egl()) return fallback_or_exit75("wayland/egl init failed");
+    init_storage_path(html_path);
     if (!init_js_vm(jit_mode, g_host.logical_w, g_host.logical_h,
                     g_host.eff_scale > 0.0 ? g_host.eff_scale : g_host.scale)) {
         return fallback_or_exit75("jsc vm init failed");
@@ -1490,6 +1667,7 @@ int main(int argc, char **argv) {
             if (next_t.token_count > 0) {
                 g_host.theme = next_t;
                 apply_theme_to_js(g_host.js, &g_host.theme);
+                jsgl_hud_invalidate();
                 JSStringRef em = JSStringCreateWithUTF8CString("__jsgl_emit_ambient('theme', ambient.theme);");
                 JSEvaluateScript(g_host.js, em, NULL, NULL, 1, NULL);
                 JSStringRelease(em);
@@ -1558,6 +1736,11 @@ int main(int argc, char **argv) {
                     close(tfd);
                     return fallback_or_exit75("no WebGL2 draw calls during 2s probation");
                 }
+            }
+
+            /* Composite dirty-checked Cairo/Pango HUD overlay (0 cost on wallpapers) */
+            if (g_host.probation_passed) {
+                jsgl_hud_composite(g_host.js, &g_host.theme, g_host.buf_w, g_host.buf_h, g_host.logical_w, g_host.logical_h);
             }
 
             if (g_host.bench_frames > 0 && frames + 1 >= g_host.bench_frames && g_host.dump_frame_path[0]) {

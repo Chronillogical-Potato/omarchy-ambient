@@ -760,6 +760,10 @@ static void walk_add_script(HtmlWalkOut *w, const char *type, const char *src, c
 }
 
 static void populate_js_dom(JSContextRef ctx, xmlNode *node, JSObjectRef parent_js, HtmlWalkOut *out) {
+    bool has_elem_sib = false;
+    for (xmlNode *s = node; s; s = s->next) {
+        if (s->type == XML_ELEMENT_NODE) { has_elem_sib = true; break; }
+    }
     for (xmlNode *cur = node; cur; cur = cur->next) {
         if (cur->type == XML_ELEMENT_NODE) {
             const char *tag = (const char *)cur->name;
@@ -786,6 +790,10 @@ static void populate_js_dom(JSContextRef ctx, xmlNode *node, JSObjectRef parent_
                 xmlChar *content = xmlNodeGetContent(cur);
                 if (content) {
                     out->title = strdup((const char *)content);
+                    JSValueRef doc_v = jsgl_get_prop(ctx, JSContextGetGlobalObject(ctx), "document");
+                    if (doc_v && JSValueIsObject(ctx, doc_v)) {
+                        jsgl_set_prop(ctx, (JSObjectRef)doc_v, "title", jsgl_str(ctx, out->title));
+                    }
                     xmlFree(content);
                 }
                 continue;
@@ -837,15 +845,31 @@ static void populate_js_dom(JSContextRef ctx, xmlNode *node, JSObjectRef parent_
                 if (!isspace((unsigned char)*t)) { all_ws = false; break; }
             }
             if (!all_ws) {
-                JSValueRef prev_v = jsgl_get_prop(ctx, parent_js, "textContent");
-                char *prev = jsgl_val_to_cstr(ctx, prev_v);
-                StrBuf combined;
-                sb_init(&combined, strlen(prev) + strlen(txt) + 2);
-                sb_append(&combined, prev);
-                sb_append(&combined, txt);
-                jsgl_set_prop(ctx, parent_js, "textContent", jsgl_str(ctx, combined.data));
-                free(combined.data);
-                free(prev);
+                if (has_elem_sib) {
+                    /* Preserve exact inline text/element interleaving (e.g., <p><span class="key">Space</span> to play</p>) */
+                    JSValueRef doc_v = jsgl_get_prop(ctx, JSContextGetGlobalObject(ctx), "document");
+                    JSValueRef create_v = (doc_v && JSValueIsObject(ctx, doc_v)) ? jsgl_get_prop(ctx, (JSObjectRef)doc_v, "createElement") : NULL;
+                    JSValueRef app_v = jsgl_get_prop(ctx, parent_js, "appendChild");
+                    if (create_v && JSValueIsObject(ctx, create_v) && app_v && JSValueIsObject(ctx, app_v)) {
+                        JSValueRef a[1] = { jsgl_str(ctx, "#text") };
+                        JSValueRef tn = JSObjectCallAsFunction(ctx, (JSObjectRef)create_v, (JSObjectRef)doc_v, 1, a, NULL);
+                        if (tn && JSValueIsObject(ctx, tn)) {
+                            jsgl_set_prop(ctx, (JSObjectRef)tn, "textContent", jsgl_str(ctx, txt));
+                            JSValueRef aa[1] = { tn };
+                            JSObjectCallAsFunction(ctx, (JSObjectRef)app_v, parent_js, 1, aa, NULL);
+                        }
+                    }
+                } else {
+                    JSValueRef prev_v = jsgl_get_prop(ctx, parent_js, "textContent");
+                    char *prev = jsgl_val_to_cstr(ctx, prev_v);
+                    StrBuf combined;
+                    sb_init(&combined, strlen(prev) + strlen(txt) + 2);
+                    sb_append(&combined, prev);
+                    sb_append(&combined, txt);
+                    jsgl_set_prop(ctx, parent_js, "textContent", jsgl_str(ctx, combined.data));
+                    free(combined.data);
+                    free(prev);
+                }
             }
         }
     }
@@ -957,6 +981,52 @@ bool jsgl_page_load_and_run(JSContextRef ctx, JsglPage *page, const char *html_p
     }
     free(walk.items);
     return ok;
+}
+
+void jsgl_dom_set_inner_html(JSContextRef ctx, JSObjectRef elem, const char *html) {
+    if (!ctx || !elem) return;
+    /* Clear existing children and textContent */
+    jsgl_set_prop(ctx, elem, "children", JSObjectMakeArray(ctx, 0, NULL, NULL));
+    jsgl_set_prop(ctx, elem, "textContent", jsgl_str(ctx, ""));
+    if (!html || !html[0]) return;
+
+    size_t hlen = strlen(html);
+    char *wrapped = malloc(hlen + 64);
+    if (!wrapped) return;
+    snprintf(wrapped, hlen + 64, "<!doctype html><html><body><div>%s</div></body></html>", html);
+    htmlDocPtr doc = htmlReadMemory(wrapped, (int)strlen(wrapped), "innerHTML", "UTF-8",
+                                    HTML_PARSE_RECOVER | HTML_PARSE_NOERROR | HTML_PARSE_NOWARNING | HTML_PARSE_NONET);
+    free(wrapped);
+    if (!doc) return;
+
+    /* Find the wrapper <div> inside <body> and populate its children into elem */
+    xmlNode *root = xmlDocGetRootElement(doc);
+    xmlNode *wrap_div = NULL;
+    for (xmlNode *n = root ? root->children : NULL; n; n = n->next) {
+        if (n->type == XML_ELEMENT_NODE && strcasecmp((const char *)n->name, "body") == 0) {
+            for (xmlNode *c = n->children; c; c = c->next) {
+                if (c->type == XML_ELEMENT_NODE && strcasecmp((const char *)c->name, "div") == 0) {
+                    wrap_div = c;
+                    break;
+                }
+            }
+        }
+    }
+    if (wrap_div) {
+        HtmlWalkOut walk;
+        memset(&walk, 0, sizeof(walk));
+        sb_init(&walk.css, 16);
+        populate_js_dom(ctx, wrap_div->children, elem, &walk);
+        for (size_t i = 0; i < walk.count; i++) {
+            free(walk.items[i].type);
+            free(walk.items[i].src);
+            free(walk.items[i].inline_code);
+        }
+        free(walk.items);
+        free(walk.css.data);
+        free(walk.title);
+    }
+    xmlFreeDoc(doc);
 }
 
 void jsgl_page_free(JsglPage *page) {
@@ -1081,9 +1151,8 @@ static bool probe_scan_js_tokens(const char *src, size_t len, bool is_library,
                     snprintf(reason, rsz, "uses unsupported WebSocket");
                     return false;
                 }
-                if ((tlen == 6 && memcmp(src + start, "Worker", 6) == 0) ||
-                    (tlen == 12 && memcmp(src + start, "SharedWorker", 12) == 0)) {
-                    snprintf(reason, rsz, "uses unsupported Worker");
+                if (tlen == 12 && memcmp(src + start, "SharedWorker", 12) == 0) {
+                    snprintf(reason, rsz, "uses unsupported SharedWorker");
                     return false;
                 }
                 if (tlen == 9 && memcmp(src + start, "indexedDB", 9) == 0) {
@@ -1105,12 +1174,7 @@ static bool probe_scan_js_tokens(const char *src, size_t len, bool is_library,
                 if (!allow_vibes_audio &&
                     ((tlen == 12 && memcmp(src + start, "AudioContext", 12) == 0) ||
                      (tlen == 18 && memcmp(src + start, "webkitAudioContext", 18) == 0))) {
-                    snprintf(reason, rsz, "uses AudioContext (Phase 3 PipeWire audio not yet enabled)");
-                    return false;
-                }
-            } else {
-                if (tlen == 9 && memcmp(src + start, "innerHTML", 9) == 0 && nc == '=') {
-                    snprintf(reason, rsz, "uses unsupported element.innerHTML mutation");
+                    snprintf(reason, rsz, "uses AudioContext when audio disabled");
                     return false;
                 }
             }
