@@ -1251,7 +1251,10 @@ static void on_seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
         g_host.pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(g_host.pointer, &g_ptr_listener, NULL);
     }
-    if (g_host.screensaver && (caps & WL_SEAT_CAPABILITY_KEYBOARD) && !g_host.keyboard) {
+    const char *kb_env = getenv("OMARCHY_AMBIENT_KEYBOARD");
+    bool want_kb = g_host.screensaver || g_host.vibes_mode ||
+                   (kb_env && (strcmp(kb_env, "exclusive") == 0 || strcmp(kb_env, "on_demand") == 0));
+    if (want_kb && (caps & WL_SEAT_CAPABILITY_KEYBOARD) && !g_host.keyboard) {
         g_host.keyboard = wl_seat_get_keyboard(seat);
         wl_keyboard_add_listener(g_host.keyboard, &g_kb_listener, NULL);
     }
@@ -1348,8 +1351,14 @@ static bool init_wayland_and_egl(void) {
         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
     zwlr_layer_surface_v1_set_exclusive_zone(g_host.layer_surface, -1);
-    zwlr_layer_surface_v1_set_keyboard_interactivity(g_host.layer_surface,
-        g_host.screensaver ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    uint32_t kb_mode = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
+    const char *kb_env = getenv("OMARCHY_AMBIENT_KEYBOARD");
+    if (g_host.screensaver || (kb_env && strcmp(kb_env, "exclusive") == 0)) {
+        kb_mode = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
+    } else if (g_host.vibes_mode || (kb_env && strcmp(kb_env, "on_demand") == 0)) {
+        kb_mode = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+    }
+    zwlr_layer_surface_v1_set_keyboard_interactivity(g_host.layer_surface, kb_mode);
     zwlr_layer_surface_v1_add_listener(g_host.layer_surface, &g_layer_listener, NULL);
 
     if (g_host.viewporter) g_host.viewport = wp_viewporter_get_viewport(g_host.viewporter, g_host.surface);

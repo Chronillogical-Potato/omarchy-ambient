@@ -135,4 +135,5 @@ export OMARCHY_AMBIENT_SETTING_FPS="${OMARCHY_AMBIENT_SETTING_FPS:-60}"
 if [[ ${OMARCHY_AMBIENT_PLACEMENT:-screensaver} == screensaver ]]; then
   exec omarchy-ambient web --screensaver
 fi
+export OMARCHY_AMBIENT_KEYBOARD="on_demand"
 exec omarchy-ambient web
