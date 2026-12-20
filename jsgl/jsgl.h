@@ -192,6 +192,12 @@ bool jsgl_page_probe(JSContextRef ctx, const char *html_path, const char *ambien
 void jsgl_page_free(JsglPage *page);
 bool jsgl_esm_self_test(JSContextRef ctx);
 
+/* ---- Isolated Web Worker pthread subsystem (jsgl_worker.c) ---- */
+int jsgl_worker_init(JSContextRef ctx, double t0_ms);
+void jsgl_worker_drain(JSContextRef ctx);
+void jsgl_worker_shutdown_all(JSContextRef ctx);
+bool jsgl_worker_self_test(JSContextRef ctx);
+
 /* ---- Main/Host hooks callable from WebGL/Canvas ---- */
 void jsgl_host_on_canvas_resize(int width, int height);
 void jsgl_host_tripwire(const char *reason);

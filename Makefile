@@ -102,7 +102,7 @@ HAVE_WPE := $(shell pkg-config --exists $(WPE_DEPS) 2>/dev/null && echo yes)
 # Generic browser-less JS + Direct WebGL2/GLES3 runtime (JSC Raw C API + Cairo + libxml2).
 JSGL := $(BUILD)/omarchy-ambient-jsgl
 JSGL_XML := $(SVG_XML)
-JSGL_SOURCES := jsgl/jsgl_main.c jsgl/jsgl_webgl2.c jsgl/jsgl_canvas2d.c jsgl/jsgl_esm.c $(call protocol_glue,$(JSGL_XML))
+JSGL_SOURCES := jsgl/jsgl_main.c jsgl/jsgl_webgl2.c jsgl/jsgl_canvas2d.c jsgl/jsgl_esm.c jsgl/jsgl_worker.c $(call protocol_glue,$(JSGL_XML))
 JSGL_DEPS := javascriptcoregtk-4.1 wayland-client wayland-egl egl glesv2 cairo pangocairo libxml-2.0 xkbcommon
 HAVE_JSGL := $(shell pkg-config --exists $(JSGL_DEPS) 2>/dev/null && echo yes)
 
@@ -206,7 +206,7 @@ jsgl:
 endif
 
 $(JSGL): $(JSGL_SOURCES) jsgl/jsgl.h svg/theme.h svg/fps_hud.h $(call protocol_headers,$(JSGL_XML)) | $(BUILD)
-	$(CC) $(CFLAGS) -Wextra -Wno-unused-parameter -Isvg $(shell pkg-config --cflags $(JSGL_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(JSGL_SOURCES) $(shell pkg-config --libs $(JSGL_DEPS)) -lm
+	$(CC) $(CFLAGS) -Wextra -Wno-unused-parameter -Isvg $(shell pkg-config --cflags $(JSGL_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(JSGL_SOURCES) $(shell pkg-config --libs $(JSGL_DEPS)) -lpthread -lm
 	@if command -v readelf >/dev/null 2>&1 && readelf -d $@ | grep NEEDED | grep -Eq 'libwebkit|libgtk|libgdk|libgstreamer|libpython'; then \
 		echo "$@ must not link WebKit, GTK, GStreamer or Python:" >&2; \
 		readelf -d $@ | grep NEEDED >&2; rm -f $@; exit 1; fi

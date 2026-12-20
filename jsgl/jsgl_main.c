@@ -137,8 +137,9 @@ typedef struct {
     int orig_argc;
     char **orig_argv;
 
-    /* Live theme inotify */
+    /* Live theme inotify + Worker eventfd */
     int theme_ifd;
+    int worker_efd;
 
     int bench_frames;
     char dump_frame_path[PATH_MAX];
@@ -357,11 +358,18 @@ static const char *JSGL_BOOTSTRAP_JS =
 "  G.queueMicrotask = function(fn){ Promise.resolve().then(fn); };\n"
 "  G.AbortSignal = class AbortSignal { constructor(){ this.aborted = false; this.reason = undefined; } addEventListener(){} removeEventListener(){} };\n"
 "  G.AbortController = class AbortController { constructor(){ this.signal = new G.AbortSignal(); } abort(r){ this.signal.aborted = true; this.signal.reason = r; } };\n"
-"  G.Blob = class Blob { constructor(parts=[], opts={}){ this._parts = parts; this.type = opts.type || ''; } };\n"
+"  const _blobs = new Map(); let _blobSeq = 1;\n"
+"  G.__jsgl_get_blob = function(u){ return _blobs.has(u) ? _blobs.get(u) : null; };\n"
+"  G.Blob = class Blob {\n"
+"    constructor(parts=[], opts={}){\n"
+"      this._parts = parts; this.type = opts.type || '';\n"
+"      this._text = Array.isArray(parts) ? parts.map(p => typeof p === 'string' ? p : String(p)).join('') : String(parts || '');\n"
+"    }\n"
+"  };\n"
 "  G.URL = class URL {\n"
 "    constructor(u, base){ this.href = String(u || ''); this.pathname = this.href; this.search = ''; this.hash = ''; this.origin = 'ambient://'; }\n"
-"    static createObjectURL(){ return 'blob:ambient://0'; }\n"
-"    static revokeObjectURL(){}\n"
+"    static createObjectURL(blob){ const u = 'blob:ambient://' + (_blobSeq++); if (blob && typeof blob._text === 'string') _blobs.set(u, blob._text); return u; }\n"
+"    static revokeObjectURL(u){ _blobs.delete(u); }\n"
 "  };\n"
 "  G.TextEncoder = class TextEncoder {\n"
 "    encode(s=''){\n"
@@ -753,11 +761,11 @@ static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, doubl
         jsc_options_set_boolean("useDFGJIT", FALSE);
         jsc_options_set_boolean("useFTLJIT", FALSE);
         jsc_options_set_boolean("useConcurrentJIT", FALSE);
-        jsc_options_set_uint("jitMemoryReservationSize", 2 * 1024 * 1024);
+        jsc_options_set_uint("jitMemoryReservationSize", 4 * 1024 * 1024);
     } else if (eff == JSGL_JIT_DFG) {
         jsc_options_set_boolean("useFTLJIT", FALSE);
         jsc_options_set_boolean("useConcurrentJIT", FALSE);
-        jsc_options_set_uint("jitMemoryReservationSize", 4 * 1024 * 1024);
+        jsc_options_set_uint("jitMemoryReservationSize", 8 * 1024 * 1024);
     }
 
     g_host.js = JSGlobalContextCreate(NULL);
@@ -784,6 +792,7 @@ static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, doubl
     jsgl_set_num(g_host.js, global, "devicePixelRatio", scale);
     g_host.ptr_dispatch_fn = (JSObjectRef)jsgl_get_prop(g_host.js, global, "__jsgl_dispatch_ptr");
     g_host.key_dispatch_fn = (JSObjectRef)jsgl_get_prop(g_host.js, global, "__jsgl_dispatch_key");
+    g_host.worker_efd = jsgl_worker_init(g_host.js, g_host.t0_ms);
     return true;
 }
 
@@ -1142,6 +1151,8 @@ static bool init_wayland_and_egl(void) {
 static void teardown_host(void) {
     if (g_host.theme_ifd >= 0) { close(g_host.theme_ifd); g_host.theme_ifd = -1; }
     if (g_host.js) {
+        jsgl_worker_shutdown_all(g_host.js);
+        g_host.worker_efd = -1;
         if (g_host.gl_canvas) { JSValueUnprotect(g_host.js, g_host.gl_canvas); g_host.gl_canvas = NULL; }
         if (g_host.gl_js_obj) { JSValueUnprotect(g_host.js, g_host.gl_js_obj); g_host.gl_js_obj = NULL; }
         jsgl_webgl2_destroy(g_host.gl); g_host.gl = NULL;
@@ -1215,6 +1226,9 @@ static int run_self_test(void) {
 
     if (!jsgl_esm_self_test(g_host.js)) { fprintf(stderr, "FAIL esm_self_test\n"); return 1; }
     printf("ok   ESM static linker (including real three.module.js + three.core.js)\n");
+
+    if (!jsgl_worker_self_test(g_host.js)) { fprintf(stderr, "FAIL worker_self_test\n"); return 1; }
+    printf("ok   Worker pthread + binary structuredClone + TypedArray zero-copy transfer\n");
 
     double pss = 0, anon = 0, fl = 0, gem = 0, gem_net = 0;
     read_self_memory(&pss, &anon, &fl, &gem, &gem_net);
@@ -1308,6 +1322,7 @@ static void update_timer_fps(int tfd, int fps) {
 int main(int argc, char **argv) {
     memset(&g_host, 0, sizeof(g_host));
     g_host.theme_ifd = -1;
+    g_host.worker_efd = -1;
     g_host.t0_ms = jsgl_now_ms();
     g_host.target_fps = 60;
     g_host.orig_argc = argc;
@@ -1433,12 +1448,16 @@ int main(int argc, char **argv) {
             break;
         }
 
-        struct pollfd pfds[3] = {
+        struct pollfd pfds[4] = {
             { .fd = wl_fd, .events = POLLIN },
             { .fd = tfd, .events = POLLIN },
+            { .fd = g_host.worker_efd, .events = POLLIN },
             { .fd = g_host.theme_ifd, .events = POLLIN },
         };
-        int nfds = (g_host.theme_ifd >= 0) ? 3 : 2;
+        int nfds = 2;
+        int widx = -1, tidx = -1;
+        if (g_host.worker_efd >= 0) { widx = nfds; pfds[nfds++].fd = g_host.worker_efd; }
+        if (g_host.theme_ifd >= 0) { tidx = nfds; pfds[nfds++].fd = g_host.theme_ifd; }
         int pr = poll(pfds, nfds, 100);
         if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL))) {
             wl_display_cancel_read(g_host.display);
@@ -1455,8 +1474,13 @@ int main(int argc, char **argv) {
             wl_display_cancel_read(g_host.display);
         }
 
+        /* Drain Worker replies immediately on eventfd wakeup (<15us latency) */
+        if (pr > 0 && widx >= 0 && (pfds[widx].revents & POLLIN)) {
+            jsgl_worker_drain(g_host.js);
+        }
+
         /* Live Omarchy theme hot-reload via inotify (re-arms watches after symlink/dir replacement) */
-        if (pr > 0 && nfds == 3 && (pfds[2].revents & POLLIN)) {
+        if (pr > 0 && tidx >= 0 && (pfds[tidx].revents & POLLIN)) {
             char ibuf[2048];
             while (read(g_host.theme_ifd, ibuf, sizeof(ibuf)) > 0) {}
             add_theme_watches(g_host.theme_ifd);
