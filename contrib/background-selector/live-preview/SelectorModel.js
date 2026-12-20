@@ -244,13 +244,29 @@ function indexOfId(items, id) {
 }
 
 // The item that is applied right now: the one whose applied value, or id
-// where it has none, is what `select --current-choice` printed.
+// where it has none, is what `select --current-choice` printed. When current
+// is a file path (e.g. /usr/share/omarchy/themes/.../3-foo.webp) and the theme
+// directory holds a copy at ~/.local/state/omarchy/current/theme/backgrounds/,
+// fall back to matching by basename inside images/videos.
 function indexOfApplied(items, current) {
-  if (!current) return -1
+  if (!current || current === "none" || current === "text") return -1
   for (var i = 0; i < items.length; i++) {
     if ((items[i].applied || items[i].id) === current) return i
   }
-  return indexOfId(items, current)
+  var exact = indexOfId(items, current)
+  if (exact !== -1) return exact
+  if (String(current).indexOf("/") !== -1) {
+    var base = String(current).split("/").pop()
+    if (base) {
+      for (var j = 0; j < items.length; j++) {
+        var cat = items[j].category
+        if (cat !== "images" && cat !== "videos") continue
+        var cand = String(items[j].applied || items[j].id || "")
+        if (cand.indexOf("/") !== -1 && cand.split("/").pop() === base) return j
+      }
+    }
+  }
+  return -1
 }
 
 function categoryIndexFor(categories, id) {

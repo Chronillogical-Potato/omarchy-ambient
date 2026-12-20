@@ -851,6 +851,14 @@ test("grid: the selector's bar clears the desktop's and no tile reaches it", () 
   assert.doesNotThrow(() => M.gridShown(0, 0, l))
 })
 
+test("lookup: indexOfApplied matches copied theme image/video paths by basename and ignores none/text", () => {
+  const { items } = M.parseBackgroundRows(BACKGROUNDS)
+  assert.equal(M.indexOfApplied(items, "/usr/share/omarchy/themes/tokyo-night/backgrounds/dunes.png"), 1)
+  assert.equal(M.indexOfApplied(items, "/home/u/.config/omarchy/themes/tokyo-night/backgrounds/loops/city.mp4"), 4)
+  assert.equal(M.indexOfApplied(items, "none"), -1)
+  assert.equal(M.indexOfApplied(items, "text"), -1)
+})
+
 console.log("\n" + passed + " passed, " + failures.length + " failed")
 if (failures.length) {
   console.log("failed: " + failures.join("; "))

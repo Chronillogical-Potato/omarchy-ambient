@@ -3934,6 +3934,7 @@ std::string current_tab_for(SelectorEnv& env, bool screensaver_target) {
     }
 
     fs::path cur_bg = env.state_dir / "current/background";
+    if (!path_exists_follow(cur_bg)) cur_bg = env.omarchy_config / "current/background";
     if (path_exists_follow(cur_bg)) {
         auto rp = realpath_opt(cur_bg);
         if (rp && has_ext_ci(*rp, VIDEO_EXTS)) {
@@ -3952,8 +3953,8 @@ std::string current_choice_for(const SelectorEnv& env, bool screensaver_target) 
         std::string sc = trim(capture_cmd({env.ambient, "screensaver", "--get"}));
         auto cl = conf_lines(env.config / "screensaver.conf");
         std::string ch = trim(map_get(cl, "choice"));
-        if (sc == "ttfx" || sc == "screensaver") {
-            if (starts_with(ch, "fx:")) return ch.substr(3);
+        if ((sc == "ttfx" || sc == "screensaver") && !ch.empty()) {
+            return starts_with(ch, "fx:") ? ch.substr(3) : ch;
         }
         if (sc == "vibes" && !ch.empty()) return "vibes:" + ch;
         if (sc == "amiga" && !ch.empty()) return ch;
@@ -3970,6 +3971,7 @@ std::string current_choice_for(const SelectorEnv& env, bool screensaver_target) 
     if (source.empty()) source = "none";
     std::string choice = trim(raw_choice);
     if (starts_with(choice, "fx:")) return choice.substr(3);
+    if ((source == "ttfx" || source == "screensaver") && !choice.empty()) return choice;
     if (source == "video" && !choice.empty()) {
         if (path_exists_follow(choice)) {
             auto rp = realpath_opt(choice);
@@ -3981,6 +3983,7 @@ std::string current_choice_for(const SelectorEnv& env, bool screensaver_target) 
     if (source == "vibes" && !choice.empty()) return "vibes:" + choice;
     if (source.empty() || source == "none") {
         fs::path cur_bg = env.state_dir / "current/background";
+        if (!path_exists_follow(cur_bg)) cur_bg = env.omarchy_config / "current/background";
         if (path_exists_follow(cur_bg)) {
             auto rp = realpath_opt(cur_bg);
             if (rp) return *rp;
@@ -4783,10 +4786,15 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
     }
 
     if (args.size() == 1 && args[0] == "--current-both") {
-        std::cout << clean_tsv(current_choice_for(env, false)) << '\t'
-                  << clean_tsv(current_tab_for(env, false)) << '\n'
-                  << clean_tsv(current_choice_for(env, true)) << '\t'
-                  << clean_tsv(current_tab_for(env, true)) << '\n';
+        std::string out = clean_tsv(current_choice_for(env, false)) + "\t" +
+                          clean_tsv(current_tab_for(env, false)) + "\n" +
+                          clean_tsv(current_choice_for(env, true)) + "\t" +
+                          clean_tsv(current_tab_for(env, true)) + "\n";
+        try {
+            ensure_dirs(env.cache);
+            write_file_text(env.cache / "current-state.tsv", out);
+        } catch (...) {}
+        std::cout << out;
         return;
     }
 

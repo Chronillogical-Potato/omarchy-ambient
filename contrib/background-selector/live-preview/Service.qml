@@ -25,16 +25,22 @@ Item {
  property string cachedThemeTsv: ""
  property string cachedTab: ""
  property string cachedChoice: ""
+ property string cachedSsTab: ""
+ property string cachedSsChoice: ""
 
  function keepCaches() {
   var s = switcherLoader.item
   if (!s) return
   if (s.bgTsv && !s.pickingScreensaver) root.cachedBgTsv = s.bgTsv.length <= root.cacheLimit ? s.bgTsv : ""
   if (s.themeTsv) root.cachedThemeTsv = s.themeTsv.length <= root.cacheLimit ? s.themeTsv : ""
-  if (!s.pickingScreensaver) {
-   if (s.currentTab) root.cachedTab = s.currentTab
-   if (s.originalPath) root.cachedChoice = s.originalPath
-  }
+  if (s.activeBgTab) root.cachedTab = s.activeBgTab
+  else if (!s.pickingScreensaver && s.currentTab) root.cachedTab = s.currentTab
+  if (s.activeBgChoice) root.cachedChoice = s.activeBgChoice
+  else if (!s.pickingScreensaver && s.originalPath) root.cachedChoice = s.originalPath
+  if (s.activeSsTab) root.cachedSsTab = s.activeSsTab
+  else if (s.pickingScreensaver && s.currentTab) root.cachedSsTab = s.currentTab
+  if (s.activeSsChoice) root.cachedSsChoice = s.activeSsChoice
+  else if (s.pickingScreensaver && s.originalPath) root.cachedSsChoice = s.originalPath
  }
 
  // Keep the switcher unloaded while closed (99.9% of the session) so zero
@@ -169,7 +175,9 @@ Item {
     cachedBgTsv: root.cachedBgTsv,
     cachedThemeTsv: root.cachedThemeTsv,
     cachedTab: root.cachedTab,
-    cachedChoice: root.cachedChoice
+    cachedChoice: root.cachedChoice,
+    cachedSsTab: root.cachedSsTab,
+    cachedSsChoice: root.cachedSsChoice
    })
    switcherLoader.active = true
    if (switcherLoader.status === Loader.Ready && switcherLoader.item && root.pendingOpen) {

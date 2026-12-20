@@ -35,6 +35,10 @@ Item {
   property string cachedThemeTsv: ""
   property string cachedTab: ""
   property string cachedChoice: ""
+  property string cachedSsTab: ""
+  property string cachedSsChoice: ""
+  property bool currentResolved: false
+  property double openedAt: 0
   // The lists as shown now, for Service.qml to keep.
   property string bgTsv: ""
   property string themeTsv: ""
@@ -181,6 +185,8 @@ Item {
   // ---------------------------------------------------------- geometry
   readonly property real panelW: panel.width
   readonly property real panelH: panel.height
+  onPanelWChanged: if (root.opened && root.itemsLoaded && panelW > 0 && panelH > 0) { root.revealSelected(true); root.queueSync() }
+  onPanelHChanged: if (root.opened && root.itemsLoaded && panelW > 0 && panelH > 0) { root.revealSelected(true); root.queueSync() }
   readonly property int catCount: backgroundsMode ? categories.length : 0
   // Under the desktop's own bar, which shows through the scrim: this window
   // ignores exclusive zones, so the bar's strip is not kept clear for it.
@@ -698,9 +704,26 @@ Item {
     root.requestedItemId = root.backgroundsMode ? String(selectId || "") : ""
     root.userNavigated = false
     root.posterAsked = false
-    // The screensaver's choice is its own: nothing remembered applies to it.
-    root.originalPath = root.pickingScreensaver ? root.activeSsChoice : (root.activeBgChoice || root.originalPath || root.cachedChoice)
-    root.currentTab = root.requestedTab || (root.pickingScreensaver ? root.activeSsTab : (root.activeBgTab || root.currentTab || root.cachedTab))
+    root.currentResolved = false
+    root.openedAt = Date.now()
+    // Seed active choice/tab synchronously from memory or cached current-state.tsv
+    // so frame 0 opens directly on the active background/screensaver instead of index 0.
+    if (root.backgroundsMode && (!root.activeBgChoice || !root.activeSsChoice)) {
+      currentStateFile.reload()
+      var csLines = String(currentStateFile.text() || "").replace(/\r/g, "").split("\n")
+      var cBg = (csLines[0] || "").split("\t")
+      var cSs = (csLines[1] || "").split("\t")
+      if (!root.activeBgChoice && (cBg[0] || "").trim()) root.activeBgChoice = cBg[0].trim()
+      if (!root.activeBgTab && (cBg[1] || "").trim()) root.activeBgTab = cBg[1].trim()
+      if (!root.activeSsChoice && (cSs[0] || "").trim()) root.activeSsChoice = cSs[0].trim()
+      if (!root.activeSsTab && (cSs[1] || "").trim()) root.activeSsTab = cSs[1].trim()
+    }
+    root.originalPath = root.pickingScreensaver
+      ? (root.activeSsChoice || root.cachedSsChoice)
+      : (root.activeBgChoice || root.originalPath || root.cachedChoice)
+    root.currentTab = root.requestedTab || (root.pickingScreensaver
+      ? (root.activeSsTab || root.cachedSsTab)
+      : (root.activeBgTab || root.currentTab || root.cachedTab))
     root.loadViewMode()
     var known = root.themesMode ? (root.themeTsv || root.cachedThemeTsv) : (root.bgTsv || root.cachedBgTsv)
     if (!known) {
@@ -715,11 +738,14 @@ Item {
       fpsCounterRead.running = true
       energySaverRead.running = true
       currentBothProc.running = true
+    } else {
+      root.currentResolved = true
     }
     Qt.callLater(() => { if (root.opened) keyHandler.forceActiveFocus() })
   }
   FileView { id: bgSnapshotFile; path: root.snapshotDir + "/snapshot-backgrounds.tsv"; blockLoading: true; printErrors: false }
   FileView { id: themeSnapshotFile; path: root.snapshotDir + "/snapshot-themes.tsv"; blockLoading: true; printErrors: false }
+  FileView { id: currentStateFile; path: root.snapshotDir + "/current-state.tsv"; blockLoading: true; printErrors: false }
 
   // Even with nothing to list, the panel has to show and take Escape.
   Timer {
@@ -826,36 +852,40 @@ Item {
     var applied = SelectorModel.indexOfApplied(root.currentItems, root.originalPath)
     root.appliedIndex = applied
     if (root.userNavigated) return
+    var nextCat = root.categoryIndex
+    var nextSel = root.selectedIndex
     if (root.requestedItemId) {
       var reqIdx = SelectorModel.indexOfId(root.currentItems, root.requestedItemId)
       if (reqIdx !== -1) {
         var reqItemCat = SelectorModel.categoryIndexFor(root.categories, root.currentItems[reqIdx].category)
-        if (reqItemCat !== -1 && reqItemCat !== root.categoryIndex) root.setCategory(reqItemCat)
-        root.selectedIndex = reqIdx
-        root.revealSelected(true)
-        return
+        if (reqItemCat !== -1) nextCat = reqItemCat
+        nextSel = reqIdx
       }
-    }
-    if (root.requestedTab) {
+    } else if (root.requestedTab) {
       var reqCat = SelectorModel.categoryIndexFor(root.categories, root.requestedTab)
       if (reqCat !== -1) {
-        if (reqCat !== root.categoryIndex) root.setCategory(reqCat)
+        nextCat = reqCat
         if (applied !== -1 && root.currentItems[applied].category === root.requestedTab) {
-          root.selectedIndex = applied
+          nextSel = applied
+        } else {
+          nextSel = SelectorModel.indexAtPos(root.categories[reqCat].indices, 0, nextSel)
         }
-        root.revealSelected(true)
-        return
       }
-    }
-    if (applied !== -1) {
+    } else if (applied !== -1) {
       var category = SelectorModel.categoryIndexFor(root.categories, root.currentItems[applied].category)
-      if (category !== -1 && category !== root.categoryIndex) root.setCategory(category)
-      root.selectedIndex = applied
+      if (category !== -1) nextCat = category
+      nextSel = applied
     } else if (root.currentTab) {
       var tab = SelectorModel.categoryIndexFor(root.categories, root.currentTab)
-      if (tab !== -1 && tab !== root.categoryIndex) root.setCategory(tab)
+      if (tab !== -1) nextCat = tab
     }
+    root.ingesting = true
+    root.categoryIndex = nextCat
+    root.selectedIndex = nextSel
+    root.ingesting = false
+    root.fixSelection()
     root.revealSelected(true)
+    root.syncWindow()
   }
 
   // Videos without a poster yet get one made in the background, and themes
@@ -1356,6 +1386,7 @@ Item {
           const tab = root.pickingScreensaver ? root.activeSsTab : root.activeBgTab
           if (SelectorModel.CATEGORY_META[tab]) root.currentTab = tab
         }
+        root.currentResolved = true
         root.selectCurrentItem()
       }
     }
@@ -1961,6 +1992,13 @@ Item {
         hoverEnabled: true
         onExited: { root.scrubAnchor = null; root.scrubSeen = false }
         onPositionChanged: function(mouse) {
+          // Ignore involuntary pointer jitter right after open / before active item settles.
+          if (!root.currentResolved || (Date.now() - root.openedAt) < 200) {
+            root.scrubSeen = true
+            root.scrubStartX = mouse.x
+            root.scrubAnchor = null
+            return
+          }
           // The first position is where the panel opened under a still
           // pointer; scrubbing starts once the pointer has really moved.
           if (!root.scrubSeen) { root.scrubSeen = true; root.scrubStartX = mouse.x; return }
