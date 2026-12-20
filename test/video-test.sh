@@ -2378,7 +2378,7 @@ assert "intro + loop return without waiting for the intro (${took_ms} ms)" test 
 : >"$scratch/mock.log"
 OMARCHY_AMBIENT_VIDEO_BACKEND=mpv OMARCHY_AMBIENT_VDIRECT_BIN="$mock_bin/mock-vdirect" run_amb set-background "$scratch/theme/dusk.jpg"
 assert "with OMARCHY_AMBIENT_VIDEO_BACKEND=mpv the intro plays first, then the loop's unit, without --intro" \
-  bash -c "grep -q 'mock-video --once --mute --layer bottom --namespace omarchy-ambient-video $scratch/theme/intros/dusk.mp4' '$scratch/mock.log' &&
+  bash -c "grep -q 'mock-video --once --mute --layer bottom --namespace omarchy-ambient-video --socket $scratch/run/omarchy-ambient/video.sock $scratch/theme/intros/dusk.mp4' '$scratch/mock.log' &&
     grep -q -- '-E OMARCHY_AMBIENT_INTRO= .*supervise video $scratch/theme/loops/dusk.mp4' '$scratch/mock.log' &&
     [ \"\$(grep -n mock-video '$scratch/mock.log' | head -1 | cut -d: -f1)\" -lt \"\$(grep -n 'supervise video' '$scratch/mock.log' | cut -d: -f1)\" ]"
 

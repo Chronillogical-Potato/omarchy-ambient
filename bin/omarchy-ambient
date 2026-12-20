@@ -3011,7 +3011,11 @@ screensaver_choice() {
 # install or download anything. A choice picks one thing inside the source.
 select_screensaver() {
   local id=$1 choice=$2 dir temp
-  [[ $choice != *".."* && $choice =~ ^[A-Za-z0-9/:._\ -]*$ ]] || fail "$choice is not a valid choice"
+  if [[ $id == video ]]; then
+    [[ $choice != *".."* && $choice =~ ^[A-Za-z0-9/:._\ ()+-]*$ ]] || fail "$choice is not a valid choice"
+  else
+    [[ $choice =~ ^[A-Za-z0-9:._-]*$ ]] || fail "$choice is not a valid choice"
+  fi
   if [[ $id != text ]]; then
     dir=$(source_dir "$id") || fail "There is no live screensaver named $id"
     supports "$id" "$dir" screensaver || fail "$(setting "$id" "$dir" name "$id") can't be a screensaver"
