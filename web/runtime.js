@@ -197,7 +197,8 @@
     update() {
       if (!this.node) return
       const fpsLabel = meter.fps > 0 ? Math.round(meter.fps) : '--'
-      this.node.textContent = `FPS ${fpsLabel} · limit ${cap > 0 ? cap : 'auto'}${onBattery && config.batteryMode === '20fps' ? ' on battery' : ''} · scale ${factor().toFixed(2)}`
+      const hint = config.vibes && config.placement === 'screensaver' ? ' · Esc pause · Q exit' : ''
+      this.node.textContent = `FPS ${fpsLabel} · limit ${cap > 0 ? cap : 'auto'}${onBattery && config.batteryMode === '20fps' ? ' on battery' : ''} · scale ${factor().toFixed(2)}${hint}`
     },
   }
 
@@ -370,21 +371,41 @@
       addEventListener('message', event => {
         if (event?.data && event.data.type === 'vibes:leave') post({ quit: true })
       })
+      addEventListener('DOMContentLoaded', () => {
+        // Stock Game Vibes games hide `.leave` when history.length <= 1; reveal
+        // it in screensaver mode so the pause overlay clearly shows Q to exit.
+        for (const el of document.querySelectorAll('.leave')) {
+          el.hidden = false
+          el.innerHTML = 'Press <span class="key">Q</span> to exit'
+          el.style.pointerEvents = 'auto'
+          el.style.cursor = 'pointer'
+          el.addEventListener('click', () => post({ quit: true }))
+        }
+        // Always show a subtle exit hint pill when the FPS counter is off.
+        if (!config.counter && !document.querySelector('#attractPill')) {
+          const pill = document.createElement('div')
+          pill.style.cssText = 'position:fixed;left:12px;bottom:10px;z-index:2147483646;pointer-events:none;' +
+            'font:bold 12px/1.4 monospace;padding:3px 8px;border-radius:4px;' +
+            'color:#eeeeee;background:rgba(8,10,14,0.72);border:1px solid rgba(255,255,255,0.16)'
+          pill.textContent = 'Esc pause · Q exit'
+          ;(document.body || document.documentElement).appendChild(pill)
+        }
+      }, { once: true })
       addEventListener('keydown', event => {
         const code = event.code || ''
         if (code === 'Space' || code === 'Enter') {
           unlockAudio()
           return
         }
-        // Standard Omarchy Game Vibes overlays (#title / #paused / #over):
-        // quit cleanly on Q from any overlay, or Esc before entering play.
-        const onTitle = !!document.querySelector('#title.show')
-        const onPaused = !!document.querySelector('#paused.show')
-        const onOver = !!document.querySelector('#over.show')
-        if ((onTitle || onPaused || onOver) && code === 'KeyQ' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (code === 'KeyQ' && !event.ctrlKey && !event.metaKey && !event.altKey) {
           event.preventDefault()
           post({ quit: true })
-        } else if ((onTitle || onOver) && code === 'Escape') {
+          return
+        }
+        // Standard Omarchy Game Vibes overlays (#title / #over): Esc exits.
+        const onTitle = !!document.querySelector('#title.show')
+        const onOver = !!document.querySelector('#over.show')
+        if ((onTitle || onOver) && code === 'Escape') {
           event.preventDefault()
           post({ quit: true })
         }

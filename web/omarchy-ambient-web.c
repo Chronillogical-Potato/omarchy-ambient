@@ -4197,8 +4197,11 @@ static void scene_start(Scene *s, int argc, char **argv) {
     for (size_t i = 0; i < G_N_ELEMENTS(off); i++)
         settings_set(settings, off[i], FALSE);
     if (s->vibes) {
-        settings_set(settings, "enable-webaudio", has_gst_autoaudiosink());
+        gboolean audio_ok = has_gst_autoaudiosink();
+        settings_set(settings, "enable-webaudio", audio_ok);
         settings_set(settings, "enable-html5-local-storage", TRUE);
+        if (!audio_ok)
+            fprintf(stderr, "%s: audio disabled (install gst-plugins-good for Web Audio sound)\n", SOURCE);
     }
 
     s->view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", context, "user-content-manager",
