@@ -92,7 +92,7 @@ assert_eq "On Battery > Turn Off" "$(row style.background.battery.off action)" "
 assert_eq "the current choice is checked" "$(row style.background.battery.off checked)" "[[ \$($AMBIENT battery --get) == off ]]"
 assert_eq "the screensaver menu opens the selector" "$(row style.screensaver.live-scenes action)" "omarchy-ambient-select screensaver"
 assert_eq "the stock one can be chosen back" "$(row style.screensaver.live-text action)" "$AMBIENT screensaver --set text"
-assert_eq "the scenes are checked unless text or Amiga is chosen" "$(row style.screensaver.live-scenes checked)" "[[ ! \$($AMBIENT screensaver --get) =~ ^(text|amiga)\$ ]]"
+assert_eq "the scenes are checked unless text, Amiga or Game Vibes is chosen" "$(row style.screensaver.live-scenes checked)" "[[ ! \$($AMBIENT screensaver --get) =~ ^(text|amiga|vibes)\$ ]]"
 assert_eq "Preview runs the routed launcher" "$(row style.screensaver.live-preview action)" "$launcher force"
 assert_eq "so does System > Screensaver" "$(row system.screensaver action)" "$launcher force"
 
@@ -124,7 +124,10 @@ rm "$extension"
 fake_omarchy appearance
 "$AMBIENT" install >/dev/null 2>&1
 assert_eq "a missing extension is created" "$(row appearance.background.screensaver label)" "Screensaver"
-assert_eq "later releases put screensavers under Branding" "$(row appearance.branding.screensaver.live-scenes label)" "Set ASCII Scenes …"
+assert_eq "Appearance > Background has its icon" "$(row appearance.background icon)" ""
+assert_eq "Appearance > Background > Theme has its icon" "$(row appearance.background.theme icon)" "󰸌"
+assert_eq "Screensaver lives directly under Appearance (not Branding)" "$(row appearance.screensaver.live-scenes label)" "Set ASCII Scenes …"
+assert_eq "Appearance > Screensaver has its icon" "$(row appearance.screensaver icon)" "󱄄"
 "$AMBIENT" remove >/dev/null 2>&1
 
 # An Omarchy that does it all itself.

@@ -3228,11 +3228,7 @@ native_launcher() {
 menu_rows() {
   local style screensaver id dir
   if menu_has appearance.background; then style=appearance; else style=style; fi
-  if menu_has appearance.branding.screensaver; then
-    screensaver=appearance.branding.screensaver
-  else
-    screensaver=style.screensaver
-  fi
+  screensaver=$style.screensaver
 
   row() { jq -cn --arg id "$1" --arg label "$2" --arg icon "$3" --arg description "$4" --arg checked "$5" --arg action "$6" --arg when "$7" \
     '{($id): ({icon: $icon, label: $label, description: $description, when: $when, checked: $checked, action: $action} | with_entries(select(.value != "")))}' |
@@ -3242,7 +3238,7 @@ menu_rows() {
   # images, the scenes in the selector with live previews, and a random pick.
   # A row without an action is a submenu, even over a stock row that has one.
   # The selector installed beside this command, even when it is a link to it.
-  local select scenes='' amiga='' vibes=''
+  local select scenes='' amiga='' vibes='' vibes_bg=''
   for select in "$(cd "${0%/*}" 2>/dev/null && pwd)/omarchy-ambient-select" "${self%/*}/omarchy-ambient-select" \
     "$(command -v omarchy-ambient-select)" omarchy-ambient-select; do
     [[ -x $select ]] && break
@@ -3250,7 +3246,11 @@ menu_rows() {
   while read -r id; do
     dir=$(source_dir "$id")
     [[ $id == amiga ]] && { supports "$id" "$dir" background && amiga=yes; continue; }
-    [[ $id == vibes ]] && { supports "$id" "$dir" screensaver && vibes=yes; continue; }
+    if [[ $id == vibes ]]; then
+      supports "$id" "$dir" screensaver && vibes=yes
+      supports "$id" "$dir" background && vibes_bg=yes
+      continue
+    fi
     supports "$id" "$dir" background && scenes=yes
   done < <(source_ids)
   if menu_has "$style.theme"; then
@@ -3258,13 +3258,15 @@ menu_rows() {
       '{($id): {icon: "󰸌", label: "Theme", aliases: ["theme", "themes"], action: $act}}' |
       sed 's/^{\(.*\)}$/  \1,/'
   fi
-  jq -cn --arg id "$style.background" '{($id): {icon: "", label: "Background", aliases: ["background", "wallpaper"]}}' |
+  jq -cn --arg id "$style.background" '{($id): {icon: "", label: "Background", aliases: ["background", "wallpaper"]}}' |
     sed 's/^{\(.*\)}$/  \1,/'
-  row "$style.background.theme" "Theme" "" "The images of the current theme" "" "$select theme"
+  row "$style.background.theme" "Theme" "󰸌" "The images of the current theme" "" "$select theme"
   [[ -z $scenes ]] || row "$style.background.screensaver" "Screensaver" "󱄄" "Live ASCII scenes, with previews" \
     "[[ \$($select --current-category) == background ]]" "$select background"
   [[ -z $amiga ]] || row "$style.background.amiga" "Amiga Demos" "󰊗" "" \
     "[[ \$($select --current-category) == amiga ]]" "$select amiga"
+  [[ -z $vibes_bg ]] || row "$style.background.vibes" "Game Vibes" "󰮂" "Playable Game Vibes & Arcade scenes" \
+    "[[ \$($self status) == vibes ]]" "$self start vibes"
   row "$style.background.random" "Random" "󰒟" "A random image or scene" "" "$select random"
   # Only where there is a charger to unplug.
   row "$style.background.battery" "On Battery" "󰂃" "What live backgrounds do without the charger" "" "" "$self battery --available"
@@ -3275,6 +3277,8 @@ menu_rows() {
   row "$style.background.battery.off" "Turn Off" "󰂎" "Paused until the charger is back" \
     "[[ \$($self battery --get) == off ]]" "$self battery --set off"
 
+  jq -cn --arg id "$screensaver" '{($id): {icon: "󱄄", label: "Screensaver", aliases: ["screensaver"]}}' |
+    sed 's/^{\(.*\)}$/  \1,/'
   row "$screensaver.live-text" "Text Effects" "󱄄" "The stock Omarchy screensaver" \
     "[[ \$($self screensaver --get) == text ]]" "$self screensaver --set text"
   row "$screensaver.live-scenes" "Set ASCII Scenes …" "󱄄" "Pick a scene, with live previews" \

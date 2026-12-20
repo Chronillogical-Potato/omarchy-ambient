@@ -132,4 +132,7 @@ export OMARCHY_AMBIENT_SETTING_VIBES="1"
 export OMARCHY_AMBIENT_SETTING_PAGE="index.html"
 export OMARCHY_AMBIENT_SETTING_FPS="${OMARCHY_AMBIENT_SETTING_FPS:-60}"
 
-exec omarchy-ambient web --screensaver
+if [[ ${OMARCHY_AMBIENT_PLACEMENT:-screensaver} == screensaver ]]; then
+  exec omarchy-ambient web --screensaver
+fi
+exec omarchy-ambient web
