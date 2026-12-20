@@ -4110,6 +4110,42 @@ void apply_category_item(
     }
 }
 
+void test_category_item(SelectorEnv& env, const std::string& category, const std::string& item_id) {
+    if (category == "images" || category == "image") return;
+    if (category == "videos" || category == "video") {
+        exec_replace({env.ambient, "screensaver", "video", item_id});
+    }
+    if (category != "parallax" && category != "animated" &&
+        category != "web" && category != "amiga" && category != "vibes" && category != "all") {
+        throw SelectorError("unknown category: " + category);
+    }
+    auto list = choices(env, category);
+    const ChoiceItem* hit = nullptr;
+    for (const auto& i : list) {
+        if (i.id == item_id) { hit = &i; break; }
+    }
+    if (!hit || hit->kind == "image") return;
+    if (hit->kind == "video") {
+        exec_replace({env.ambient, "screensaver", "video", hit->id});
+    }
+    if (hit->choice.empty()) {
+        exec_replace({env.ambient, "screensaver", hit->source});
+    }
+    exec_replace({env.ambient, "screensaver", hit->source, hit->choice});
+}
+
+void test_configured_screensaver(const SelectorEnv& env) {
+    fs::path launcher = env.data / "omarchy/omarchy-launch-screensaver";
+    if (is_reg_file(launcher) && ::access(launcher.c_str(), X_OK) == 0) {
+        exec_replace({launcher.string(), "force"});
+    }
+    std::string sc = trim(capture_cmd({env.ambient, "screensaver", "--get"}));
+    if (sc.empty() || sc == "text") {
+        exec_replace({"omarchy-launch-screensaver", "force"});
+    }
+    exec_replace({env.ambient, "screensaver"});
+}
+
 // -----------------------------------------------------------------------------
 // Tier 2 Parallel Poster Cache & Snapshots
 // -----------------------------------------------------------------------------
@@ -4685,6 +4721,16 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
         if (args[0] == "--apply-bg") explicit_ss = false;
         else if (args[0] == "--apply-ss") explicit_ss = true;
         apply_category_item(env, args[1], args[2], tuning, explicit_ss);
+        return;
+    }
+
+    if (args.size() == 3 && args[0] == "--test-item") {
+        test_category_item(env, args[1], args[2]);
+        return;
+    }
+
+    if (args.size() == 1 && args[0] == "--test-screensaver") {
+        test_configured_screensaver(env);
         return;
     }
 

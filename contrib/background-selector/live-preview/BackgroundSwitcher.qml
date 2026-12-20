@@ -1078,6 +1078,22 @@ Item {
     }
     if (closeAfter) root.opened = false
   }
+  function testFocused() {
+    const item = root.currentItems[root.selectedIndex]
+    if (!item || !SelectorModel.canBeScreensaver(item)) return
+    resolutionApplyTimer.stop()
+    if (root.resolutionChanged) Quickshell.execDetached([root.scriptPath("bin/select"), "--tune-revert"])
+    root.resolutionChanged = false
+    root.opened = false
+    Quickshell.execDetached([root.scriptPath("bin/select"), "--test-item", item.category, item.id])
+  }
+  function testScreensaver() {
+    resolutionApplyTimer.stop()
+    if (root.resolutionChanged) Quickshell.execDetached([root.scriptPath("bin/select"), "--tune-revert"])
+    root.resolutionChanged = false
+    root.opened = false
+    Quickshell.execDetached([root.scriptPath("bin/select"), "--test-screensaver"])
+  }
   function applyCurrent() {
     const item=root.currentItems[root.selectedIndex]
     if (root.themesMode) {
@@ -1426,6 +1442,13 @@ Item {
     if (!root.backgroundsMode) return false
     if (key === Qt.Key_S) { if (!event.isAutoRepeat) root.applyAs(true, false); return true }
     if (key === Qt.Key_B) { if (!event.isAutoRepeat) root.applyAs(false, false); return true }
+    if (key === Qt.Key_T) {
+      if (!event.isAutoRepeat) {
+        if (shift) root.testScreensaver()
+        else root.testFocused()
+      }
+      return true
+    }
     if (key >= Qt.Key_1 && key <= Qt.Key_9) { root.switchCategory(key - Qt.Key_1); return true }
     if (key === Qt.Key_F) { if (!event.isAutoRepeat) root.toggleFpsCounter(); return true }
     if (key === Qt.Key_E) { if (!event.isAutoRepeat) root.toggleEnergySaver(); return true }
@@ -1454,6 +1477,8 @@ Item {
       list.push({ text: "B background", color: fg })
       const ssOk = SelectorModel.canBeScreensaver(root.selectedItem)
       list.push({ text: "S screensaver", color: ssOk ? fg : off })
+      list.push({ text: "t test", color: ssOk ? fg : off })
+      list.push({ text: "T ss test", color: fg })
     }
     list.push({ text: "tab " + (tiles ? "carousel" : "tiles"), color: fg })
     list.push({ text: root.themesMode ? "type to filter" : "/ filter", color: root.filterFocused || root.filterText ? on : fg })
