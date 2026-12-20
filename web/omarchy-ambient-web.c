@@ -2991,7 +2991,8 @@ static void on_ambient_request(WebKitURISchemeRequest *request, gpointer data) {
             webkit_uri_scheme_request_finish(request, mem, (gint64)strlen(ok), "application/json");
             g_object_unref(mem);
             g_free(relative);
-            g_idle_add(on_quit_signal, s);
+            if (!s->preview && g_strcmp0(s->placement, "screensaver") == 0)
+                g_idle_add(on_quit_signal, s);
             return;
         }
         if (strcmp(relative, "__theme") == 0) {
@@ -3603,7 +3604,8 @@ static void scene_handle_message(Scene *s, const char *text) {
     }
     if (s->vibes && jv_truthy(jv_get(message, "quit"))) {
         jv_free(message);
-        scene_quit(s, 0);
+        if (!s->preview && g_strcmp0(s->placement, "screensaver") == 0)
+            scene_quit(s, 0);
         return;
     }
     const JVal *audio = s->vibes ? jv_get(message, "audio") : NULL;

@@ -1753,7 +1753,9 @@ launch() {
   else
     run=("$dir/run")
     web_source "$id" "$dir" && run=("$self" web)
-    OMARCHY_AMBIENT_VIDEO_SOCK=$VIDEO_SOCK \
+    local video_sock=
+    [[ $placement != screensaver ]] && video_sock=$VIDEO_SOCK
+    OMARCHY_AMBIENT_VIDEO_SOCK=$video_sock \
       OMARCHY_AMBIENT_OUTPUT=${output#\*} OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
       OMARCHY_AMBIENT_SCALE=$scale OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_RUNTIME=$work OMARCHY_AMBIENT_CHOICE=$choice \
       setsid "${run[@]}" ${choice:+"$choice"} </dev/null 8>&- &
@@ -3012,7 +3014,7 @@ screensaver_choice() {
 select_screensaver() {
   local id=$1 choice=$2 dir temp
   if [[ $id == video ]]; then
-    [[ $choice != *".."* && $choice =~ ^[A-Za-z0-9/:._\ ()+-]*$ ]] || fail "$choice is not a valid choice"
+    [[ -n $choice && $choice != *".."* && $choice != *[[:cntrl:]]* && -f $choice ]] || fail "$choice is not a valid choice"
   else
     [[ $choice =~ ^[A-Za-z0-9:._-]*$ ]] || fail "$choice is not a valid choice"
   fi
@@ -3271,7 +3273,7 @@ menu_rows() {
   [[ -z $amiga ]] || row "$style.background.amiga" "Amiga Demos" "󰊗" "Classic Amiga demos" \
     "[[ \$($select --current-category) == amiga ]]" "$select backgrounds amiga"
   [[ -z $vibes_bg ]] || row "$style.background.vibes" "Game Vibes" "󰮂" "Playable Game Vibes & Arcade scenes" \
-    "[[ \$($self status) == vibes ]]" "$select backgrounds vibes"
+    "[[ \$($select --current-category) == vibes ]]" "$select backgrounds vibes"
   row "$style.background.random" "Random" "󰒟" "A random image or scene" "" "$select random"
   # Only where there is a charger to unplug.
   row "$style.background.battery" "On Battery" "󰂃" "What live backgrounds do without the charger" "" "" "$self battery --available"

@@ -289,7 +289,8 @@ uninstall() {
     id=$(sed -n 's/^[[:space:]]*source[[:space:]]*=[[:space:]]*\([A-Za-z0-9][A-Za-z0-9._-]*\).*$/\1/p' \
       "$config/omarchy/ambient/$conf" 2>/dev/null || true)
     # A link is the user's, wherever it points.
-    if [[ -n $id && ! -L $config/omarchy/ambient/$conf ]] && is_ours "$id"; then
+    if [[ -n $id && ! -L $config/omarchy/ambient/$conf ]] &&
+      { is_ours "$id" || { ! $ambient_stays && [[ -e $selector/copied-ambient && -d $HOME/.local/share/omarchy-ambient/sources/$id ]]; }; }; then
       rm -f "$config/omarchy/ambient/$conf"
     fi
   done
@@ -311,6 +312,10 @@ uninstall() {
   fi
   unbind_shortcut
   rm -rf "${config:?}/omarchy/plugins/$plugin_id" "$selector" "${cache:?}/omarchy/ambient-selector" "${cache:?}/omarchy-ttfx-layer"
+  if ! $ambient_stays; then
+    rm -rf "${cache:?}/omarchy-ambient"
+    rmdir "$data/omarchy-ambient/vibes" "$data/omarchy-ambient/video" "$data/omarchy-ambient/ttfx" "$data/omarchy-ambient/screensaver" "$data/omarchy-ambient" 2>/dev/null || true
+  fi
   rm -f "$bindir/omarchy-ambient-select" "$bindir/omarchy-ambient-background-select"
   rmdir "$config/omarchy/ambient/sources" "$config/omarchy/ambient" 2>/dev/null || true
   restore_kept
@@ -391,6 +396,7 @@ if $first; then
   keep "$config/omarchy/plugins/$plugin_id"
   keep "$cache/omarchy/ambient-selector"
   keep "$config/omarchy/ambient/screensaver.conf"
+  keep "$config/omarchy/ambient/background.conf"
   # Kept above; a link here would have the posters written into its target.
   [[ ! -L $cache/omarchy/ambient-selector ]] || rm -f "$cache/omarchy/ambient-selector"
 fi

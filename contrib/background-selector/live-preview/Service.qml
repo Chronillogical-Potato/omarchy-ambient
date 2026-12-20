@@ -150,6 +150,8 @@ Item {
   forceOpen = !!forceOpen
   selectId = String(selectId || "")
   explicitTarget = !!explicitTarget
+  testStartTimer.stop()
+  root.pendingTestCmd = null
   testReturnTimer.stop()
   if (!testProc.running) root.returnAfterTest = null
   unloadTimer.stop()
@@ -218,6 +220,8 @@ Item {
   }
   function close(): void {
    root.pendingOpen = false
+   testStartTimer.stop()
+   root.pendingTestCmd = null
    testReturnTimer.stop()
    root.returnAfterTest = null
    if (switcherLoader.item) switcherLoader.item.close(true)

@@ -85,7 +85,7 @@ if [[ -n ${OMARCHY_AMBIENT_OUTPUT:-} && $OMARCHY_AMBIENT_OUTPUT != '*' ]]; then
   args+=(--output "$OMARCHY_AMBIENT_OUTPUT")
 fi
 
-if [[ -n ${OMARCHY_AMBIENT_VIDEO_SOCK:-} ]]; then
+if [[ -n ${OMARCHY_AMBIENT_VIDEO_SOCK:-} && ${OMARCHY_AMBIENT_PLACEMENT:-background} != screensaver ]]; then
   args+=(--socket "$OMARCHY_AMBIENT_VIDEO_SOCK")
 fi
 
