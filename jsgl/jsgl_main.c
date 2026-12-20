@@ -372,9 +372,9 @@ static void init_storage_path(const char *html_path) {
     const char *home = getenv("HOME");
     char dir[PATH_MAX];
     if (xdg && xdg[0]) {
-        snprintf(dir, sizeof(dir), "%s/omarchy/ambient/storage", xdg);
+        snprintf(dir, sizeof(dir), "%s/omarchy/ambient-jsgl/storage", xdg);
     } else if (home && home[0]) {
-        snprintf(dir, sizeof(dir), "%s/.local/state/omarchy/ambient/storage", home);
+        snprintf(dir, sizeof(dir), "%s/.local/state/omarchy/ambient-jsgl/storage", home);
     } else {
         return;
     }
