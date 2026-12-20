@@ -289,9 +289,16 @@ uninstall() {
     id=$(sed -n 's/^[[:space:]]*source[[:space:]]*=[[:space:]]*\([A-Za-z0-9][A-Za-z0-9._-]*\).*$/\1/p' \
       "$config/omarchy/ambient/$conf" 2>/dev/null || true)
     # A link is the user's, wherever it points.
-    if [[ -n $id && ! -L $config/omarchy/ambient/$conf ]] &&
-      { is_ours "$id" || { ! $ambient_stays && [[ -e $selector/copied-ambient && -d $HOME/.local/share/omarchy-ambient/sources/$id ]]; }; }; then
-      rm -f "$config/omarchy/ambient/$conf"
+    if [[ -n $id && ! -L $config/omarchy/ambient/$conf ]]; then
+      if is_ours "$id"; then
+        rm -f "$config/omarchy/ambient/$conf"
+      elif ! $ambient_stays && [[ -e $selector/copied-ambient && -d $HOME/.local/share/omarchy-ambient/sources/$id ]]; then
+        if grep -qxF "$config/omarchy/ambient/$conf" "$backups/index" 2>/dev/null; then
+          rm -f "$config/omarchy/ambient/$conf"
+        else
+          save "$config/omarchy/ambient/$conf" "$conf"
+        fi
+      fi
     fi
   done
   if [[ -f $manifest ]]; then
@@ -313,7 +320,7 @@ uninstall() {
   unbind_shortcut
   rm -rf "${config:?}/omarchy/plugins/$plugin_id" "$selector" "${cache:?}/omarchy/ambient-selector" "${cache:?}/omarchy-ttfx-layer"
   if ! $ambient_stays; then
-    rm -rf "${cache:?}/omarchy-ambient"
+    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient"
     rmdir "$data/omarchy-ambient/vibes" "$data/omarchy-ambient/video" "$data/omarchy-ambient/ttfx" "$data/omarchy-ambient/screensaver" "$data/omarchy-ambient" 2>/dev/null || true
   fi
   rm -f "$bindir/omarchy-ambient-select" "$bindir/omarchy-ambient-background-select"

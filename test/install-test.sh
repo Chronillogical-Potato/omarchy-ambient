@@ -186,6 +186,18 @@ printf 'source=demo\n' >"$XDG_CONFIG_HOME/omarchy/ambient/screensaver.conf"
 assert "it uninstalls with a scene as the screensaver" bash "$install_sh" --uninstall
 assert_eq "the earlier screensaver is back" "$(cat "$XDG_CONFIG_HOME/omarchy/ambient/screensaver.conf")" "source=amiga"
 
+# Upgrade from <=0.8.1 where background.conf wasn't backed up: never lose a user's
+# bundled-engine background.conf (e.g. source=video); move it to saved instead.
+rm -rf "$sources/demo" "$data/demo" "$HOME/.local/bin/omarchy-ambient" "$XDG_DATA_HOME/omarchy-ambient-saved"
+assert "it installs cleanly before upgrade-path check" bash "$install_sh"
+mkdir -p "$HOME/.local/share/omarchy-ambient/sources/video"
+printf 'source=video\nchoice=/tmp/my-loop.mp4\n' >"$XDG_CONFIG_HOME/omarchy/ambient/background.conf"
+assert "it uninstalls with an unbacked-up video background.conf" bash "$install_sh" --uninstall
+assert "dangling video background.conf is removed from config" test ! -e "$XDG_CONFIG_HOME/omarchy/ambient/background.conf"
+assert "user's unbacked-up video background.conf is preserved in saved" \
+  grep -qx 'choice=/tmp/my-loop.mp4' "$XDG_DATA_HOME/omarchy-ambient-saved/background.conf"
+rm -rf "$XDG_DATA_HOME/omarchy-ambient-saved"
+
 # Someone who already had Ambient's menu rows ends with the same menu, not stale rows.
 rm -rf "$sources/demo" "$data/demo" "$HOME/.local/bin/omarchy-ambient"
 menu=$XDG_CONFIG_HOME/omarchy/extensions/omarchy-menu.jsonc
