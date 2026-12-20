@@ -331,6 +331,23 @@
   }
 
   if (config.vibes) {
+    // Guard AudioContext.resume() against missing GStreamer sinks (autoaudiosink):
+    // if resume() rejects once, short-circuit future calls instead of stalling FPS
+    // or spamming InvalidStateError on every key-repeat event.
+    const AudioCtx = window.AudioContext || window.webkitAudioContext
+    if (AudioCtx && AudioCtx.prototype && typeof AudioCtx.prototype.resume === 'function') {
+      const origResume = AudioCtx.prototype.resume
+      let audioDead = !config.audioAvailable
+      AudioCtx.prototype.resume = function () {
+        if (audioDead) return Promise.resolve()
+        try {
+          return Promise.resolve(origResume.call(this)).catch(() => { audioDead = true })
+        } catch (_) {
+          audioDead = true
+          return Promise.resolve()
+        }
+      }
+    }
     // Seed CSS custom properties from the desktop palette before page paint.
     const seedPalette = () => {
       const rootStyle = document.documentElement?.style

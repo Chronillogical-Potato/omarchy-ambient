@@ -2513,6 +2513,22 @@ static gboolean is_vibes_mode(void) {
     return sv && (strcmp(sv, "1") == 0 || strcmp(sv, "true") == 0 || strcmp(sv, "yes") == 0);
 }
 
+/* WebKitGTK's AudioDestinationGStreamer requires GStreamer's autoaudiosink
+ * (gst-plugins-good). Without it, every AudioContext.resume() stalls the audio
+ * thread and throws InvalidStateError on every key-repeat event. */
+static gboolean has_gst_autoaudiosink(void) {
+    static const char *const paths[] = {
+        "/usr/lib/gstreamer-1.0/libgstautodetect.so",
+        "/usr/lib64/gstreamer-1.0/libgstautodetect.so",
+        "/usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstautodetect.so",
+        "/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstautodetect.so",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(paths); i++)
+        if (access(paths[i], R_OK) == 0)
+            return TRUE;
+    return FALSE;
+}
+
 /* Strictly resolve ../three.min.js or ../../shared/three.min.js for Game Vibes
  * / Arcade games without ever opening general parent-directory traversal. */
 static char *resolve_vibes_three_js(const char *root, const char *lib) {
@@ -2616,6 +2632,7 @@ static JVal *scene_config(const Scene *s) {
     jv_set(c, "settings", jv_copy(SETTINGS));
     jv_set(c, "theme", s->vibes ? vibes_palette_object(s->theme) : jv_copy(s->theme));
     jv_set(c, "vibes", jv_bool(s->vibes));
+    jv_set(c, "audioAvailable", jv_bool(s->vibes && has_gst_autoaudiosink()));
     jv_set(c, "fps", jv_int(scene_effective_fps(s)));
     jv_set(c, "resting", jv_bool(scene_is_resting(s)));
     jv_set(c, "paused", jv_bool(scene_is_occluded(s)));
@@ -4180,7 +4197,7 @@ static void scene_start(Scene *s, int argc, char **argv) {
     for (size_t i = 0; i < G_N_ELEMENTS(off); i++)
         settings_set(settings, off[i], FALSE);
     if (s->vibes) {
-        settings_set(settings, "enable-webaudio", TRUE);
+        settings_set(settings, "enable-webaudio", has_gst_autoaudiosink());
         settings_set(settings, "enable-html5-local-storage", TRUE);
     }
 
@@ -5236,6 +5253,13 @@ int main(int argc, char **argv) {
     int skew = 0;
     gboolean preview = preview_skew(argc, argv, &skew);
     Scene *s = scene_new(preview, skew, screensaver ? "screensaver" : NULL);
+
+    if (s->vibes) {
+        /* Disable GTK3's Wayland text-input-v3 / fcitx5 IM module on the
+         * overlay surface so printable game keys (WASD, P, Q, M) deliver raw
+         * KeyboardEvent.code instead of being intercepted by IME composition. */
+        g_setenv("GTK_IM_MODULE", "gtk-im-context-none", TRUE);
+    }
 
     if (!gtk_init_check(&argc, &argv)) {
         fprintf(stderr, "%s: cannot open a display (WebKitGTK 4.1 needs Wayland or X11)\n", SOURCE);
