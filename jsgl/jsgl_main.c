@@ -1,0 +1,1071 @@
+#include "jsgl.h"
+
+#include "../svg/theme.h"
+#include "../svg/fps_hud.h"
+#include "fractional-scale-v1-client.h"
+#include "viewporter-client.h"
+#include "wlr-layer-shell-unstable-v1-client.h"
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <jsc/jsc.h>
+#include <wayland-client.h>
+#include <wayland-egl.h>
+#include <xkbcommon/xkbcommon.h>
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/timerfd.h>
+#include <time.h>
+#include <unistd.h>
+#include <dirent.h>
+
+static volatile sig_atomic_t g_quit = 0;
+static void on_sig(int sig) { (void)sig; g_quit = 1; }
+
+double jsgl_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+void jsgl_log_exception(JSContextRef ctx, JSValueRef exc, const char *where) {
+    if (!exc) return;
+    char *msg = jsgl_val_to_cstr(ctx, exc);
+    char *stack = NULL;
+    if (JSValueIsObject(ctx, exc)) {
+        JSValueRef sv = jsgl_get_prop(ctx, (JSObjectRef)exc, "stack");
+        if (sv && !JSValueIsUndefined(ctx, sv)) stack = jsgl_val_to_cstr(ctx, sv);
+    }
+    fprintf(stderr, "omarchy-ambient-jsgl [%s]: %s\n", where ? where : "js", msg);
+    if (stack && stack[0]) fprintf(stderr, "%s\n", stack);
+    free(stack);
+    free(msg);
+}
+
+/* ---- Global host state ---- */
+
+typedef struct {
+    struct wl_display *display;
+    struct wl_registry *registry;
+    struct wl_compositor *compositor;
+    struct zwlr_layer_shell_v1 *layer_shell;
+    struct wp_viewporter *viewporter;
+    struct wp_fractional_scale_manager_v1 *frac_mgr;
+    struct wl_seat *seat;
+    struct wl_pointer *pointer;
+    struct wl_keyboard *keyboard;
+    struct wl_output *target_output;
+    char target_output_name[64];
+
+    struct wl_surface *surface;
+    struct zwlr_layer_surface_v1 *layer_surface;
+    struct wp_viewport *viewport;
+    struct wp_fractional_scale_v1 *frac_scale;
+    struct wl_egl_window *egl_win;
+    struct wl_callback *frame_cb;
+
+    EGLDisplay egl_dpy;
+    EGLConfig egl_cfg;
+    EGLContext egl_ctx;
+    EGLSurface egl_surf;
+
+    struct xkb_context *xkb_ctx;
+    struct xkb_keymap *xkb_keymap;
+    struct xkb_state *xkb_state;
+
+    int logical_w, logical_h;
+    int buf_w, buf_h;
+    double scale;
+    double eff_scale;
+    bool configured;
+    bool frame_pending;
+    bool screensaver;
+    bool vibes_mode;
+    int target_fps;
+    double t0_ms;
+
+    JSGlobalContextRef js;
+    JsglGlContext *gl;
+    JSObjectRef gl_js_obj;
+    JSObjectRef gl_canvas;
+    JsglPage page;
+    OmTheme theme;
+    OmFpsHud fps_hud;
+    bool shader_trimmed;
+
+    int bench_frames;
+    char dump_frame_path[PATH_MAX];
+} Host;
+
+static Host g_host;
+
+/* ---- Telemetry helpers (/proc/self/smaps_rollup + fdinfo GEM) ---- */
+
+static void read_self_memory(double *pss_mib, double *anon_mib, double *file_mib, double *gem_mib) {
+    *pss_mib = *anon_mib = *file_mib = *gem_mib = 0.0;
+    FILE *f = fopen("/proc/self/smaps_rollup", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            long kb = 0;
+            if (sscanf(line, "Pss: %ld kB", &kb) == 1) *pss_mib = kb / 1024.0;
+            else if (sscanf(line, "Pss_Anon: %ld kB", &kb) == 1) *anon_mib = kb / 1024.0;
+            else if (sscanf(line, "Pss_File: %ld kB", &kb) == 1) *file_mib = kb / 1024.0;
+        }
+        fclose(f);
+    }
+    DIR *d = opendir("/proc/self/fdinfo");
+    if (d) {
+        struct dirent *de;
+        double total_kb = 0.0;
+        /* Deduplicate drm-client-id so multiple fds to same DRM client aren't double-counted */
+        long seen_clients[64];
+        int seen_n = 0;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char p[320];
+            snprintf(p, sizeof(p), "/proc/self/fdinfo/%s", de->d_name);
+            FILE *ff = fopen(p, "r");
+            if (!ff) continue;
+            char line[256];
+            long cid = -1;
+            double fd_kb = 0.0;
+            while (fgets(line, sizeof(line), ff)) {
+                long long v = 0;
+                char unit[16] = {0};
+                if (sscanf(line, "drm-client-id: %lld", &v) == 1) {
+                    cid = (long)v;
+                } else if (strncmp(line, "drm-resident-", 13) == 0 &&
+                           strncmp(line, "drm-resident-stolen-", 20) != 0) {
+                    const char *colon = strchr(line, ':');
+                    if (colon) {
+                        int n = sscanf(colon + 1, " %lld %15s", &v, unit);
+                        if (n >= 1 && v > 0) {
+                            if (n >= 2 && strncasecmp(unit, "MiB", 3) == 0) fd_kb += (double)v * 1024.0;
+                            else if (n >= 2 && strncasecmp(unit, "KiB", 3) == 0) fd_kb += (double)v;
+                            else if (n >= 2 && strncasecmp(unit, "GiB", 3) == 0) fd_kb += (double)v * 1024.0 * 1024.0;
+                            else fd_kb += (double)v / 1024.0;
+                        }
+                    }
+                }
+            }
+            fclose(ff);
+            if (cid >= 0 && fd_kb > 0.0) {
+                bool dup = false;
+                for (int i = 0; i < seen_n; i++) if (seen_clients[i] == cid) { dup = true; break; }
+                if (!dup) {
+                    if (seen_n < 64) seen_clients[seen_n++] = cid;
+                    total_kb += fd_kb;
+                }
+            }
+        }
+        closedir(d);
+        *gem_mib = total_kb / 1024.0;
+    }
+}
+
+static bool dump_framebuffer_png(const char *path, int w, int h) {
+    if (!path || !path[0] || w <= 0 || h <= 0) return false;
+    uint8_t *rgba = malloc((size_t)w * (size_t)h * 4);
+    if (!rgba) return false;
+    GLint prev_fbo = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glFinish();
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prev_fbo);
+
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    uint8_t *dst = cairo_image_surface_get_data(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+    for (int y = 0; y < h; y++) {
+        const uint8_t *sr = rgba + (size_t)(h - 1 - y) * (size_t)w * 4;
+        uint8_t *dr = dst + (size_t)y * (size_t)stride;
+        for (int x = 0; x < w; x++) {
+            dr[x * 4 + 0] = sr[x * 4 + 2];
+            dr[x * 4 + 1] = sr[x * 4 + 1];
+            dr[x * 4 + 2] = sr[x * 4 + 0];
+            dr[x * 4 + 3] = 255;
+        }
+    }
+    cairo_surface_mark_dirty(surf);
+    cairo_status_t st = cairo_surface_write_to_png(surf, path);
+    cairo_surface_destroy(surf);
+    free(rgba);
+    return st == CAIRO_STATUS_SUCCESS;
+}
+
+/* ---- Native callbacks exposed to JS ---- */
+
+static JSValueRef native_console_log(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
+    (void)fn; (void)th; (void)e;
+    for (size_t i = 0; i < ac; i++) {
+        char *s = jsgl_val_to_cstr(ctx, av[i]);
+        fprintf(stderr, "%s%s", i ? " " : "[jsgl] ", s);
+        free(s);
+    }
+    fprintf(stderr, "\n");
+    return JSValueMakeUndefined(ctx);
+}
+
+static JSValueRef native_perf_now(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
+    (void)fn; (void)th; (void)ac; (void)av; (void)e;
+    return JSValueMakeNumber(ctx, jsgl_now_ms() - g_host.t0_ms);
+}
+
+static JSValueRef native_get_context(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
+    (void)fn; (void)th; (void)e;
+    if (ac < 2 || !JSValueIsObject(ctx, av[0])) return JSValueMakeNull(ctx);
+    JSObjectRef canvas = (JSObjectRef)av[0];
+    char *kind = jsgl_val_to_cstr(ctx, av[1]);
+    JSValueRef ret = JSValueMakeNull(ctx);
+
+    if (strcmp(kind, "webgl2") == 0 || strcmp(kind, "webgl") == 0 || strcmp(kind, "experimental-webgl") == 0) {
+        if (!g_host.gl_js_obj && g_host.egl_ctx != EGL_NO_CONTEXT) {
+            g_host.gl_js_obj = jsgl_webgl2_create(ctx, g_host.buf_w > 0 ? g_host.buf_w : 1280,
+                                                  g_host.buf_h > 0 ? g_host.buf_h : 720, &g_host.gl);
+            JSValueProtect(ctx, g_host.gl_js_obj);
+            jsgl_set_prop(ctx, g_host.gl_js_obj, "canvas", canvas);
+            g_host.gl_canvas = canvas;
+            JSValueProtect(ctx, g_host.gl_canvas);
+        }
+        ret = g_host.gl_js_obj ? (JSValueRef)g_host.gl_js_obj : JSValueMakeNull(ctx);
+    } else if (strcmp(kind, "2d") == 0) {
+        int w = jsgl_to_i32(ctx, jsgl_get_prop(ctx, canvas, "width"));
+        int h = jsgl_to_i32(ctx, jsgl_get_prop(ctx, canvas, "height"));
+        if (w <= 0) w = 300;
+        if (h <= 0) h = 150;
+        ret = jsgl_canvas2d_create_context(ctx, canvas, w, h);
+    }
+    free(kind);
+    return ret;
+}
+
+static JSValueRef native_canvas_resize(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
+    (void)fn; (void)th; (void)e;
+    if (ac >= 3 && JSValueIsObject(ctx, av[0])) {
+        JSObjectRef canvas = (JSObjectRef)av[0];
+        JsglCanvas2D *c2d = jsgl_canvas2d_from_canvas_obj(ctx, canvas);
+        if (c2d) {
+            jsgl_canvas2d_sync_size(ctx, canvas, c2d);
+        } else if (g_host.gl_canvas && JSValueIsStrictEqual(ctx, canvas, g_host.gl_canvas)) {
+            int w = jsgl_to_i32(ctx, av[1]);
+            int h = jsgl_to_i32(ctx, av[2]);
+            if (w >= 1 && h >= 1 && w <= 4096 && h <= 4096 &&
+                (w != g_host.buf_w || h != g_host.buf_h)) {
+                g_host.buf_w = w;
+                g_host.buf_h = h;
+                if (g_host.egl_win) wl_egl_window_resize(g_host.egl_win, w, h, 0, 0);
+                if (g_host.gl) jsgl_webgl2_resize(g_host.gl, w, h);
+            }
+        }
+    }
+    return JSValueMakeUndefined(ctx);
+}
+
+static JSValueRef native_quit(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
+    (void)fn; (void)th; (void)ac; (void)av; (void)e;
+    if (g_host.screensaver) g_quit = 1;
+    return JSValueMakeUndefined(ctx);
+}
+
+/* ---- Minimal JS Browser/DOM/Event/rAF/Audio Shim ---- */
+
+static const char *JSGL_BOOTSTRAP_JS =
+"(function(G){\n"
+"  G.window = G; G.self = G; G.globalThis = G;\n"
+"  G.devicePixelRatio = 1;\n"
+"  G.innerWidth = 1280; G.innerHeight = 720;\n"
+"  G.navigator = { userAgent: 'omarchy-ambient-jsgl', language: 'en-US', hardwareConcurrency: 4, maxTouchPoints: 0 };\n"
+"  G.performance = { now: __jsgl_now, timeOrigin: Date.now() };\n"
+"  G.queueMicrotask = function(fn){ Promise.resolve().then(fn); };\n"
+"  G.AbortSignal = class AbortSignal { constructor(){ this.aborted = false; this.reason = undefined; } addEventListener(){} removeEventListener(){} };\n"
+"  G.AbortController = class AbortController { constructor(){ this.signal = new G.AbortSignal(); } abort(r){ this.signal.aborted = true; this.signal.reason = r; } };\n"
+"  G.Blob = class Blob { constructor(parts=[], opts={}){ this._parts = parts; this.type = opts.type || ''; } };\n"
+"  G.URL = class URL {\n"
+"    constructor(u, base){ this.href = String(u || ''); this.pathname = this.href; this.search = ''; this.hash = ''; this.origin = 'ambient://'; }\n"
+"    static createObjectURL(){ return 'blob:ambient://0'; }\n"
+"    static revokeObjectURL(){}\n"
+"  };\n"
+"  G.TextEncoder = class TextEncoder { encode(s=''){ const b = []; for (let i = 0; i < s.length; i++) b.push(s.charCodeAt(i) & 0xff); return new Uint8Array(b); } };\n"
+"  G.TextDecoder = class TextDecoder { decode(buf){ if (!buf) return ''; const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf.buffer || buf); let s = ''; for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]); return s; } };\n"
+"  G.matchMedia = function(q){ return { matches: false, media: String(q || ''), addEventListener(){}, removeEventListener(){}, addListener(){}, removeListener(){} }; };\n"
+"  G.ResizeObserver = class ResizeObserver { constructor(cb){ this._cb = cb; } observe(){} unobserve(){} disconnect(){} };\n"
+"  G.MutationObserver = class MutationObserver { constructor(cb){ this._cb = cb; } observe(){} disconnect(){} takeRecords(){ return []; } };\n"
+"  G.getComputedStyle = function(el){ return (el && el.style) ? el.style : makeStyle(); };\n"
+"  G.Image = class Image { constructor(){ this.width = 0; this.height = 0; this.complete = false; } };\n"
+"  G.HTMLImageElement = G.Image;\n"
+"  G.console = { log: __jsgl_log, warn: __jsgl_log, error: __jsgl_log, info: __jsgl_log, debug: function(){} };\n"
+"  G.history = { length: 2, back: function(){ __jsgl_quit(); } };\n"
+"  G.location = { href: 'ambient://index.html', hash: '', search: '', pathname: '/index.html', origin: 'ambient://' };\n"
+"  const _ls = Object.create(null);\n"
+"  G.localStorage = {\n"
+"    getItem(k){ return Object.prototype.hasOwnProperty.call(_ls, k) ? _ls[k] : null; },\n"
+"    setItem(k,v){ _ls[String(k)] = String(v); },\n"
+"    removeItem(k){ delete _ls[String(k)]; },\n"
+"    clear(){ for (const k in _ls) delete _ls[k]; }\n"
+"  };\n"
+"  G.URLSearchParams = class URLSearchParams {\n"
+"    constructor(s='') {\n"
+"      this._m = new Map();\n"
+"      s = String(s || '').replace(/^[?#]/, '');\n"
+"      for (const part of s.split('&')) {\n"
+"        if (!part) continue;\n"
+"        const eq = part.indexOf('=');\n"
+"        const k = decodeURIComponent((eq >= 0 ? part.slice(0, eq) : part).replace(/\\+/g, ' '));\n"
+"        const v = eq >= 0 ? decodeURIComponent(part.slice(eq + 1).replace(/\\+/g, ' ')) : '';\n"
+"        this._m.set(k, v);\n"
+"      }\n"
+"    }\n"
+"    get(k){ return this._m.has(k) ? this._m.get(k) : null; }\n"
+"    has(k){ return this._m.has(k); }\n"
+"  };\n"
+"  let _rafId = 1, _rafs = new Map();\n"
+"  G.requestAnimationFrame = function(cb){ const id = _rafId++; _rafs.set(id, cb); return id; };\n"
+"  G.cancelAnimationFrame = function(id){ _rafs.delete(id); };\n"
+"  G.__jsgl_tick = function(ts){\n"
+"    const batch = Array.from(_rafs.values());\n"
+"    _rafs.clear();\n"
+"    for (let i = 0; i < batch.length; i++) batch[i](ts);\n"
+"    return _rafs.size;\n"
+"  };\n"
+"  let _tId = 1, _timers = new Map();\n"
+"  G.setTimeout = function(fn, ms=0){ const id = _tId++; _timers.set(id, { fn, at: __jsgl_now() + (+ms || 0), iv: 0 }); return id; };\n"
+"  G.clearTimeout = function(id){ _timers.delete(id); };\n"
+"  G.setInterval = function(fn, ms=0){ const id = _tId++; const iv = Math.max(1, +ms || 16); _timers.set(id, { fn, at: __jsgl_now() + iv, iv }); return id; };\n"
+"  G.clearInterval = G.clearTimeout;\n"
+"  G.__jsgl_run_timers = function(now){\n"
+"    for (const [id, t] of Array.from(_timers.entries())) {\n"
+"      if (t.at <= now) {\n"
+"        if (t.iv > 0) t.at = now + t.iv; else _timers.delete(id);\n"
+"        if (typeof t.fn === 'function') t.fn();\n"
+"      }\n"
+"    }\n"
+"  };\n"
+"  function makeStyle() {\n"
+"    const m = Object.create(null);\n"
+"    return new Proxy(m, {\n"
+"      get(t, k) {\n"
+"        if (k === 'setProperty') return (n, v) => { t[n] = String(v); };\n"
+"        if (k === 'getPropertyValue') return (n) => t[n] ?? '';\n"
+"        if (k === 'removeProperty') return (n) => { delete t[n]; };\n"
+"        return t[k] ?? '';\n"
+"      },\n"
+"      set(t, k, v) { t[k] = String(v); return true; }\n"
+"    });\n"
+"  }\n"
+"  class EventTarget {\n"
+"    constructor(){ this._ev = Object.create(null); }\n"
+"    addEventListener(type, fn, opts){\n"
+"      if (!fn) return;\n"
+"      const cap = typeof opts === 'boolean' ? opts : !!(opts && opts.capture);\n"
+"      (this._ev[type] || (this._ev[type] = [])).push({ fn, cap });\n"
+"    }\n"
+"    removeEventListener(type, fn){\n"
+"      const list = this._ev[type]; if (!list) return;\n"
+"      this._ev[type] = list.filter(x => x.fn !== fn);\n"
+"    }\n"
+"    dispatchEvent(ev){\n"
+"      if (!ev || !ev.type) return true;\n"
+"      ev.target = ev.target || this; ev.currentTarget = this;\n"
+"      ev.preventDefault = ev.preventDefault || function(){ ev.defaultPrevented = true; };\n"
+"      ev.stopPropagation = ev.stopPropagation || function(){ ev._stopped = true; };\n"
+"      ev.stopImmediatePropagation = ev.stopImmediatePropagation || function(){ ev._stopped = true; ev._imm = true; };\n"
+"      const list = (this._ev[ev.type] || []).slice();\n"
+"      for (const h of list) { h.fn.call(this, ev); if (ev._imm) break; }\n"
+"      return !ev.defaultPrevented;\n"
+"    }\n"
+"  }\n"
+"  const _winTarget = new EventTarget();\n"
+"  G.addEventListener = _winTarget.addEventListener.bind(_winTarget);\n"
+"  G.removeEventListener = _winTarget.removeEventListener.bind(_winTarget);\n"
+"  G.dispatchEvent = _winTarget.dispatchEvent.bind(_winTarget);\n"
+"  G.Event = class Event { constructor(t, o={}){ this.type = t; Object.assign(this, o); } };\n"
+"  class Element extends EventTarget {\n"
+"    constructor(tag){\n"
+"      super();\n"
+"      this.tagName = String(tag || 'DIV').toUpperCase();\n"
+"      this.nodeName = this.tagName;\n"
+"      this.id = ''; this.className = ''; this.textContent = ''; this.hidden = false; this.disabled = false;\n"
+"      this.children = []; this.parentElement = null; this.parentNode = null;\n"
+"      this.style = makeStyle(); this.dataset = Object.create(null); this._attrs = Object.create(null);\n"
+"      this._w = 300; this._h = 150;\n"
+"      const self = this;\n"
+"      this.classList = {\n"
+"        _set(){ return new Set(self.className.split(/\\s+/).filter(Boolean)); },\n"
+"        _save(s){ self.className = Array.from(s).join(' '); },\n"
+"        add(...cs){ const s = this._set(); cs.forEach(c => s.add(c)); this._save(s); },\n"
+"        remove(...cs){ const s = this._set(); cs.forEach(c => s.delete(c)); this._save(s); },\n"
+"        toggle(c, f){ const s = this._set(); const has = s.has(c); const on = f !== undefined ? !!f : !has; if (on) s.add(c); else s.delete(c); this._save(s); return on; },\n"
+"        contains(c){ return this._set().has(c); }\n"
+"      };\n"
+"    }\n"
+"    get width(){ return this._w; }\n"
+"    set width(v){ this._w = v | 0; if (this.tagName === 'CANVAS') __jsgl_canvas_resize(this, this._w, this._h); }\n"
+"    get height(){ return this._h; }\n"
+"    set height(v){ this._h = v | 0; if (this.tagName === 'CANVAS') __jsgl_canvas_resize(this, this._w, this._h); }\n"
+"    get clientWidth(){ return this.tagName === 'CANVAS' ? G.innerWidth : this._w; }\n"
+"    get clientHeight(){ return this.tagName === 'CANVAS' ? G.innerHeight : this._h; }\n"
+"    getBoundingClientRect(){\n"
+"      const w = this.tagName === 'CANVAS' ? G.innerWidth : this._w;\n"
+"      const h = this.tagName === 'CANVAS' ? G.innerHeight : this._h;\n"
+"      return { left: 0, top: 0, x: 0, y: 0, width: w, height: h, right: w, bottom: h };\n"
+"    }\n"
+"    setAttribute(k, v){\n"
+"      v = String(v); this._attrs[k] = v;\n"
+"      if (k === 'id') this.id = v;\n"
+"      else if (k === 'class') this.className = v;\n"
+"      else if (k === 'hidden') this.hidden = true;\n"
+"      else if (k.startsWith('data-')) this.dataset[k.slice(5).replace(/-([a-z])/g, (_,c)=>c.toUpperCase())] = v;\n"
+"    }\n"
+"    getAttribute(k){ return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }\n"
+"    removeAttribute(k){ delete this._attrs[k]; if (k === 'hidden') this.hidden = false; }\n"
+"    appendChild(el){ if (el && typeof el === 'object') { el.parentElement = this; el.parentNode = this; this.children.push(el); } return el; }\n"
+"    append(...els){ for (const el of els) this.appendChild(el); }\n"
+"    prepend(...els){ for (let i = els.length - 1; i >= 0; i--) { const el = els[i]; if (el && typeof el === 'object') { el.parentElement = this; el.parentNode = this; this.children.unshift(el); } } }\n"
+"    remove(){ if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter(c => c !== this); this.parentElement = null; } }\n"
+"    insertAdjacentHTML(){}\n"
+"    setPointerCapture(){}\n"
+"    releasePointerCapture(){}\n"
+"    getContext(kind, attrs){ return __jsgl_get_context(this, kind, attrs); }\n"
+"    toDataURL(){ return 'data:image/png;base64,'; }\n"
+"    _match(sel){\n"
+"      sel = sel.trim(); if (!sel) return false;\n"
+"      if (sel.startsWith('#')) return this.id === sel.slice(1);\n"
+"      if (sel.startsWith('.')) return this.classList.contains(sel.slice(1));\n"
+"      return this.tagName === sel.toUpperCase();\n"
+"    }\n"
+"    querySelectorAll(sel){\n"
+"      const parts = String(sel || '').split(',').map(s => s.trim()).filter(Boolean);\n"
+"      const out = [];\n"
+"      const walk = (n) => {\n"
+"        for (const c of n.children) {\n"
+"          for (const p of parts) {\n"
+"            const segs = p.split(/\\s+/);\n"
+"            if (c._match(segs[segs.length - 1])) { out.push(c); break; }\n"
+"          }\n"
+"          walk(c);\n"
+"        }\n"
+"      };\n"
+"      walk(this); return out;\n"
+"    }\n"
+"    querySelector(sel){ return this.querySelectorAll(sel)[0] || null; }\n"
+"    closest(sel){ let n = this; while (n) { if (n._match && n._match(sel)) return n; n = n.parentElement; } return null; }\n"
+"  }\n"
+"  G.HTMLElement = Element; G.HTMLCanvasElement = Element;\n"
+"  const docEl = new Element('html');\n"
+"  const head = new Element('head');\n"
+"  const body = new Element('body');\n"
+"  docEl.appendChild(head); docEl.appendChild(body);\n"
+"  const doc = new EventTarget();\n"
+"  doc.documentElement = docEl; doc.head = head; doc.body = body; doc.hidden = false; doc.visibilityState = 'visible';\n"
+"  doc.createElement = (tag) => new Element(tag);\n"
+"  doc.createElementNS = (ns, tag) => new Element(tag);\n"
+"  doc.getElementById = (id) => {\n"
+"    const find = (n) => { if (n.id === id) return n; for (const c of n.children) { const r = find(c); if (r) return r; } return null; };\n"
+"    return find(docEl);\n"
+"  };\n"
+"  doc.querySelector = (s) => docEl.querySelector(s);\n"
+"  doc.querySelectorAll = (s) => docEl.querySelectorAll(s);\n"
+"  G.document = doc;\n"
+"  /* Phase 0 silent AudioContext stub so Game Vibes audio calls never throw */\n"
+"  class _Param { constructor(v=0){ this.value=v; } setValueAtTime(){} linearRampToValueAtTime(){} exponentialRampToValueAtTime(){} }\n"
+"  class _Node { connect(){ return this; } disconnect(){} start(){} stop(){} }\n"
+"  G.AudioContext = class AudioContext {\n"
+"    constructor(){ this.state='running'; this.currentTime=0; this.sampleRate=48000; this.destination=new _Node(); }\n"
+"    resume(){ return Promise.resolve(); }\n"
+"    createGain(){ const n = new _Node(); n.gain = new _Param(1); return n; }\n"
+"    createOscillator(){ const n = new _Node(); n.type='sine'; n.frequency = new _Param(440); return n; }\n"
+"    createBiquadFilter(){ const n = new _Node(); n.type='lowpass'; n.frequency = new _Param(1000); n.Q = new _Param(1); return n; }\n"
+"    createBuffer(ch, len, sr){ const arr = new Float32Array(len|0); return { length: len|0, sampleRate: sr||48000, getChannelData(){ return arr; } }; }\n"
+"    createBufferSource(){ const n = new _Node(); n.buffer=null; return n; }\n"
+"  };\n"
+"  G.webkitAudioContext = G.AudioContext;\n"
+"  /* window.ambient theme bridge */\n"
+"  const _ambListeners = Object.create(null);\n"
+"  G.ambient = {\n"
+"    theme: {},\n"
+"    on(ev, fn){ (_ambListeners[ev] || (_ambListeners[ev] = [])).push(fn); },\n"
+"    _emit(ev, data){ for (const fn of (_ambListeners[ev] || [])) fn(data); }\n"
+"  };\n"
+"})(globalThis);\n";
+
+static void apply_theme_to_js(JSContextRef ctx, const OmTheme *theme) {
+    JSObjectRef global = JSContextGetGlobalObject(ctx);
+    JSValueRef amb_v = jsgl_get_prop(ctx, global, "ambient");
+    if (!amb_v || !JSValueIsObject(ctx, amb_v)) return;
+    JSObjectRef t_obj = JSObjectMake(ctx, NULL, NULL);
+    for (int i = 0; i < theme->token_count; i++) {
+        jsgl_set_prop(ctx, t_obj, theme->tokens[i].name, jsgl_str(ctx, theme->tokens[i].hex));
+    }
+    jsgl_set_prop(ctx, t_obj, "mode", jsgl_str(ctx, theme->is_light ? "light" : "dark"));
+    jsgl_set_prop(ctx, (JSObjectRef)amb_v, "theme", t_obj);
+
+    /* Also populate location.hash `#palette=...` for Game Vibes scenes */
+    JSStringRef json = JSValueCreateJSONString(ctx, t_obj, 0, NULL);
+    if (json) {
+        size_t sz = JSStringGetMaximumUTF8CStringSize(json);
+        char *jbuf = malloc(sz ? sz : 1);
+        JSStringGetUTF8CString(json, jbuf, sz);
+        JSStringRelease(json);
+        /* Build #palette=<url-encoded JSON> via JS encodeURIComponent */
+        jsgl_set_prop(ctx, global, "__jsgl_pal_json", jsgl_str(ctx, jbuf));
+        free(jbuf);
+        JSStringRef sc = JSStringCreateWithUTF8CString(
+            "location.hash = '#palette=' + encodeURIComponent(__jsgl_pal_json); delete globalThis.__jsgl_pal_json;");
+        JSEvaluateScript(ctx, sc, NULL, NULL, 1, NULL);
+        JSStringRelease(sc);
+    }
+}
+
+static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, double scale) {
+    setenv("GIO_USE_VFS", "local", 1);
+
+    /* Configure JSC JIT tier BEFORE creating the VM/context */
+    JsglJitMode eff = jit_mode;
+    if (eff == JSGL_JIT_AUTO) {
+        long mem_kb = 0;
+        FILE *mf = fopen("/proc/meminfo", "r");
+        if (mf) {
+            char line[128];
+            while (fgets(line, sizeof(line), mf)) {
+                if (sscanf(line, "MemTotal: %ld kB", &mem_kb) == 1) break;
+            }
+            fclose(mf);
+        }
+        if (mem_kb > 0 && mem_kb <= 4500000L) eff = JSGL_JIT_OFF;
+        else if (!g_host.screensaver && mem_kb > 0 && mem_kb <= 9000000L) eff = JSGL_JIT_BASELINE;
+        else eff = g_host.screensaver ? JSGL_JIT_DFG : JSGL_JIT_OFF;
+    }
+
+    if (eff == JSGL_JIT_OFF) {
+        jsc_options_set_boolean("useJIT", FALSE);
+    } else if (eff == JSGL_JIT_BASELINE) {
+        jsc_options_set_boolean("useDFGJIT", FALSE);
+        jsc_options_set_boolean("useFTLJIT", FALSE);
+        jsc_options_set_boolean("useConcurrentJIT", FALSE);
+        jsc_options_set_uint("jitMemoryReservationSize", 2 * 1024 * 1024);
+    } else if (eff == JSGL_JIT_DFG) {
+        jsc_options_set_boolean("useFTLJIT", FALSE);
+        jsc_options_set_boolean("useConcurrentJIT", FALSE);
+        jsc_options_set_uint("jitMemoryReservationSize", 4 * 1024 * 1024);
+    }
+
+    g_host.js = JSGlobalContextCreate(NULL);
+    if (!g_host.js) return false;
+
+    JSObjectRef global = JSContextGetGlobalObject(g_host.js);
+    jsgl_set_fn(g_host.js, global, "__jsgl_log", native_console_log);
+    jsgl_set_fn(g_host.js, global, "__jsgl_now", native_perf_now);
+    jsgl_set_fn(g_host.js, global, "__jsgl_get_context", native_get_context);
+    jsgl_set_fn(g_host.js, global, "__jsgl_canvas_resize", native_canvas_resize);
+    jsgl_set_fn(g_host.js, global, "__jsgl_quit", native_quit);
+    jsgl_canvas2d_init_globals(g_host.js);
+
+    JSStringRef boot = JSStringCreateWithUTF8CString(JSGL_BOOTSTRAP_JS);
+    JSValueRef exc = NULL;
+    JSEvaluateScript(g_host.js, boot, NULL, NULL, 1, &exc);
+    JSStringRelease(boot);
+    if (exc) {
+        jsgl_log_exception(g_host.js, exc, "bootstrap");
+        return false;
+    }
+    jsgl_set_num(g_host.js, global, "innerWidth", (double)logical_w);
+    jsgl_set_num(g_host.js, global, "innerHeight", (double)logical_h);
+    jsgl_set_num(g_host.js, global, "devicePixelRatio", scale);
+    return true;
+}
+
+/* ---- Wayland + EGL setup ---- */
+
+static void update_surface_size(void) {
+    if (g_host.logical_w <= 0 || g_host.logical_h <= 0) return;
+    int bw = (int)lround((double)g_host.logical_w * g_host.scale);
+    int bh = (int)lround((double)g_host.logical_h * g_host.scale);
+    if (bw < 1) bw = 1;
+    if (bh < 1) bh = 1;
+    /* Cap buffer pixels near 1080p in wallpaper mode on 4K displays for low RAM/GPU */
+    double eff_scale = g_host.scale;
+    if (!g_host.screensaver && (int64_t)bw * bh > 2048LL * 1280LL) {
+        double ratio = sqrt((double)(1920LL * 1080LL) / (double)((int64_t)bw * bh));
+        bw = (int)lround(bw * ratio);
+        bh = (int)lround(bh * ratio);
+        eff_scale = (double)bw / (double)g_host.logical_w;
+    }
+    g_host.buf_w = bw;
+    g_host.buf_h = bh;
+    g_host.eff_scale = eff_scale;
+    if (g_host.viewport) {
+        wp_viewport_set_destination(g_host.viewport, g_host.logical_w, g_host.logical_h);
+    }
+    if (g_host.egl_win) {
+        wl_egl_window_resize(g_host.egl_win, bw, bh, 0, 0);
+    }
+    if (g_host.gl) {
+        jsgl_webgl2_resize(g_host.gl, bw, bh);
+    }
+    if (g_host.js) {
+        JSObjectRef global = JSContextGetGlobalObject(g_host.js);
+        jsgl_set_num(g_host.js, global, "innerWidth", g_host.logical_w);
+        jsgl_set_num(g_host.js, global, "innerHeight", g_host.logical_h);
+        jsgl_set_num(g_host.js, global, "devicePixelRatio", eff_scale);
+        JSStringRef s = JSStringCreateWithUTF8CString("dispatchEvent(new Event('resize'));");
+        JSEvaluateScript(g_host.js, s, NULL, NULL, 1, NULL);
+        JSStringRelease(s);
+    }
+}
+
+static void on_layer_configure(void *data, struct zwlr_layer_surface_v1 *surf, uint32_t serial, uint32_t w, uint32_t h) {
+    (void)data;
+    zwlr_layer_surface_v1_ack_configure(surf, serial);
+    if (w > 0 && h > 0) {
+        g_host.logical_w = (int)w;
+        g_host.logical_h = (int)h;
+    }
+    g_host.configured = true;
+    update_surface_size();
+}
+static void on_layer_closed(void *data, struct zwlr_layer_surface_v1 *surf) {
+    (void)data; (void)surf;
+    g_quit = 1;
+}
+static const struct zwlr_layer_surface_v1_listener g_layer_listener = {
+    .configure = on_layer_configure,
+    .closed = on_layer_closed,
+};
+
+static void on_frac_scale(void *data, struct wp_fractional_scale_v1 *fs, uint32_t scale120) {
+    (void)data; (void)fs;
+    if (scale120 > 0) {
+        g_host.scale = (double)scale120 / 120.0;
+        if (g_host.configured) update_surface_size();
+    }
+}
+static const struct wp_fractional_scale_v1_listener g_frac_listener = {
+    .preferred_scale = on_frac_scale,
+};
+
+static void on_ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)p; (void)ser; (void)s; (void)x; (void)y;
+}
+static void on_ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *s) {
+    (void)d; (void)p; (void)ser; (void)s;
+}
+static void on_ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t sx, wl_fixed_t sy) {
+    (void)d; (void)p; (void)t;
+    if (!g_host.js) return;
+    double x = wl_fixed_to_double(sx), y = wl_fixed_to_double(sy);
+    char code[160];
+    snprintf(code, sizeof(code),
+             "dispatchEvent(new Event('pointermove',{clientX:%.2f,clientY:%.2f,buttons:0}));", x, y);
+    JSStringRef s = JSStringCreateWithUTF8CString(code);
+    JSEvaluateScript(g_host.js, s, NULL, NULL, 1, NULL);
+    JSStringRelease(s);
+}
+static void on_ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t btn, uint32_t state) {
+    (void)d; (void)p; (void)ser; (void)t; (void)btn;
+    if (!g_host.js) return;
+    const char *ev = (state == WL_POINTER_BUTTON_STATE_PRESSED) ? "pointerdown" : "pointerup";
+    char code[128];
+    snprintf(code, sizeof(code), "dispatchEvent(new Event('%s',{button:0}));", ev);
+    JSStringRef s = JSStringCreateWithUTF8CString(code);
+    JSEvaluateScript(g_host.js, s, NULL, NULL, 1, NULL);
+    JSStringRelease(s);
+}
+static void on_ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) { (void)d; (void)p; (void)t; (void)a; (void)v; }
+static void on_ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void on_ptr_axis_src(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
+static void on_ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d; (void)p; (void)t; (void)a; }
+static void on_ptr_axis_disc(void *d, struct wl_pointer *p, uint32_t a, int32_t dsc) { (void)d; (void)p; (void)a; (void)dsc; }
+static const struct wl_pointer_listener g_ptr_listener = {
+    .enter = on_ptr_enter, .leave = on_ptr_leave, .motion = on_ptr_motion,
+    .button = on_ptr_button, .axis = on_ptr_axis, .frame = on_ptr_frame,
+    .axis_source = on_ptr_axis_src, .axis_stop = on_ptr_axis_stop, .axis_discrete = on_ptr_axis_disc,
+};
+
+static void on_kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, uint32_t sz) {
+    (void)d; (void)k;
+    if (fmt != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) { close(fd); return; }
+    char *map = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return;
+    if (g_host.xkb_state) xkb_state_unref(g_host.xkb_state);
+    if (g_host.xkb_keymap) xkb_keymap_unref(g_host.xkb_keymap);
+    g_host.xkb_keymap = xkb_keymap_new_from_string(g_host.xkb_ctx, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    munmap(map, sz);
+    if (g_host.xkb_keymap) g_host.xkb_state = xkb_state_new(g_host.xkb_keymap);
+}
+static void on_kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) { (void)d; (void)k; (void)s; (void)sf; (void)keys; }
+static void on_kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) { (void)d; (void)k; (void)s; (void)sf; }
+static void on_kb_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, uint32_t key, uint32_t state) {
+    (void)d; (void)k; (void)ser; (void)t;
+    if (!g_host.js || !g_host.xkb_state) return;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(g_host.xkb_state, key + 8);
+    if (g_host.screensaver && state == WL_KEYBOARD_KEY_STATE_PRESSED && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
+        g_quit = 1;
+        return;
+    }
+    char key_str[32] = {0};
+    xkb_state_key_get_utf8(g_host.xkb_state, key + 8, key_str, sizeof(key_str));
+    const char *code_str = "";
+    switch (sym) {
+        case XKB_KEY_space: code_str = "Space"; snprintf(key_str, sizeof(key_str), " "); break;
+        case XKB_KEY_Escape: code_str = "Escape"; snprintf(key_str, sizeof(key_str), "Escape"); break;
+        case XKB_KEY_Return: code_str = "Enter"; snprintf(key_str, sizeof(key_str), "Enter"); break;
+        case XKB_KEY_Left: code_str = "ArrowLeft"; snprintf(key_str, sizeof(key_str), "ArrowLeft"); break;
+        case XKB_KEY_Right: code_str = "ArrowRight"; snprintf(key_str, sizeof(key_str), "ArrowRight"); break;
+        case XKB_KEY_Up: code_str = "ArrowUp"; snprintf(key_str, sizeof(key_str), "ArrowUp"); break;
+        case XKB_KEY_Down: code_str = "ArrowDown"; snprintf(key_str, sizeof(key_str), "ArrowDown"); break;
+        default:
+            if (sym >= 'a' && sym <= 'z') {
+                static char kc[16];
+                snprintf(kc, sizeof(kc), "Key%c", (char)(sym - 32));
+                code_str = kc;
+            }
+            break;
+    }
+    const char *ev = (state == WL_KEYBOARD_KEY_STATE_PRESSED) ? "keydown" : "keyup";
+    char js_ev[256];
+    snprintf(js_ev, sizeof(js_ev), "dispatchEvent(new Event('%s',{code:'%s',key:'%s',repeat:false}));",
+             ev, code_str, key_str[0] == '\'' ? "" : key_str);
+    JSStringRef s = JSStringCreateWithUTF8CString(js_ev);
+    JSEvaluateScript(g_host.js, s, NULL, NULL, 1, NULL);
+    JSStringRelease(s);
+}
+static void on_kb_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
+    (void)d; (void)k; (void)ser;
+    if (g_host.xkb_state) xkb_state_update_mask(g_host.xkb_state, dep, lat, lock, 0, 0, grp);
+}
+static void on_kb_repeat(void *d, struct wl_keyboard *k, int32_t r, int32_t del) { (void)d; (void)k; (void)r; (void)del; }
+static const struct wl_keyboard_listener g_kb_listener = {
+    .keymap = on_kb_keymap, .enter = on_kb_enter, .leave = on_kb_leave,
+    .key = on_kb_key, .modifiers = on_kb_mods, .repeat_info = on_kb_repeat,
+};
+
+static void on_seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
+    (void)d;
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !g_host.pointer) {
+        g_host.pointer = wl_seat_get_pointer(seat);
+        wl_pointer_add_listener(g_host.pointer, &g_ptr_listener, NULL);
+    }
+    if (g_host.screensaver && (caps & WL_SEAT_CAPABILITY_KEYBOARD) && !g_host.keyboard) {
+        g_host.keyboard = wl_seat_get_keyboard(seat);
+        wl_keyboard_add_listener(g_host.keyboard, &g_kb_listener, NULL);
+    }
+}
+static void on_seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
+static const struct wl_seat_listener g_seat_listener = { .capabilities = on_seat_caps, .name = on_seat_name };
+
+static void on_reg_global(void *d, struct wl_registry *reg, uint32_t id, const char *iface, uint32_t ver) {
+    (void)d;
+    if (strcmp(iface, wl_compositor_interface.name) == 0) {
+        g_host.compositor = wl_registry_bind(reg, id, &wl_compositor_interface, ver < 4 ? ver : 4);
+    } else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+        g_host.layer_shell = wl_registry_bind(reg, id, &zwlr_layer_shell_v1_interface, ver < 4 ? ver : 4);
+    } else if (strcmp(iface, wp_viewporter_interface.name) == 0) {
+        g_host.viewporter = wl_registry_bind(reg, id, &wp_viewporter_interface, 1);
+    } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0) {
+        g_host.frac_mgr = wl_registry_bind(reg, id, &wp_fractional_scale_manager_v1_interface, 1);
+    } else if (strcmp(iface, wl_seat_interface.name) == 0 && !g_host.seat) {
+        g_host.seat = wl_registry_bind(reg, id, &wl_seat_interface, ver < 5 ? ver : 5);
+        wl_seat_add_listener(g_host.seat, &g_seat_listener, NULL);
+    }
+}
+static void on_reg_remove(void *d, struct wl_registry *r, uint32_t id) { (void)d; (void)r; (void)id; }
+static const struct wl_registry_listener g_reg_listener = { .global = on_reg_global, .global_remove = on_reg_remove };
+
+static bool init_wayland_and_egl(void) {
+    g_host.scale = 1.0;
+    g_host.logical_w = 1280;
+    g_host.logical_h = 720;
+    g_host.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+
+    g_host.display = wl_display_connect(NULL);
+    if (!g_host.display) { fprintf(stderr, "jsgl: no Wayland display\n"); return false; }
+    g_host.registry = wl_display_get_registry(g_host.display);
+    wl_registry_add_listener(g_host.registry, &g_reg_listener, NULL);
+    wl_display_roundtrip(g_host.display);
+    wl_display_roundtrip(g_host.display);
+
+    if (!g_host.compositor || !g_host.layer_shell) {
+        fprintf(stderr, "jsgl: missing wl_compositor or zwlr_layer_shell_v1\n");
+        return false;
+    }
+
+    g_host.surface = wl_compositor_create_surface(g_host.compositor);
+    uint32_t layer = g_host.screensaver ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+    g_host.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+        g_host.layer_shell, g_host.surface, NULL, layer,
+        g_host.screensaver ? "omarchy-ambient-screensaver" : "omarchy-ambient-jsgl");
+    zwlr_layer_surface_v1_set_anchor(g_host.layer_surface,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_exclusive_zone(g_host.layer_surface, -1);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(g_host.layer_surface,
+        g_host.screensaver ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    zwlr_layer_surface_v1_add_listener(g_host.layer_surface, &g_layer_listener, NULL);
+
+    if (g_host.viewporter) g_host.viewport = wp_viewporter_get_viewport(g_host.viewporter, g_host.surface);
+    if (g_host.frac_mgr) {
+        g_host.frac_scale = wp_fractional_scale_manager_v1_get_fractional_scale(g_host.frac_mgr, g_host.surface);
+        wp_fractional_scale_v1_add_listener(g_host.frac_scale, &g_frac_listener, NULL);
+    }
+
+    wl_surface_commit(g_host.surface);
+    while (!g_host.configured && wl_display_dispatch(g_host.display) >= 0) {}
+
+    g_host.egl_dpy = eglGetDisplay((EGLNativeDisplayType)g_host.display);
+    if (g_host.egl_dpy == EGL_NO_DISPLAY || !eglInitialize(g_host.egl_dpy, NULL, NULL)) {
+        fprintf(stderr, "jsgl: eglInitialize failed\n");
+        return false;
+    }
+    eglBindAPI(EGL_OPENGL_ES_API);
+    EGLint cfg_attrs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
+        EGL_NONE
+    };
+    EGLint n = 0;
+    if (!eglChooseConfig(g_host.egl_dpy, cfg_attrs, &g_host.egl_cfg, 1, &n) || n < 1) {
+        fprintf(stderr, "jsgl: eglChooseConfig failed\n");
+        return false;
+    }
+    EGLint ctx_attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+    g_host.egl_ctx = eglCreateContext(g_host.egl_dpy, g_host.egl_cfg, EGL_NO_CONTEXT, ctx_attrs);
+    if (g_host.egl_ctx == EGL_NO_CONTEXT) {
+        fprintf(stderr, "jsgl: eglCreateContext GLES3 failed\n");
+        return false;
+    }
+    g_host.egl_win = wl_egl_window_create(g_host.surface, g_host.buf_w, g_host.buf_h);
+    g_host.egl_surf = eglCreateWindowSurface(g_host.egl_dpy, g_host.egl_cfg, (EGLNativeWindowType)g_host.egl_win, NULL);
+    if (!eglMakeCurrent(g_host.egl_dpy, g_host.egl_surf, g_host.egl_surf, g_host.egl_ctx)) {
+        fprintf(stderr, "jsgl: eglMakeCurrent failed\n");
+        return false;
+    }
+    eglSwapInterval(g_host.egl_dpy, 0);
+    return true;
+}
+
+/* ---- Pure CPU self-test (safe on NODE, zero GPU/Wayland) ---- */
+
+static int run_self_test(void) {
+    printf("jsgl --self-test:\n");
+    if (!jsgl_webgl2_self_test()) { fprintf(stderr, "FAIL webgl2_self_test\n"); return 1; }
+    printf("ok   webgl2 BGRA->RGBA premultiply + UNPACK_FLIP_Y\n");
+
+    if (!init_js_vm(JSGL_JIT_OFF, 1280, 720, 1.0)) { fprintf(stderr, "FAIL init_js_vm\n"); return 1; }
+    printf("ok   JSC VM init (LLInt useJIT=0)\n");
+
+    if (!jsgl_canvas2d_self_test(g_host.js)) { fprintf(stderr, "FAIL canvas2d_self_test\n"); return 1; }
+    printf("ok   canvas2d Cairo gradient + Path2D + Pango measureText\n");
+
+    if (!jsgl_esm_self_test(g_host.js)) { fprintf(stderr, "FAIL esm_self_test\n"); return 1; }
+    printf("ok   ESM static linker (including real three.module.js + three.core.js)\n");
+
+    double pss = 0, anon = 0, fl = 0, gem = 0;
+    read_self_memory(&pss, &anon, &fl, &gem);
+    printf("ok   CPU self-test memory: PSS=%.1f MiB (anon=%.1f, file=%.1f)\n", pss, anon, fl);
+    JSGlobalContextRelease(g_host.js);
+    printf("jsgl self-test: PASS\n");
+    return 0;
+}
+
+static char *find_ambient_web_dir(const char *argv0) {
+    const char *env = getenv("OMARCHY_AMBIENT_WEB_LIB");
+    if (env && access(env, R_OK) == 0) return strdup(env);
+    struct stat st;
+    if (stat("web/lib/three/three.module.js", &st) == 0) return realpath("web", NULL);
+    const char *home = getenv("HOME");
+    if (home) {
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%s/.local/lib/omarchy-ambient/web", home);
+        if (stat(p, &st) == 0) return realpath(p, NULL);
+    }
+    (void)argv0;
+    if (stat("/usr/lib/omarchy-ambient/web", &st) == 0) return realpath("/usr/lib/omarchy-ambient/web", NULL);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    memset(&g_host, 0, sizeof(g_host));
+    g_host.t0_ms = jsgl_now_ms();
+    g_host.target_fps = 60;
+    JsglJitMode jit_mode = JSGL_JIT_AUTO;
+    const char *html_path = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--self-test") == 0) return run_self_test();
+        else if (strcmp(argv[i], "--screensaver") == 0) g_host.screensaver = true;
+        else if (strcmp(argv[i], "--vibes") == 0) g_host.vibes_mode = true;
+        else if (strcmp(argv[i], "--jit=off") == 0) jit_mode = JSGL_JIT_OFF;
+        else if (strcmp(argv[i], "--jit=baseline") == 0) jit_mode = JSGL_JIT_BASELINE;
+        else if (strcmp(argv[i], "--jit=dfg") == 0) jit_mode = JSGL_JIT_DFG;
+        else if (strcmp(argv[i], "--jit=auto") == 0) jit_mode = JSGL_JIT_AUTO;
+        else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) g_host.target_fps = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--bench-frames") == 0 && i + 1 < argc) g_host.bench_frames = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--dump-frame") == 0 && i + 1 < argc) snprintf(g_host.dump_frame_path, sizeof(g_host.dump_frame_path), "%s", argv[++i]);
+        else if (argv[i][0] != '-') html_path = argv[i];
+    }
+
+    if (!html_path) {
+        fprintf(stderr, "usage: omarchy-ambient-jsgl [--self-test] [--screensaver] [--jit=off|baseline|dfg|auto] [--fps N] [--bench-frames N] [--dump-frame out.png] <index.html>\n");
+        return 2;
+    }
+
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+
+    if (!init_wayland_and_egl()) return 1;
+    if (!init_js_vm(jit_mode, g_host.logical_w, g_host.logical_h,
+                    g_host.eff_scale > 0.0 ? g_host.eff_scale : g_host.scale)) return 1;
+
+    om_theme_load(&g_host.theme);
+    apply_theme_to_js(g_host.js, &g_host.theme);
+
+    char *web_dir = find_ambient_web_dir(argv[0]);
+    char err[512] = {0};
+    double t_load0 = jsgl_now_ms();
+    if (!jsgl_page_load_and_run(g_host.js, &g_host.page, html_path, web_dir, err, sizeof(err))) {
+        fprintf(stderr, "omarchy-ambient-jsgl: load failed: %s\n", err);
+        free(web_dir);
+        return 75;
+    }
+    free(web_dir);
+    double t_load_ms = jsgl_now_ms() - t_load0;
+
+    /* Fire DOMContentLoaded + load */
+    JSStringRef ev_code = JSStringCreateWithUTF8CString(
+        "document.dispatchEvent(new Event('DOMContentLoaded')); dispatchEvent(new Event('load'));");
+    JSValueRef exc = NULL;
+    JSEvaluateScript(g_host.js, ev_code, NULL, NULL, 1, &exc);
+    JSStringRelease(ev_code);
+    if (exc) jsgl_log_exception(g_host.js, exc, "DOMContentLoaded");
+
+    JSObjectRef global = JSContextGetGlobalObject(g_host.js);
+    JSObjectRef tick_fn = (JSObjectRef)jsgl_get_prop(g_host.js, global, "__jsgl_tick");
+    JSObjectRef timer_fn = (JSObjectRef)jsgl_get_prop(g_host.js, global, "__jsgl_run_timers");
+
+    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    int fps = g_host.target_fps > 0 ? g_host.target_fps : 60;
+    long ns_step = 1000000000L / fps;
+    struct itimerspec its = {
+        .it_interval = { .tv_sec = ns_step / 1000000000L, .tv_nsec = ns_step % 1000000000L },
+        .it_value = { .tv_sec = 0, .tv_nsec = 1000000L },
+    };
+    timerfd_settime(tfd, 0, &its, NULL);
+
+    int wl_fd = wl_display_get_fd(g_host.display);
+    int frames = 0;
+    double sum_js_ms = 0.0, sum_frame_ms = 0.0;
+    double steady_js_ms = 0.0;
+    int steady_frames = 0;
+    double bench_t0 = jsgl_now_ms();
+
+    while (!g_quit) {
+        while (wl_display_prepare_read(g_host.display) != 0)
+            wl_display_dispatch_pending(g_host.display);
+        wl_display_flush(g_host.display);
+
+        struct pollfd pfds[2] = {
+            { .fd = wl_fd, .events = POLLIN },
+            { .fd = tfd, .events = POLLIN },
+        };
+        int pr = poll(pfds, 2, 100);
+        if (pr > 0 && (pfds[0].revents & POLLIN)) {
+            wl_display_read_events(g_host.display);
+            wl_display_dispatch_pending(g_host.display);
+        } else {
+            wl_display_cancel_read(g_host.display);
+        }
+
+        if (pr > 0 && (pfds[1].revents & POLLIN)) {
+            uint64_t exp = 0;
+            if (read(tfd, &exp, sizeof(exp)) < 0) {}
+
+            double f0 = jsgl_now_ms();
+            double now = f0 - g_host.t0_ms;
+            JSValueRef arg[1] = { JSValueMakeNumber(g_host.js, now) };
+            JSValueRef tex = NULL;
+            JSObjectCallAsFunction(g_host.js, timer_fn, NULL, 1, arg, &tex);
+            if (tex) jsgl_log_exception(g_host.js, tex, "timers");
+
+            JSValueRef rex = NULL;
+            JSObjectCallAsFunction(g_host.js, tick_fn, NULL, 1, arg, &rex);
+            if (rex) {
+                jsgl_log_exception(g_host.js, rex, "rAF");
+                if (frames == 0) return 75;
+            }
+            double js_ms = jsgl_now_ms() - f0;
+
+            if (g_host.bench_frames > 0 && frames + 1 >= g_host.bench_frames && g_host.dump_frame_path[0]) {
+                dump_framebuffer_png(g_host.dump_frame_path, g_host.buf_w, g_host.buf_h);
+            }
+
+            eglSwapBuffers(g_host.egl_dpy, g_host.egl_surf);
+            double frame_ms = jsgl_now_ms() - f0;
+
+            frames++;
+            sum_js_ms += js_ms;
+            sum_frame_ms += frame_ms;
+            if (frames >= 15) {
+                steady_js_ms += js_ms;
+                steady_frames++;
+            }
+
+            if (frames == 10 && !g_host.shader_trimmed) {
+                glReleaseShaderCompiler();
+                JSGarbageCollect(g_host.js);
+#ifdef __GLIBC__
+                malloc_trim(0);
+#endif
+                g_host.shader_trimmed = true;
+            }
+
+            if (g_host.bench_frames > 0 && frames >= g_host.bench_frames) {
+                double elapsed_s = (jsgl_now_ms() - bench_t0) / 1000.0;
+                double pss = 0, anon = 0, fl = 0, gem = 0;
+                read_self_memory(&pss, &anon, &fl, &gem);
+                printf("JSGL_BENCH: html=%s buf=%dx%d load_ms=%.1f frames=%d fps=%.1f js_ms=%.2f steady_js_ms=%.2f frame_ms=%.2f pss_mib=%.1f anon_mib=%.1f file_mib=%.1f gem_mib=%.1f\n",
+                       html_path, g_host.buf_w, g_host.buf_h, t_load_ms, frames,
+                       elapsed_s > 0 ? frames / elapsed_s : 0.0,
+                       sum_js_ms / frames,
+                       steady_frames > 0 ? steady_js_ms / steady_frames : sum_js_ms / frames,
+                       sum_frame_ms / frames,
+                       pss, anon, fl, gem);
+                break;
+            }
+        }
+    }
+
+    close(tfd);
+    if (g_host.gl_canvas) JSValueUnprotect(g_host.js, g_host.gl_canvas);
+    if (g_host.gl_js_obj) JSValueUnprotect(g_host.js, g_host.gl_js_obj);
+    jsgl_webgl2_destroy(g_host.gl);
+    jsgl_page_free(&g_host.page);
+    JSGlobalContextRelease(g_host.js);
+    if (g_host.egl_dpy != EGL_NO_DISPLAY) {
+        eglMakeCurrent(g_host.egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (g_host.egl_surf != EGL_NO_SURFACE) eglDestroySurface(g_host.egl_dpy, g_host.egl_surf);
+        if (g_host.egl_ctx != EGL_NO_CONTEXT) eglDestroyContext(g_host.egl_dpy, g_host.egl_ctx);
+        eglTerminate(g_host.egl_dpy);
+    }
+    if (g_host.egl_win) wl_egl_window_destroy(g_host.egl_win);
+    if (g_host.layer_surface) zwlr_layer_surface_v1_destroy(g_host.layer_surface);
+    if (g_host.surface) wl_surface_destroy(g_host.surface);
+    if (g_host.display) wl_display_disconnect(g_host.display);
+    return 0;
+}

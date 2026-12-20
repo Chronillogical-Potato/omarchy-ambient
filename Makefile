@@ -99,6 +99,13 @@ WPE_SOURCES := web/omarchy-ambient-wpe.c $(call protocol_glue,$(WPE_XML))
 WPE_DEPS := wpe-webkit-2.0 wpe-platform-2.0 wayland-client
 HAVE_WPE := $(shell pkg-config --exists $(WPE_DEPS) 2>/dev/null && echo yes)
 
+# Generic browser-less JS + Direct WebGL2/GLES3 runtime (JSC Raw C API + Cairo + libxml2).
+JSGL := $(BUILD)/omarchy-ambient-jsgl
+JSGL_XML := $(SVG_XML)
+JSGL_SOURCES := jsgl/jsgl_main.c jsgl/jsgl_webgl2.c jsgl/jsgl_canvas2d.c jsgl/jsgl_esm.c $(call protocol_glue,$(JSGL_XML))
+JSGL_DEPS := javascriptcoregtk-4.1 wayland-client wayland-egl egl glesv2 cairo pangocairo libxml-2.0 xkbcommon
+HAVE_JSGL := $(shell pkg-config --exists $(JSGL_DEPS) 2>/dev/null && echo yes)
+
 # Native C11 WebKit2GTK 4.1 host for HTML/Three.js scenes (zero Python).
 WEB := $(BUILD)/omarchy-ambient-web
 WEB_SOURCES := web/omarchy-ambient-web.c
@@ -189,6 +196,19 @@ $(WPE): $(WPE_SOURCES) $(call protocol_headers,$(WPE_XML))
 	$(CC) $(CFLAGS) -Wextra -Wno-unused-parameter $(shell pkg-config --cflags $(WPE_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(WPE_SOURCES) $(shell pkg-config --libs $(WPE_DEPS)) -lm
 	@if command -v readelf >/dev/null 2>&1 && readelf -d $@ | grep NEEDED | grep -Eq 'libgtk|libgdk|libEGL|libGLES|libGL\.|libwayland-egl|libpython'; then \
 		echo "$@ must not link GTK, EGL, GLES, wayland-egl or Python:" >&2; \
+		readelf -d $@ | grep NEEDED >&2; rm -f $@; exit 1; fi
+
+ifeq ($(HAVE_JSGL),yes)
+jsgl: $(JSGL)
+else
+jsgl:
+	@echo "No javascriptcoregtk-4.1/EGL/Cairo/libxml2 development files: omarchy-ambient-jsgl unavailable" >&2
+endif
+
+$(JSGL): $(JSGL_SOURCES) jsgl/jsgl.h svg/theme.h svg/fps_hud.h $(call protocol_headers,$(JSGL_XML)) | $(BUILD)
+	$(CC) $(CFLAGS) -Wextra -Wno-unused-parameter -Isvg $(shell pkg-config --cflags $(JSGL_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(JSGL_SOURCES) $(shell pkg-config --libs $(JSGL_DEPS)) -lm
+	@if command -v readelf >/dev/null 2>&1 && readelf -d $@ | grep NEEDED | grep -Eq 'libwebkit|libgtk|libgdk|libgstreamer|libpython'; then \
+		echo "$@ must not link WebKit, GTK, GStreamer or Python:" >&2; \
 		readelf -d $@ | grep NEEDED >&2; rm -f $@; exit 1; fi
 
 ifeq ($(HAVE_WEB),yes)
