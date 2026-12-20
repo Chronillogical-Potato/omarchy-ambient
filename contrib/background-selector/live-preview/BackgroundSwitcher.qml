@@ -584,6 +584,8 @@ Item {
     root.fxWrite(JSON.stringify({ cmd: "unsub", fx: fx }) + "\n")
   }
 
+  signal runTest(var cmd, string returnTab, string returnId, bool returnScreensaver)
+
   // What is applied now, as `select --current-choice` names it.
   property string originalPath: ""
   property string activeBgChoice: ""
@@ -591,6 +593,7 @@ Item {
   property string activeBgTab: ""
   property string activeSsTab: ""
   property string requestedTab: ""
+  property string requestedItemId: ""
 
   // An item to select once the next list has it: what takes a deleted
   // theme's place.
@@ -636,6 +639,7 @@ Item {
     root.deleteConfirmOpen = false
     root.scrubAnchor = null
     root.shownTsv = ""
+    root.requestedItemId = ""
     root.nativeSink = null
     root.nativeSettled = false
     if (root.liveNative) {
@@ -656,30 +660,34 @@ Item {
   // The single IpcHandler for the whole plugin lives in Service.qml (target
   // = plugin id); it delegates here. mode is "backgrounds", "themes" or ""
   // for the mode last shown.
-  function toggleMode(mode, screensaver, tab) {
+  function toggleMode(mode, screensaver, tab, selectId, explicitTarget) {
+    var hasExplicit = explicitTarget !== undefined ? !!explicitTarget : (mode !== "")
     mode = mode || root.selectorMode
     tab = String(tab || "")
-    if (!root.opened) root.open(mode, screensaver, tab)
+    selectId = String(selectId || "")
+    if (!root.opened) root.open(mode, screensaver, tab, selectId, hasExplicit)
     else if (mode === root.selectorMode && !!screensaver === root.pickingScreensaver && (!tab || tab === root.activeCategoryId)) root.close(true)
-    else root.showMode(mode, screensaver, tab)
+    else root.showMode(mode, screensaver, tab, selectId, hasExplicit)
   }
-  function openMode(mode, screensaver, tab) {
+  function openMode(mode, screensaver, tab, selectId, explicitTarget) {
+    var hasExplicit = explicitTarget !== undefined ? !!explicitTarget : (mode !== "")
     mode = mode || root.selectorMode
     tab = String(tab || "")
-    if (!root.opened) root.open(mode, screensaver, tab)
-    else root.showMode(mode, screensaver, tab)
+    selectId = String(selectId || "")
+    if (!root.opened) root.open(mode, screensaver, tab, selectId, hasExplicit)
+    else root.showMode(mode, screensaver, tab, selectId, hasExplicit)
   }
-  function toggle() { root.toggleMode("", root.pickingScreensaver, "") }
+  function toggle() { root.toggleMode("", root.pickingScreensaver, "", "", false) }
 
-  function open(mode, screensaver, tab) {
+  function open(mode, screensaver, tab, selectId, explicitTarget) {
     root.opened = true
-    root.showMode(mode || root.selectorMode, screensaver, tab || "")
+    root.showMode(mode || root.selectorMode, screensaver, tab || "", selectId || "", explicitTarget)
     loadFallbackTimer.restart()
   }
 
   // Draws the mode from what is at hand (the list kept in memory, else the
   // snapshot on disk) and asks for the fresh one behind it.
-  function showMode(mode, screensaver, tab) {
+  function showMode(mode, screensaver, tab, selectId, explicitTarget) {
     if (root.resolutionChanged) Quickshell.execDetached([root.scriptPath("bin/select"),"--tune-revert"])
     root.resolutionChanged = false
     resolutionApplyTimer.stop()
@@ -687,6 +695,7 @@ Item {
     root.selectorMode = mode === "themes" ? "themes" : "backgrounds"
     root.pickingScreensaver = root.backgroundsMode && !!screensaver
     root.requestedTab = root.backgroundsMode ? String(tab || "") : ""
+    root.requestedItemId = root.backgroundsMode ? String(selectId || "") : ""
     root.userNavigated = false
     root.posterAsked = false
     // The screensaver's choice is its own: nothing remembered applies to it.
@@ -702,7 +711,7 @@ Item {
     if (known) root.ingest(root.selectorMode, known)
     root.refreshList()
     if (root.backgroundsMode) {
-      if (!root.requestedTab && !screensaver) pickingForRead.running = true
+      if (!explicitTarget && !root.requestedTab && !screensaver) pickingForRead.running = true
       fpsCounterRead.running = true
       energySaverRead.running = true
       currentBothProc.running = true
@@ -726,7 +735,8 @@ Item {
     root.listMode = root.selectorMode
     listProc.command = root.themesMode
       ? [root.scriptPath("bin/select"), "--list-themes", "--tsv"]
-      : [root.scriptPath("bin/select"), "--preview-list", "all", "--tuning"]
+      : [root.scriptPath("bin/select"), "--preview-list", "all", "--tuning",
+         root.pickingScreensaver ? "--for-screensaver" : "--for-background"]
     listProc.running = true
   }
   Process {
@@ -755,7 +765,7 @@ Item {
   property bool shownForScreensaver: false
   function ingest(mode, tsv) {
     if (mode !== root.selectorMode) return
-    var keepId = root.keepSelectionId || (root.userNavigated && root.selectedItem ? root.selectedItem.id : "")
+    var keepId = root.keepSelectionId || (root.userNavigated && root.selectedItem ? root.selectedItem.id : root.requestedItemId)
     root.keepSelectionId = ""
     if (root.itemsLoaded && tsv === root.shownTsv && root.shownForScreensaver === root.pickingScreensaver) return
     var keepCategory = root.activeCategoryId
@@ -777,7 +787,7 @@ Item {
     var category = -1
     if (mode === "backgrounds" && root.requestedTab && !root.userNavigated) {
       category = SelectorModel.categoryIndexFor(cats, root.requestedTab)
-      if (category !== -1) {
+      if (category !== -1 && selected === -1) {
         if (applied !== -1 && items[applied].category === root.requestedTab) selected = applied
         else selected = SelectorModel.indexAtPos(cats[category].indices, 0, 0)
       }
@@ -809,13 +819,23 @@ Item {
     Qt.callLater(() => { if (root.opened) keyHandler.forceActiveFocus() })
   }
 
-  // Selects what is applied (or the explicitly requested section tab), once
-  // the selector has reported both active choices, unless the user moved.
+  // Selects what is applied (or the explicitly requested section tab/item),
+  // once the selector has reported both active choices, unless the user moved.
   function selectCurrentItem() {
     if (!root.itemsLoaded || !root.backgroundsMode || root.currentItems.length === 0) return
     var applied = SelectorModel.indexOfApplied(root.currentItems, root.originalPath)
     root.appliedIndex = applied
     if (root.userNavigated) return
+    if (root.requestedItemId) {
+      var reqIdx = SelectorModel.indexOfId(root.currentItems, root.requestedItemId)
+      if (reqIdx !== -1) {
+        var reqItemCat = SelectorModel.categoryIndexFor(root.categories, root.currentItems[reqIdx].category)
+        if (reqItemCat !== -1 && reqItemCat !== root.categoryIndex) root.setCategory(reqItemCat)
+        root.selectedIndex = reqIdx
+        root.revealSelected(true)
+        return
+      }
+    }
     if (root.requestedTab) {
       var reqCat = SelectorModel.categoryIndexFor(root.categories, root.requestedTab)
       if (reqCat !== -1) {
@@ -1081,18 +1101,25 @@ Item {
   function testFocused() {
     const item = root.currentItems[root.selectedIndex]
     if (!item || !SelectorModel.canBeScreensaver(item)) return
+    const returnTab = root.activeCategoryId || item.category || ""
+    const returnId = item.id || ""
+    const returnSs = root.pickingScreensaver
     resolutionApplyTimer.stop()
     if (root.resolutionChanged) Quickshell.execDetached([root.scriptPath("bin/select"), "--tune-revert"])
     root.resolutionChanged = false
     root.opened = false
-    Quickshell.execDetached([root.scriptPath("bin/select"), "--test-item", item.category, item.id])
+    root.runTest([root.scriptPath("bin/select"), "--test-item", item.category, item.id], returnTab, returnId, returnSs)
   }
   function testScreensaver() {
+    const item = root.currentItems[root.selectedIndex]
+    const returnTab = root.activeCategoryId || (item ? item.category : "") || ""
+    const returnId = item ? (item.id || "") : ""
+    const returnSs = root.pickingScreensaver
     resolutionApplyTimer.stop()
     if (root.resolutionChanged) Quickshell.execDetached([root.scriptPath("bin/select"), "--tune-revert"])
     root.resolutionChanged = false
     root.opened = false
-    Quickshell.execDetached([root.scriptPath("bin/select"), "--test-screensaver"])
+    root.runTest([root.scriptPath("bin/select"), "--test-screensaver"], returnTab, returnId, returnSs)
   }
   function applyCurrent() {
     const item=root.currentItems[root.selectedIndex]

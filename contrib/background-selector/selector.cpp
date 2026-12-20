@@ -4656,6 +4656,11 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
         std::vector<std::string> rest;
         for (size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "--tuning") with_tuning = true;
+            else if (args[i] == "--for-background") unlink_quiet(env.target);
+            else if (args[i] == "--for-screensaver") {
+                ensure_dirs(env.cache);
+                write_file_text(env.target, "screensaver");
+            }
             else rest.push_back(args[i]);
         }
         if (rest.empty() || (rest.size() == 1 && rest[0] == "screensaver")) {

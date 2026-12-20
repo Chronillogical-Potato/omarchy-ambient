@@ -11,6 +11,10 @@ Item {
  property bool pendingScreensaver: false
  property string pendingTab: ""
  property bool pendingForceOpen: false
+ property string pendingSelectId: ""
+ property bool pendingExplicitTarget: false
+ property var pendingTestCmd: null
+ property var returnAfterTest: null
 
  // All that stays in memory while the selector is unloaded: the two lists as
  // text (a few KiB each) and where the last one stood, so the next open draws
@@ -42,11 +46,16 @@ Item {
   onLoaded: {
    if (root.pendingOpen) {
     root.pendingOpen = false
-    if (root.pendingForceOpen) {
-     root.pendingForceOpen = false
-     item.openMode(root.pendingMode, root.pendingScreensaver, root.pendingTab)
+    var force = root.pendingForceOpen
+    var selId = root.pendingSelectId
+    var explicitTarget = root.pendingExplicitTarget
+    root.pendingForceOpen = false
+    root.pendingSelectId = ""
+    root.pendingExplicitTarget = false
+    if (force) {
+     item.openMode(root.pendingMode, root.pendingScreensaver, root.pendingTab, selId, explicitTarget)
     } else {
-     item.toggleMode(root.pendingMode, root.pendingScreensaver, root.pendingTab)
+     item.toggleMode(root.pendingMode, root.pendingScreensaver, root.pendingTab, selId, explicitTarget)
     }
    }
   }
@@ -62,6 +71,57 @@ Item {
   }
   function onBgTsvChanged() { root.keepCaches() }
   function onThemeTsvChanged() { root.keepCaches() }
+  function onRunTest(cmd, returnTab, returnId, returnScreensaver) {
+   root.startTest(cmd, returnTab, returnId, returnScreensaver)
+  }
+ }
+
+ function startTest(cmd, returnTab, returnId, returnScreensaver) {
+  if (!cmd || cmd.length === 0 || testProc.running) return
+  testReturnTimer.stop()
+  root.pendingTestCmd = cmd
+  root.returnAfterTest = {
+   screensaver: !!returnScreensaver,
+   tab: String(returnTab || ""),
+   itemId: String(returnId || "")
+  }
+  testStartTimer.restart()
+ }
+
+ Timer {
+  id: testStartTimer
+  interval: 80
+  repeat: false
+  onTriggered: {
+   if (!root.pendingTestCmd) return
+   testProc.command = root.pendingTestCmd
+   root.pendingTestCmd = null
+   testProc.running = true
+  }
+ }
+
+ Process {
+  id: testProc
+  onExited: {
+   if (root.returnAfterTest) testReturnTimer.restart()
+  }
+  onRunningChanged: {
+   if (!running && root.returnAfterTest && !testReturnTimer.running) {
+    testReturnTimer.restart()
+   }
+  }
+ }
+
+ Timer {
+  id: testReturnTimer
+  interval: 120
+  repeat: false
+  onTriggered: {
+   var st = root.returnAfterTest
+   root.returnAfterTest = null
+   if (!st) return
+   root.toggleSelector("backgrounds", st.screensaver, st.tab, true, st.itemId, true)
+  }
  }
 
  Timer {
@@ -84,10 +144,14 @@ Item {
 
  // mode is "backgrounds", "themes" or "" (whatever the selector opens on).
  // Asked for the mode that is open, it closes; for the other, it switches.
- // When forceOpen is true (from Omarchy menu), always opens/focuses mode+tab.
- function toggleSelector(mode, screensaver, tab, forceOpen) {
+ // When forceOpen is true (from Omarchy menu or test return), always opens/focuses mode+tab.
+ function toggleSelector(mode, screensaver, tab, forceOpen, selectId, explicitTarget) {
   tab = String(tab || "")
   forceOpen = !!forceOpen
+  selectId = String(selectId || "")
+  explicitTarget = !!explicitTarget
+  testReturnTimer.stop()
+  if (!testProc.running) root.returnAfterTest = null
   unloadTimer.stop()
   if (!switcherLoader.active) {
    root.pendingOpen = true
@@ -95,6 +159,8 @@ Item {
    root.pendingScreensaver = screensaver
    root.pendingTab = tab
    root.pendingForceOpen = forceOpen
+   root.pendingSelectId = selectId
+   root.pendingExplicitTarget = explicitTarget
    switcherLoader.setSource(Qt.resolvedUrl("BackgroundSwitcher.qml"), {
     pluginDir: root.pluginDir,
     ipcTarget: "avillagran.ambient-selector",
@@ -107,17 +173,21 @@ Item {
    if (switcherLoader.status === Loader.Ready && switcherLoader.item && root.pendingOpen) {
     root.pendingOpen = false
     root.pendingForceOpen = false
-    if (forceOpen) switcherLoader.item.openMode(mode, screensaver, tab)
-    else switcherLoader.item.toggleMode(mode, screensaver, tab)
+    root.pendingSelectId = ""
+    root.pendingExplicitTarget = false
+    if (forceOpen) switcherLoader.item.openMode(mode, screensaver, tab, selectId, explicitTarget)
+    else switcherLoader.item.toggleMode(mode, screensaver, tab, selectId, explicitTarget)
    }
   } else if (switcherLoader.status === Loader.Ready && switcherLoader.item) {
-   if (forceOpen) switcherLoader.item.openMode(mode, screensaver, tab)
-   else switcherLoader.item.toggleMode(mode, screensaver, tab)
-  } else if (root.pendingOpen && (root.pendingMode !== mode || root.pendingTab !== tab || forceOpen)) {
+   if (forceOpen) switcherLoader.item.openMode(mode, screensaver, tab, selectId, explicitTarget)
+   else switcherLoader.item.toggleMode(mode, screensaver, tab, selectId, explicitTarget)
+  } else if (root.pendingOpen && (root.pendingMode !== mode || root.pendingTab !== tab || root.pendingSelectId !== selectId || root.pendingExplicitTarget !== explicitTarget || forceOpen)) {
    root.pendingMode = mode
    root.pendingScreensaver = screensaver
    root.pendingTab = tab
    root.pendingForceOpen = forceOpen
+   root.pendingSelectId = selectId
+   root.pendingExplicitTarget = explicitTarget
   } else {
    root.pendingOpen = !root.pendingOpen
   }
@@ -125,12 +195,12 @@ Item {
 
  IpcHandler {
   target: "avillagran.ambient-selector"
-  function toggle(): void { root.toggleSelector("", false, "", false) }
-  function toggleBackgrounds(): void { root.toggleSelector("backgrounds", false, "", false) }
-  function toggleThemes(): void { root.toggleSelector("themes", false, "", false) }
-  function toggleScreensaver(): void { root.toggleSelector("backgrounds", true, "", false) }
-  function openBackgrounds(tab: string): void { root.toggleSelector("backgrounds", false, tab || "", true) }
-  function openScreensaver(tab: string): void { root.toggleSelector("backgrounds", true, tab || "", true) }
+  function toggle(): void { root.toggleSelector("", false, "", false, "", false) }
+  function toggleBackgrounds(): void { root.toggleSelector("backgrounds", false, "", false, "", true) }
+  function toggleThemes(): void { root.toggleSelector("themes", false, "", false, "", true) }
+  function toggleScreensaver(): void { root.toggleSelector("backgrounds", true, "", false, "", true) }
+  function openBackgrounds(tab: string): void { root.toggleSelector("backgrounds", false, tab || "", true, "", true) }
+  function openScreensaver(tab: string): void { root.toggleSelector("backgrounds", true, tab || "", true, "", true) }
   function toggleViewMode(): void {
    var s = switcherLoader.item
    if (s && s.opened) s.toggleViewMode()
@@ -148,6 +218,8 @@ Item {
   }
   function close(): void {
    root.pendingOpen = false
+   testReturnTimer.stop()
+   root.returnAfterTest = null
    if (switcherLoader.item) switcherLoader.item.close(true)
   }
   // Each release loads from its own v<version> directory: the installer asks
