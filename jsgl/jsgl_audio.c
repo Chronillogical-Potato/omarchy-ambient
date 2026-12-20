@@ -116,8 +116,11 @@ typedef struct {
     AudioNode nodes[AUDIO_MAX_NODES];
     _Atomic uint64_t rendered_frames;
     bool running;
+    bool allow_audio;
     bool pw_tried;
     bool pw_ok;
+    JsglPcmBuf *retire[64];
+    int retire_cnt;
 #ifdef OM_VD_HAVE_PIPEWIRE
     void *pw_lib;
     void (*pw_init)(int *, char ***);
@@ -237,17 +240,47 @@ static void biquad_update(AudioNode *n, float freq, float q) {
 }
 
 static inline float soft_clip(float x) {
+    if (!isfinite(x)) return 0.0f;
     if (x < -3.0f) return -1.0f;
     if (x >  3.0f) return  1.0f;
     return x * (27.0f + x * x) / (27.0f + 9.0f * x * x);
 }
 
+static void pcm_retire_locked(JsglPcmBuf *b) {
+    if (!b) return;
+    if (g_audio.retire_cnt < 64) {
+        g_audio.retire[g_audio.retire_cnt++] = b;
+    } else {
+        /* Fallback only if main thread never drained 64 retired buffers */
+        pcm_unref(b);
+    }
+}
+
+static void pcm_drain_retired_main(void) {
+    JsglPcmBuf *local[64];
+    int cnt = 0;
+    pthread_mutex_lock(&g_audio.mtx);
+    cnt = g_audio.retire_cnt;
+    for (int i = 0; i < cnt; i++) local[i] = g_audio.retire[i];
+    g_audio.retire_cnt = 0;
+    pthread_mutex_unlock(&g_audio.mtx);
+    for (int i = 0; i < cnt; i++) pcm_unref(local[i]);
+}
+
 /* Render `nframes` (<= 512) mono -> interleaved stereo float32 */
-static void audio_render_block(float *stereo_out, uint32_t nframes) {
+static void audio_render_block(float *stereo_out, uint32_t nframes, bool rt_trylock) {
     if (nframes > 512) nframes = 512;
     uint64_t f0 = atomic_load_explicit(&g_audio.rendered_frames, memory_order_relaxed);
 
-    pthread_mutex_lock(&g_audio.mtx);
+    if (rt_trylock) {
+        if (pthread_mutex_trylock(&g_audio.mtx) != 0) {
+            memset(stereo_out, 0, (size_t)nframes * 2 * sizeof(float));
+            atomic_fetch_add_explicit(&g_audio.rendered_frames, nframes, memory_order_relaxed);
+            return;
+        }
+    } else {
+        pthread_mutex_lock(&g_audio.mtx);
+    }
     for (int i = 0; i < AUDIO_MAX_NODES; i++) {
         if (g_audio.nodes[i].alive) memset(g_audio.nodes[i].mix, 0, nframes * sizeof(float));
     }
@@ -269,9 +302,11 @@ static void audio_render_block(float *stereo_out, uint32_t nframes) {
                 if (f < n->start_frame) continue;
                 if (n->stopped && f >= n->stop_frame) { n->alive = false; break; }
                 float freq = param_eval(&n->freq, f);
-                if (freq < 1.0f) freq = 1.0f;
+                if (!isfinite(freq) || freq < 1.0f) freq = 1.0f;
+                if (freq > (float)AUDIO_SR * 0.48f) freq = (float)AUDIO_SR * 0.48f;
                 double dt = (double)freq / (double)AUDIO_SR;
                 double ph = n->phase;
+                if (!isfinite(ph) || ph < 0.0 || ph >= 1.0) ph = 0.0;
                 float y = 0.0f;
                 switch (n->osc_type) {
                     case OSC_SINE: y = sinf((float)(ph * 2.0 * M_PI)); break;
@@ -290,7 +325,7 @@ static void audio_render_block(float *stereo_out, uint32_t nframes) {
             }
         } else if (n->kind == ANODE_BUF) {
             if (!n->pcm || (n->stopped && f0 >= n->stop_frame)) {
-                pcm_unref(n->pcm); n->pcm = NULL; n->alive = false;
+                pcm_retire_locked(n->pcm); n->pcm = NULL; n->alive = false;
                 continue;
             }
             int dst = n->out_idx;
@@ -300,24 +335,25 @@ static void audio_render_block(float *stereo_out, uint32_t nframes) {
             for (uint32_t s = 0; s < nframes; s++) {
                 uint64_t f = f0 + s;
                 if (f < n->start_frame) continue;
-                if (n->stopped && f >= n->stop_frame) { pcm_unref(n->pcm); n->pcm = NULL; n->alive = false; break; }
+                if (n->stopped && f >= n->stop_frame) { pcm_retire_locked(n->pcm); n->pcm = NULL; n->alive = false; break; }
                 size_t idx = (size_t)n->buf_pos;
                 if (idx >= n->pcm->length) {
                     if (n->loop && n->pcm->length > 0) {
                         n->buf_pos = fmod(n->buf_pos, (double)n->pcm->length);
                         idx = (size_t)n->buf_pos;
                     } else {
-                        pcm_unref(n->pcm); n->pcm = NULL; n->alive = false;
+                        pcm_retire_locked(n->pcm); n->pcm = NULL; n->alive = false;
                         break;
                     }
                 }
-                out[s] += n->pcm->samples[idx];
+                float sv = n->pcm->samples[idx];
+                if (isfinite(sv)) out[s] += sv;
                 n->buf_pos += ratio;
             }
         }
     }
 
-    /* Pass 2: Biquad filters -> downstream */
+    /* Pass 2: Biquad filters -> downstream (with NaN/Inf & denormal guard) */
     for (int i = 1; i < AUDIO_MAX_NODES; i++) {
         AudioNode *n = &g_audio.nodes[i];
         if (!n->alive || n->kind != ANODE_BIQ) continue;
@@ -325,11 +361,15 @@ static void audio_render_block(float *stereo_out, uint32_t nframes) {
         if (dst < 0 || dst >= AUDIO_MAX_NODES || !g_audio.nodes[dst].alive) continue;
         float *out = g_audio.nodes[dst].mix;
         biquad_update(n, param_eval(&n->biq_freq, f0), param_eval(&n->biq_q, f0));
+        if (!isfinite(n->z1) || !isfinite(n->z2)) { n->z1 = 0.0f; n->z2 = 0.0f; }
         for (uint32_t s = 0; s < nframes; s++) {
-            float x = n->mix[s];
+            float x = isfinite(n->mix[s]) ? n->mix[s] : 0.0f;
             float y = n->b0 * x + n->z1;
             n->z1 = n->b1 * x - n->a1 * y + n->z2;
             n->z2 = n->b2 * x - n->a2 * y;
+            if (fabsf(n->z1) < 1e-20f) n->z1 = 0.0f;
+            if (fabsf(n->z2) < 1e-20f) n->z2 = 0.0f;
+            if (!isfinite(y)) { y = 0.0f; n->z1 = 0.0f; n->z2 = 0.0f; }
             out[s] += y;
         }
     }
@@ -345,7 +385,11 @@ static void audio_render_block(float *stereo_out, uint32_t nframes) {
             if (dst < 0 || dst >= AUDIO_MAX_NODES || !g_audio.nodes[dst].alive) continue;
             float *out = g_audio.nodes[dst].mix;
             for (uint32_t s = 0; s < nframes; s++) {
-                out[s] += n->mix[s] * param_eval(&n->gain, f0 + s);
+                float gv = param_eval(&n->gain, f0 + s);
+                if (!isfinite(gv)) gv = 0.0f;
+                if (gv > 16.0f) gv = 16.0f;
+                if (gv < -16.0f) gv = -16.0f;
+                out[s] += n->mix[s] * gv;
             }
         }
     }
@@ -390,8 +434,13 @@ static void jsgl_pw_process(void *data) {
     if (!dst) { g_audio.pw_stream_queue_buffer(g_audio.stream, b); return; }
     uint32_t max_frames = sb->datas[0].maxsize / (2 * sizeof(float));
     uint32_t n = (b->requested && b->requested < max_frames) ? (uint32_t)b->requested : max_frames;
-    if (n > 512) n = 512;
-    audio_render_block(dst, n);
+    /* Slice arbitrarily large PipeWire graph quantums (e.g. 1024/2048 on Asahi DSP) in <=512 blocks */
+    uint32_t done = 0;
+    while (done < n) {
+        uint32_t chunk = (n - done) > 512 ? 512 : (n - done);
+        audio_render_block(dst + (size_t)done * 2, chunk, true);
+        done += chunk;
+    }
     sb->datas[0].chunk->offset = 0;
     sb->datas[0].chunk->stride = (int32_t)(2 * sizeof(float));
     sb->datas[0].chunk->size = n * 2 * sizeof(float);
@@ -405,7 +454,7 @@ static const struct pw_stream_events g_pw_events = {
 #endif
 
 static void audio_ensure_started(void) {
-    if (g_audio.pw_tried) return;
+    if (!g_audio.allow_audio || g_audio.pw_tried) return;
     g_audio.pw_tried = true;
 #ifdef OM_VD_HAVE_PIPEWIRE
     void *h = dlopen("libpipewire-0.3.so.0", RTLD_LAZY | RTLD_LOCAL);
@@ -446,6 +495,7 @@ static void audio_ensure_started(void) {
         .format = SPA_AUDIO_FORMAT_F32,
         .rate = AUDIO_SR,
         .channels = 2,
+        .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR },
     };
     const struct spa_pod *params[1];
     params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info);
@@ -462,6 +512,7 @@ static void audio_ensure_started(void) {
 /* ---- Native JS Bindings for AudioContext & 5 Nodes ---- */
 
 static int alloc_node(int kind) {
+    pcm_drain_retired_main();
     pthread_mutex_lock(&g_audio.mtx);
     int idx = -1;
     for (int i = 1; i < AUDIO_MAX_NODES; i++) {
@@ -505,7 +556,7 @@ static JSValueRef na_connect(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, s
     if (ac < 2) return JSValueMakeUndefined(ctx);
     int src = jsgl_to_i32(ctx, av[0]);
     int dst = jsgl_to_i32(ctx, av[1]);
-    if (src > 0 && src < AUDIO_MAX_NODES && dst >= 0 && dst < AUDIO_MAX_NODES) {
+    if (src > 0 && src < AUDIO_MAX_NODES && dst >= -1 && dst < AUDIO_MAX_NODES) {
         pthread_mutex_lock(&g_audio.mtx);
         if (g_audio.nodes[src].alive) g_audio.nodes[src].out_idx = dst;
         pthread_mutex_unlock(&g_audio.mtx);
@@ -551,16 +602,22 @@ static JSValueRef na_param(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, siz
     int id = jsgl_to_i32(ctx, av[0]);
     int pkind = jsgl_to_i32(ctx, av[1]);
     int op = jsgl_to_i32(ctx, av[2]); /* 0=immediate, 1=setAt, 2=linRamp, 3=expRamp */
-    float val = (float)jsgl_to_f64(ctx, av[3], 0.0);
+    double vald = jsgl_to_f64(ctx, av[3], 0.0);
     double when_s = jsgl_to_f64(ctx, av[4], 0.0);
+    if (!isfinite(vald) || !isfinite(when_s)) return JSValueMakeUndefined(ctx);
+    if (when_s < 0.0) when_s = 0.0;
+    if (when_s > 86400.0) when_s = 86400.0;
+    float val = (float)vald;
     if (id > 0 && id < AUDIO_MAX_NODES) {
         pthread_mutex_lock(&g_audio.mtx);
-        AudioParamState *ps = find_param(&g_audio.nodes[id], pkind);
-        if (ps) {
-            if (op == 0) { ps->cur = val; ps->ev_count = 0; }
-            else {
-                uint64_t fr = when_s > 0.0 ? (uint64_t)llround(when_s * AUDIO_SR) : 0;
-                param_add(ps, op, fr, val);
+        if (g_audio.nodes[id].alive) {
+            AudioParamState *ps = find_param(&g_audio.nodes[id], pkind);
+            if (ps) {
+                if (op == 0) { ps->cur = val; ps->ev_count = 0; }
+                else {
+                    uint64_t fr = when_s > 0.0 ? (uint64_t)llround(when_s * AUDIO_SR) : 0;
+                    param_add(ps, op, fr, val);
+                }
             }
         }
         pthread_mutex_unlock(&g_audio.mtx);
@@ -575,19 +632,27 @@ static JSValueRef na_set_buffer(JSContextRef ctx, JSObjectRef fn, JSObjectRef th
     size_t bytes = 0;
     const void *raw = jsgl_typed_array_ptr(ctx, av[1], &bytes, NULL);
     int sr = jsgl_to_i32(ctx, av[2]);
-    if (sr <= 0) sr = AUDIO_SR;
-    if (id > 0 && id < AUDIO_MAX_NODES && raw && bytes >= sizeof(float)) {
+    if (sr <= 0 || sr > 192000) sr = AUDIO_SR;
+    if (id > 0 && id < AUDIO_MAX_NODES && raw && bytes >= sizeof(float) && bytes <= (16u << 20)) {
         JsglPcmBuf *b = calloc(1, sizeof(*b));
+        float *samples = malloc(bytes);
+        if (!b || !samples) { free(b); free(samples); return JSValueMakeUndefined(ctx); }
         b->length = bytes / sizeof(float);
         b->sample_rate = sr;
         atomic_init(&b->refcnt, 1);
-        b->samples = malloc(bytes);
-        memcpy(b->samples, raw, bytes);
+        memcpy(samples, raw, bytes);
+        b->samples = samples;
+        JsglPcmBuf *old = NULL;
         pthread_mutex_lock(&g_audio.mtx);
-        pcm_unref(g_audio.nodes[id].pcm);
-        g_audio.nodes[id].pcm = b;
-        g_audio.nodes[id].buf_pos = 0.0;
+        if (g_audio.nodes[id].alive && g_audio.nodes[id].kind == ANODE_BUF) {
+            old = g_audio.nodes[id].pcm;
+            g_audio.nodes[id].pcm = b;
+            g_audio.nodes[id].buf_pos = 0.0;
+        } else {
+            old = b;
+        }
         pthread_mutex_unlock(&g_audio.mtx);
+        pcm_unref(old);
     }
     return JSValueMakeUndefined(ctx);
 }
@@ -598,6 +663,8 @@ static JSValueRef na_start_stop(JSContextRef ctx, JSObjectRef fn, JSObjectRef th
     int id = jsgl_to_i32(ctx, av[0]);
     int is_stop = jsgl_to_i32(ctx, av[1]);
     double when_s = jsgl_to_f64(ctx, av[2], 0.0);
+    if (!isfinite(when_s) || when_s < 0.0) when_s = 0.0;
+    if (when_s > 86400.0) when_s = 86400.0;
     if (!is_stop) audio_ensure_started();
     if (id > 0 && id < AUDIO_MAX_NODES) {
         uint64_t fr = when_s > 0.0 ? (uint64_t)llround(when_s * AUDIO_SR) : 0;
@@ -659,7 +726,7 @@ static const char *JSGL_AUDIO_JS =
 "  G.webkitAudioContext = G.AudioContext;\n"
 "})(globalThis);\n";
 
-void jsgl_audio_init(JSContextRef ctx) {
+void jsgl_audio_init(JSContextRef ctx, bool allow_audio) {
     if (!g_audio_inited) {
         memset(&g_audio, 0, sizeof(g_audio));
         pthread_mutex_init(&g_audio.mtx, NULL);
@@ -667,6 +734,7 @@ void jsgl_audio_init(JSContextRef ctx) {
         g_audio.nodes[0].alive = true;
         g_audio_inited = true;
     }
+    g_audio.allow_audio = allow_audio;
     JSObjectRef global = JSContextGetGlobalObject(ctx);
     jsgl_set_fn(ctx, global, "__jsgl_a_time", na_current_time);
     jsgl_set_fn(ctx, global, "__jsgl_a_resume", na_resume);
@@ -694,8 +762,9 @@ void jsgl_audio_shutdown(void) {
         g_audio.loop = NULL;
         g_audio.stream = NULL;
     }
-    if (g_audio.pw_lib) { dlclose(g_audio.pw_lib); g_audio.pw_lib = NULL; }
+    /* Keep libpipewire mapped after pw_init() — SPA plugins/TLS hooks dangle on dlclose(). */
 #endif
+    pcm_drain_retired_main();
     pthread_mutex_lock(&g_audio.mtx);
     for (int i = 1; i < AUDIO_MAX_NODES; i++) {
         if (g_audio.nodes[i].pcm) { pcm_unref(g_audio.nodes[i].pcm); g_audio.nodes[i].pcm = NULL; }
@@ -706,7 +775,7 @@ void jsgl_audio_shutdown(void) {
 
 /* Pure CPU unit test: renders a real PolyBLEP sawtooth -> lowpass -> gain ramp block with zero PipeWire */
 bool jsgl_audio_self_test(JSContextRef ctx) {
-    jsgl_audio_init(ctx);
+    jsgl_audio_init(ctx, false);
     g_audio.pw_tried = true; /* Prevent opening real PipeWire stream during headless self-test */
     const char *sc =
         "(function(){\n"
@@ -719,6 +788,8 @@ bool jsgl_audio_self_test(JSContextRef ctx) {
         "  const buf = ac.createBuffer(1, 256, 48000);\n"
         "  const ch = buf.getChannelData(0); for (let i = 0; i < 256; i++) ch[i] = 0.1 * Math.sin(i * 0.2);\n"
         "  const bs = ac.createBufferSource(); bs.buffer = buf; bs.connect(ac.destination); bs.start(0);\n"
+        "  /* NaN/Inf resilience check */\n"
+        "  const bad = ac.createGain(); bad.gain.value = Infinity; bad.connect(ac.destination); bad.disconnect();\n"
         "})();\n";
     JSStringRef code = JSStringCreateWithUTF8CString(sc);
     JSValueRef exc = NULL;
@@ -727,7 +798,7 @@ bool jsgl_audio_self_test(JSContextRef ctx) {
     if (exc) { jsgl_log_exception(ctx, exc, "audio_self_test"); return false; }
 
     float stereo[256 * 2];
-    audio_render_block(stereo, 256);
+    audio_render_block(stereo, 256, false);
     float peak = 0.0f;
     for (int i = 0; i < 512; i++) {
         if (!isfinite(stereo[i]) || fabsf(stereo[i]) > 1.0f) return false;

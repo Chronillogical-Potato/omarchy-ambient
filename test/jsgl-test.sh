@@ -54,6 +54,27 @@ if ! (cd "$ROOT" && "$BIN" --probe "$TMP/good_vibes.html"); then
   echo "FAIL: --probe rejected supported Worker + AudioContext + innerHTML" >&2; exit 1
 fi
 
+cat >"$TMP/bad_window_fetch.html" <<'EOF'
+<!doctype html><html><body><script>window.fetch('/api/data');</script></body></html>
+EOF
+if (cd "$ROOT" && "$BIN" --probe "$TMP/bad_window_fetch.html" 2>/dev/null); then
+  echo "FAIL: --probe accepted window.fetch()" >&2; exit 1
+fi
+
+cat >"$TMP/bad_three_texloader.html" <<'EOF'
+<!doctype html><html><body><script>const l = new THREE.TextureLoader();</script></body></html>
+EOF
+if (cd "$ROOT" && "$BIN" --probe "$TMP/bad_three_texloader.html" 2>/dev/null); then
+  echo "FAIL: --probe accepted THREE.TextureLoader" >&2; exit 1
+fi
+
+cat >"$TMP/bad_inner_img.html" <<'EOF'
+<!doctype html><html><body><script>document.body.innerHTML = '<img src="a.png">';</script></body></html>
+EOF
+if (cd "$ROOT" && "$BIN" --probe "$TMP/bad_inner_img.html" 2>/dev/null); then
+  echo "FAIL: --probe accepted innerHTML <img>" >&2; exit 1
+fi
+
 cat >"$TMP/bad_jail.html" <<'EOF'
 <!doctype html><html><body><script type="module">import '/_ambient/../../../../etc/passwd';</script></body></html>
 EOF
@@ -90,6 +111,13 @@ XDG_CACHE_HOME="$TMP/cache" bash -c '
   printf "ok\n" >"$stamp"
   got=$(OMARCHY_AMBIENT_WEB_MODE=vibes web_jsgl index.html)
   [[ $got == "'"$BIN"'" ]] || { echo "FAIL: vibes did not route through jsgl, got $got" >&2; exit 1; }
+  printf "ok\n" >"$stamp"
+
+  # Fallback stamp blocks jsgl unless explicitly forced via engine=jsgl
+  printf "fallback\n" >"$stamp"
+  if web_jsgl index.html >/dev/null 2>&1; then echo "FAIL: fallback stamp not respected" >&2; exit 1; fi
+  got=$(OMARCHY_AMBIENT_WEB_ENGINE=jsgl web_jsgl index.html)
+  [[ $got == "'"$BIN"'" ]] || { echo "FAIL: forced engine=jsgl ignored, got $got" >&2; exit 1; }
   printf "ok\n" >"$stamp"
 
   # Previews, posters, engine=webkitgtk, and NVIDIA-only must fail closed

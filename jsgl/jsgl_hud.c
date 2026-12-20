@@ -37,6 +37,7 @@ typedef struct {
     int card_w, card_h;
     float card_x, card_y;
     bool has_scrim;
+    bool is_dialog;
     float scrim_rgba[4];
     bool has_bar;
     bool has_card;
@@ -108,9 +109,9 @@ static bool el_is_hidden(JSContextRef ctx, JSObjectRef el) {
     return false;
 }
 
-/* Recursively collect visible inner text of a DOM subtree */
-static void collect_text_rec(JSContextRef ctx, JSObjectRef el, bool skip_buttons, bool hud_root, char *out, size_t cap, size_t *len) {
-    if (!el || el_is_hidden(ctx, el)) return;
+/* Recursively collect visible inner text of a DOM subtree (depth-capped + UTF-8 safe) */
+static void collect_text_rec(JSContextRef ctx, JSObjectRef el, bool skip_buttons, bool hud_root, int depth, char *out, size_t cap, size_t *len) {
+    if (!el || depth > 32 || el_is_hidden(ctx, el)) return;
     char *tag = jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, el, "tagName"));
     bool skip = (tag && (strcmp(tag, "SVG") == 0 || strcmp(tag, "PATH") == 0 || strcmp(tag, "SCRIPT") == 0 || strcmp(tag, "STYLE") == 0 ||
                          (skip_buttons && strcmp(tag, "BUTTON") == 0)));
@@ -138,6 +139,9 @@ static void collect_text_rec(JSContextRef ctx, JSObjectRef el, bool skip_buttons
                 prev_sp = false;
             }
         }
+        /* Trim incomplete trailing UTF-8 multibyte sequence if truncated */
+        while (*len > 0 && ((unsigned char)out[*len - 1] & 0xC0) == 0x80) (*len)--;
+        if (*len > 0 && ((unsigned char)out[*len - 1] & 0x80) != 0) (*len)--;
         out[*len] = '\0';
     }
     free(tc);
@@ -150,7 +154,7 @@ static void collect_text_rec(JSContextRef ctx, JSObjectRef el, bool skip_buttons
         JSValueRef child = JSObjectGetPropertyAtIndex(ctx, ch, i, NULL);
         if (child && JSValueIsObject(ctx, child)) {
             if (*len > 0 && out[*len - 1] != ' ' && *len + 1 < cap) { out[(*len)++] = ' '; out[*len] = '\0'; }
-            collect_text_rec(ctx, (JSObjectRef)child, skip_buttons, false, out, cap, len);
+            collect_text_rec(ctx, (JSObjectRef)child, skip_buttons, false, depth + 1, out, cap, len);
         }
     }
 }
@@ -158,7 +162,7 @@ static void collect_text_rec(JSContextRef ctx, JSObjectRef el, bool skip_buttons
 static void collect_text(JSContextRef ctx, JSObjectRef el, char *out, size_t cap) {
     size_t len = 0;
     out[0] = '\0';
-    collect_text_rec(ctx, el, false, false, out, cap, &len);
+    collect_text_rec(ctx, el, false, false, 0, out, cap, &len);
     while (len > 0 && out[len - 1] == ' ') out[--len] = '\0';
 }
 
@@ -173,7 +177,7 @@ static void collect_hud_summary(JSContextRef ctx, JSObjectRef hud_el, char *out,
         JSValueRef child = JSObjectGetPropertyAtIndex(ctx, ch, i, NULL);
         if (child && JSValueIsObject(ctx, child)) {
             if (len > 0 && out[len - 1] != ' ' && len + 1 < cap) { out[len++] = ' '; out[len] = '\0'; }
-            collect_text_rec(ctx, (JSObjectRef)child, true, true, out, cap, &len);
+            collect_text_rec(ctx, (JSObjectRef)child, true, true, 0, out, cap, &len);
         }
     }
     while (len > 0 && out[len - 1] == ' ') out[--len] = '\0';
@@ -193,7 +197,8 @@ static void hash_str(uint64_t *h, const char *s) {
 static void hash_dom_rec(JSContextRef ctx, JSObjectRef el, uint64_t *h, int depth) {
     if (!el || depth > 12) return;
     char *tag = jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, el, "tagName"));
-    if (tag && (strcmp(tag, "CANVAS") == 0 || strcmp(tag, "SCRIPT") == 0 || strcmp(tag, "STYLE") == 0)) {
+    if (tag && (strcmp(tag, "CANVAS") == 0 || strcmp(tag, "SVG") == 0 || strcmp(tag, "PATH") == 0 ||
+                strcmp(tag, "SCRIPT") == 0 || strcmp(tag, "STYLE") == 0)) {
         free(tag);
         return;
     }
@@ -203,7 +208,8 @@ static void hash_dom_rec(JSContextRef ctx, JSObjectRef el, uint64_t *h, int dept
     hash_str(h, cn);
     free(cn);
     bool hid = el_is_hidden(ctx, el);
-    *h ^= (uint64_t)hid;
+    bool dis = jsgl_to_bool(ctx, jsgl_get_prop(ctx, el, "disabled"));
+    *h ^= (uint64_t)(hid | (dis << 1));
     *h *= 1099511628211ULL;
     if (hid) return;
     char *tc = jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, el, "textContent"));
@@ -311,11 +317,13 @@ static int draw_pango_text(cairo_t *cr, const char *text, const char *font_str,
 }
 
 static void upload_cairo_surface_to_tex(cairo_surface_t *surf, GLuint *tex, int *out_w, int *out_h) {
+    if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) return;
     cairo_surface_flush(surf);
     int w = cairo_image_surface_get_width(surf);
     int h = cairo_image_surface_get_height(surf);
     int stride = cairo_image_surface_get_stride(surf);
     const uint8_t *src = cairo_image_surface_get_data(surf);
+    if (!src || w <= 0 || h <= 0) return;
     uint8_t *rgba = malloc((size_t)w * (size_t)h * 4);
     if (!rgba) return;
     /* Keep Cairo's premultiplied alpha for GL_ONE, GL_ONE_MINUS_SRC_ALPHA blending; only swap B<->R */
@@ -361,9 +369,9 @@ static void hud_clear_hits(JSContextRef ctx) {
     g_hud.hit_count = 0;
 }
 
-/* Collect interactive buttons inside a subtree */
-static void collect_buttons(JSContextRef ctx, JSObjectRef el, JSObjectRef *out, int *cnt, int max_n) {
-    if (!el || el_is_hidden(ctx, el) || *cnt >= max_n) return;
+/* Collect interactive buttons inside a subtree (depth-capped) */
+static void collect_buttons_rec(JSContextRef ctx, JSObjectRef el, JSObjectRef *out, int *cnt, int max_n, int depth) {
+    if (!el || depth > 32 || el_is_hidden(ctx, el) || *cnt >= max_n) return;
     char *tag = jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, el, "tagName"));
     bool is_btn = (tag && strcmp(tag, "BUTTON") == 0);
     free(tag);
@@ -377,8 +385,12 @@ static void collect_buttons(JSContextRef ctx, JSObjectRef el, JSObjectRef *out, 
     uint32_t n = jsgl_to_u32(ctx, jsgl_get_prop(ctx, ch, "length"));
     for (uint32_t i = 0; i < n && *cnt < max_n; i++) {
         JSValueRef child = JSObjectGetPropertyAtIndex(ctx, ch, i, NULL);
-        if (child && JSValueIsObject(ctx, child)) collect_buttons(ctx, (JSObjectRef)child, out, cnt, max_n);
+        if (child && JSValueIsObject(ctx, child)) collect_buttons_rec(ctx, (JSObjectRef)child, out, cnt, max_n, depth + 1);
     }
+}
+
+static void collect_buttons(JSContextRef ctx, JSObjectRef el, JSObjectRef *out, int *cnt, int max_n) {
+    collect_buttons_rec(ctx, el, out, cnt, max_n, 0);
 }
 
 static void button_label(JSContextRef ctx, JSObjectRef btn, char *out, size_t cap) {
@@ -407,6 +419,7 @@ static void hud_rebuild(JSContextRef ctx, const OmTheme *theme, int win_w, int w
     g_hud.has_bar = false;
     g_hud.has_card = false;
     g_hud.has_scrim = false;
+    g_hud.is_dialog = false;
 
     double bg_r, bg_g, bg_b, fg_r, fg_g, fg_b, ac_r, ac_g, ac_b;
     hex_to_rgb(theme_tok(theme, "background", "#0f141e"), &bg_r, &bg_g, &bg_b);
@@ -539,6 +552,7 @@ static void hud_rebuild(JSContextRef ctx, const OmTheme *theme, int win_w, int w
     if (!modal) modal = find_visible_overlay(ctx, "screen");
     if (modal) {
         g_hud.has_scrim = true;
+        g_hud.is_dialog = is_dialog;
         g_hud.scrim_rgba[0] = (float)(is_dialog ? 0.0 : bg_r);
         g_hud.scrim_rgba[1] = (float)(is_dialog ? 0.0 : bg_g);
         g_hud.scrim_rgba[2] = (float)(is_dialog ? 0.0 : bg_b);
@@ -780,7 +794,10 @@ void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int 
     GLboolean prev_depth = glIsEnabled(GL_DEPTH_TEST);
     GLboolean prev_cull = glIsEnabled(GL_CULL_FACE);
     GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+    GLboolean prev_stencil = glIsEnabled(GL_STENCIL_TEST);
+    GLboolean prev_cmask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
     GLint prev_src_rgb = 0, prev_dst_rgb = 0, prev_src_a = 0, prev_dst_a = 0;
+    GLint prev_eq_rgb = GL_FUNC_ADD, prev_eq_a = GL_FUNC_ADD;
     glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
@@ -793,6 +810,9 @@ void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int 
     glGetIntegerv(GL_BLEND_DST_RGB, &prev_dst_rgb);
     glGetIntegerv(GL_BLEND_SRC_ALPHA, &prev_src_a);
     glGetIntegerv(GL_BLEND_DST_ALPHA, &prev_dst_a);
+    glGetIntegerv(GL_BLEND_EQUATION_RGB, &prev_eq_rgb);
+    glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &prev_eq_a);
+    glGetBooleanv(GL_COLOR_WRITEMASK, prev_cmask);
 
     if (h != g_hud.last_hash || logical_w != g_hud.last_w || logical_h != g_hud.last_h) {
         g_hud.last_hash = h;
@@ -804,10 +824,13 @@ void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int 
     if ((g_hud.has_scrim || g_hud.has_bar || g_hud.has_card) && hud_ensure_gl()) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glViewport(0, 0, buf_w, buf_h);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
         glDisable(GL_CULL_FACE);
         glDisable(GL_SCISSOR_TEST);
         glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(g_hud.prog);
         glBindVertexArray(g_hud.vao);
@@ -827,15 +850,18 @@ void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int 
     /* Restore Three.js GL state identically */
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_fbo);
     glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    glColorMask(prev_cmask[0], prev_cmask[1], prev_cmask[2], prev_cmask[3]);
     glUseProgram((GLuint)prev_prog);
     glBindVertexArray((GLuint)prev_vao);
     glBindBuffer(GL_ARRAY_BUFFER, (GLuint)prev_vbo);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex0);
     glActiveTexture((GLenum)prev_active);
+    glBlendEquationSeparate((GLenum)prev_eq_rgb, (GLenum)prev_eq_a);
     glBlendFuncSeparate((GLenum)prev_src_rgb, (GLenum)prev_dst_rgb, (GLenum)prev_src_a, (GLenum)prev_dst_a);
     if (prev_blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
     if (prev_depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    if (prev_stencil) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST);
     if (prev_cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
     if (prev_scissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
 }
@@ -867,7 +893,8 @@ bool jsgl_hud_on_pointer_click(JSContextRef ctx, double x, double y) {
             return true; /* Consumed by HUD button; do not leak to 3D canvas */
         }
     }
-    return g_hud.has_scrim; /* Modal scrim blocks clicks to 3D canvas */
+    /* Only true modal .dialog blocks clicks to 3D canvas; .screen has pointer-events:none so click-to-start works */
+    return g_hud.is_dialog;
 }
 
 void jsgl_hud_invalidate(void) {

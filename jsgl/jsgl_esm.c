@@ -1109,14 +1109,29 @@ static bool probe_scan_js_tokens(const char *src, size_t len, bool is_library,
             i += (i + 1 < len) ? 2 : 1;
             continue;
         }
-        /* Skip string literals */
+        /* Scan string literals for unsupported HTML media/frame tags (e.g. innerHTML='<img...>') */
         if (c == '\'' || c == '"' || c == '`') {
             char q = c;
             i++;
+            size_t str_start = i;
             while (i < len && src[i] != q) {
                 if (src[i] == '\\' && i + 1 < len) { i += 2; continue; }
                 if (q != '`' && (src[i] == '\n' || src[i] == '\r')) break;
                 i++;
+            }
+            size_t slen = i - str_start;
+            for (size_t k = 0; k + 4 < slen; k++) {
+                if (src[str_start + k] == '<') {
+                    const char *t = src + str_start + k + 1;
+                    size_t rem = slen - k - 1;
+                    if ((rem >= 4 && strncasecmp(t, "img", 3) == 0 && (isspace((unsigned char)t[3]) || t[3] == '>' || t[3] == '/')) ||
+                        (rem >= 6 && strncasecmp(t, "video", 5) == 0 && (isspace((unsigned char)t[5]) || t[5] == '>' || t[5] == '/')) ||
+                        (rem >= 6 && strncasecmp(t, "audio", 5) == 0 && (isspace((unsigned char)t[5]) || t[5] == '>' || t[5] == '/')) ||
+                        (rem >= 7 && strncasecmp(t, "iframe", 6) == 0 && (isspace((unsigned char)t[6]) || t[6] == '>' || t[6] == '/'))) {
+                        snprintf(reason, rsz, "uses unsupported media/frame tag in HTML string");
+                        return false;
+                    }
+                }
             }
             if (i < len) i++;
             continue;
@@ -1127,18 +1142,32 @@ static bool probe_scan_js_tokens(const char *src, size_t len, bool is_library,
             i++;
             while (i < len && is_ident_char(src[i])) i++;
             size_t tlen = i - start;
-            /* Check if preceded by '.' (property access, not standalone global) */
+            /* Check if preceded by '.' and identify the receiver (window/self/globalThis/THREE) */
             bool is_prop = false;
+            bool is_global_or_three = false;
             size_t p = start;
             while (p > 0 && isspace((unsigned char)src[p - 1])) p--;
-            if (p > 0 && src[p - 1] == '.') is_prop = true;
+            if (p > 0 && src[p - 1] == '.') {
+                is_prop = true;
+                size_t r_end = p - 1;
+                while (r_end > 0 && isspace((unsigned char)src[r_end - 1])) r_end--;
+                size_t r_start = r_end;
+                while (r_start > 0 && is_ident_char(src[r_start - 1])) r_start--;
+                size_t rlen = r_end - r_start;
+                if ((rlen == 6 && memcmp(src + r_start, "window", 6) == 0) ||
+                    (rlen == 4 && memcmp(src + r_start, "self", 4) == 0) ||
+                    (rlen == 10 && memcmp(src + r_start, "globalThis", 10) == 0) ||
+                    (rlen == 5 && memcmp(src + r_start, "THREE", 5) == 0)) {
+                    is_global_or_three = true;
+                }
+            }
 
             /* Peek next non-space char */
             size_t nxt = i;
             while (nxt < len && isspace((unsigned char)src[nxt])) nxt++;
             char nc = (nxt < len) ? src[nxt] : 0;
 
-            if (!is_prop) {
+            if (!is_prop || is_global_or_three) {
                 if (tlen == 5 && memcmp(src + start, "fetch", 5) == 0 && nc == '(') {
                     snprintf(reason, rsz, "uses unsupported fetch()");
                     return false;
@@ -1163,11 +1192,19 @@ static bool probe_scan_js_tokens(const char *src, size_t len, bool is_library,
                     snprintf(reason, rsz, "uses unsupported Image()");
                     return false;
                 }
+                if (tlen == 5 && memcmp(src + start, "Audio", 5) == 0 && nc == '(') {
+                    snprintf(reason, rsz, "uses unsupported Audio()");
+                    return false;
+                }
                 if (tlen == 13 && memcmp(src + start, "TextureLoader", 13) == 0) {
                     snprintf(reason, rsz, "uses unsupported TextureLoader");
                     return false;
                 }
-                if (tlen == 6 && memcmp(src + start, "import", 6) == 0 && nc == '(') {
+                if (tlen == 10 && memcmp(src + start, "GLTFLoader", 10) == 0) {
+                    snprintf(reason, rsz, "uses unsupported GLTFLoader");
+                    return false;
+                }
+                if (!is_prop && tlen == 6 && memcmp(src + start, "import", 6) == 0 && nc == '(') {
                     snprintf(reason, rsz, "uses unsupported dynamic import()");
                     return false;
                 }
@@ -1176,6 +1213,24 @@ static bool probe_scan_js_tokens(const char *src, size_t len, bool is_library,
                      (tlen == 18 && memcmp(src + start, "webkitAudioContext", 18) == 0))) {
                     snprintf(reason, rsz, "uses AudioContext when audio disabled");
                     return false;
+                }
+            }
+            if (is_prop && tlen == 13 && memcmp(src + start, "createElement", 13) == 0 && nc == '(') {
+                /* Reject document.createElement('img'|'video'|'audio'|'iframe') */
+                size_t qpos = nxt + 1;
+                while (qpos < len && isspace((unsigned char)src[qpos])) qpos++;
+                if (qpos < len && (src[qpos] == '\'' || src[qpos] == '"')) {
+                    char qc = src[qpos++];
+                    size_t es = qpos;
+                    while (qpos < len && src[qpos] != qc && qpos - es < 16) qpos++;
+                    size_t elen = qpos - es;
+                    if ((elen == 3 && strncasecmp(src + es, "img", 3) == 0) ||
+                        (elen == 5 && strncasecmp(src + es, "video", 5) == 0) ||
+                        (elen == 5 && strncasecmp(src + es, "audio", 5) == 0) ||
+                        (elen == 6 && strncasecmp(src + es, "iframe", 6) == 0)) {
+                        snprintf(reason, rsz, "uses unsupported createElement('%.*s')", (int)elen, src + es);
+                        return false;
+                    }
                 }
             }
             continue;
@@ -1468,7 +1523,7 @@ bool jsgl_esm_self_test(JSContextRef ctx) {
         }
     }
 
-    /* 4. Gate A --probe: must pass crystal-drift & signal-field, reject fetch/Worker */
+    /* 4. Gate A --probe: must pass crystal-drift & signal-field, reject fetch/SharedWorker */
     {
         struct stat st;
         if (stat("sources/crystal-drift/index.html", &st) == 0 && stat("web/lib/three/three.module.js", &st) == 0) {

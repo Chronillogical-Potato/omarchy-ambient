@@ -358,6 +358,14 @@ static JSValueRef native_set_inner_html(JSContextRef ctx, JSObjectRef fn, JSObje
     return JSValueMakeUndefined(ctx);
 }
 
+static JSValueRef native_tripwire(JSContextRef ctx, JSObjectRef fn, JSObjectRef th, size_t ac, const JSValueRef av[], JSValueRef *e) {
+    (void)fn; (void)th; (void)e;
+    char *reason = (ac >= 1) ? jsgl_val_to_cstr(ctx, av[0]) : strdup("unsupported runtime API");
+    jsgl_host_tripwire(reason);
+    free(reason);
+    return JSValueMakeUndefined(ctx);
+}
+
 static void init_storage_path(const char *html_path) {
     g_host.storage_path[0] = '\0';
     const char *xdg = getenv("XDG_STATE_HOME");
@@ -450,9 +458,9 @@ static JSValueRef native_ls_save(JSContextRef ctx, JSObjectRef fn, JSObjectRef t
             if (w <= 0) { ok = false; break; }
             off += (size_t)w;
         }
+        if (ok && fsync(fd) != 0) ok = false;
         close(fd);
-        if (ok) rename(tmp, g_host.storage_path);
-        else unlink(tmp);
+        if (!ok || rename(tmp, g_host.storage_path) != 0) unlink(tmp);
     }
     free(json);
     return JSValueMakeUndefined(ctx);
@@ -504,11 +512,19 @@ static const char *JSGL_BOOTSTRAP_JS =
 "  G.ResizeObserver = class ResizeObserver { constructor(cb){ this._cb = cb; } observe(){} unobserve(){} disconnect(){} };\n"
 "  G.MutationObserver = class MutationObserver { constructor(cb){ this._cb = cb; } observe(){} disconnect(){} takeRecords(){ return []; } };\n"
 "  G.getComputedStyle = function(el){ return (el && el.style) ? el.style : makeStyle(); };\n"
-"  G.Image = class Image { constructor(){ this.width = 0; this.height = 0; this.complete = false; } };\n"
+"  G.Image = class Image { constructor(){ __jsgl_tripwire('runtime Image() unsupported'); this.width = 0; this.height = 0; this.complete = false; } };\n"
 "  G.HTMLImageElement = G.Image;\n"
+"  G.fetch = function(){ __jsgl_tripwire('runtime fetch() unsupported'); return Promise.reject(new Error('fetch unsupported')); };\n"
 "  G.console = { log: __jsgl_log, warn: __jsgl_log, error: __jsgl_log, info: __jsgl_log, debug: function(){} };\n"
 "  G.history = { length: 2, back: function(){ __jsgl_quit(); } };\n"
 "  G.location = { href: 'ambient://index.html', hash: '', search: '', pathname: '/index.html', origin: 'ambient://' };\n"
+"  const _ss = Object.create(null);\n"
+"  G.sessionStorage = {\n"
+"    getItem(k){ return Object.prototype.hasOwnProperty.call(_ss, k) ? _ss[k] : null; },\n"
+"    setItem(k,v){ _ss[String(k)] = String(v); },\n"
+"    removeItem(k){ delete _ss[String(k)]; },\n"
+"    clear(){ for (const k in _ss) delete _ss[k]; }\n"
+"  };\n"
 "  const _ls = Object.create(null);\n"
 "  let _lsLoaded = false;\n"
 "  function _lsEnsure(){\n"
@@ -594,6 +610,8 @@ static const char *JSGL_BOOTSTRAP_JS =
 "      ev.preventDefault = ev.preventDefault || function(){ ev.defaultPrevented = true; };\n"
 "      ev.stopPropagation = ev.stopPropagation || function(){ ev._stopped = true; };\n"
 "      ev.stopImmediatePropagation = ev.stopImmediatePropagation || function(){ ev._stopped = true; ev._imm = true; };\n"
+"      const propFn = this['on' + ev.type];\n"
+"      if (typeof propFn === 'function') { propFn.call(this, ev); if (ev._imm) return !ev.defaultPrevented; }\n"
 "      const list = (this._ev[ev.type] || []).slice();\n"
 "      for (const h of list) { h.fn.call(this, ev); if (ev._imm) break; }\n"
 "      return !ev.defaultPrevented;\n"
@@ -602,8 +620,13 @@ static const char *JSGL_BOOTSTRAP_JS =
 "  const _winTarget = new EventTarget();\n"
 "  G.addEventListener = _winTarget.addEventListener.bind(_winTarget);\n"
 "  G.removeEventListener = _winTarget.removeEventListener.bind(_winTarget);\n"
-"  G.dispatchEvent = _winTarget.dispatchEvent.bind(_winTarget);\n"
+"  G.dispatchEvent = function(ev){\n"
+"    const pfn = G['on' + (ev && ev.type)];\n"
+"    if (typeof pfn === 'function') pfn.call(G, ev);\n"
+"    return _winTarget.dispatchEvent(ev);\n"
+"  };\n"
 "  G.Event = class Event { constructor(t, o={}){ this.type = t; Object.assign(this, o); } };\n"
+"  G.CustomEvent = class CustomEvent extends G.Event { constructor(t, o={}){ super(t, o); this.detail = o.detail !== undefined ? o.detail : null; } };\n"
 "  class Element extends EventTarget {\n"
 "    constructor(tag){\n"
 "      super();\n"
@@ -647,20 +670,51 @@ static const char *JSGL_BOOTSTRAP_JS =
 "    }\n"
 "    getAttribute(k){ return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }\n"
 "    removeAttribute(k){ delete this._attrs[k]; if (k === 'hidden') this.hidden = false; }\n"
-"    appendChild(el){ if (el && typeof el === 'object') { el.parentElement = this; el.parentNode = this; this.children.push(el); } return el; }\n"
+"    appendChild(el){ if (el && typeof el === 'object') { if (el.parentElement) el.remove(); el.parentElement = this; el.parentNode = this; this.children.push(el); } return el; }\n"
+"    removeChild(el){ const i = this.children.indexOf(el); if (i >= 0) { this.children.splice(i, 1); el.parentElement = null; el.parentNode = null; } return el; }\n"
+"    insertBefore(el, ref){ if (!el || typeof el !== 'object') return el; if (el.parentElement) el.remove(); el.parentElement = this; el.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; if (i >= 0) this.children.splice(i, 0, el); else this.children.push(el); return el; }\n"
+"    contains(other){ let n = other; while (n) { if (n === this) return true; n = n.parentElement; } return false; }\n"
 "    append(...els){ for (const el of els) this.appendChild(el); }\n"
-"    prepend(...els){ for (let i = els.length - 1; i >= 0; i--) { const el = els[i]; if (el && typeof el === 'object') { el.parentElement = this; el.parentNode = this; this.children.unshift(el); } } }\n"
-"    remove(){ if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter(c => c !== this); this.parentElement = null; } }\n"
-"    insertAdjacentHTML(){}\n"
+"    prepend(...els){ for (let i = els.length - 1; i >= 0; i--) { const el = els[i]; if (el && typeof el === 'object') { if (el.parentElement) el.remove(); el.parentElement = this; el.parentNode = this; this.children.unshift(el); } } }\n"
+"    remove(){ if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter(c => c !== this); this.parentElement = null; this.parentNode = null; } }\n"
+"    insertAdjacentHTML(){ __jsgl_tripwire('runtime insertAdjacentHTML unsupported'); }\n"
 "    setPointerCapture(){}\n"
 "    releasePointerCapture(){}\n"
 "    getContext(kind, attrs){ return __jsgl_get_context(this, kind, attrs); }\n"
 "    toDataURL(){ return 'data:image/png;base64,'; }\n"
 "    _match(sel){\n"
-"      sel = sel.trim(); if (!sel) return false;\n"
-"      if (sel.startsWith('#')) return this.id === sel.slice(1);\n"
-"      if (sel.startsWith('.')) return this.classList.contains(sel.slice(1));\n"
-"      return this.tagName === sel.toUpperCase();\n"
+"      sel = sel.trim(); if (!sel || this.tagName === '#TEXT') return false;\n"
+"      if (sel === '*') return true;\n"
+"      let i = 0; const n = sel.length;\n"
+"      /* Optional leading tag name */\n"
+"      let tagStart = 0;\n"
+"      while (i < n && /[A-Za-z0-9_-]/.test(sel[i])) i++;\n"
+"      if (i > tagStart && this.tagName !== sel.slice(tagStart, i).toUpperCase()) return false;\n"
+"      while (i < n) {\n"
+"        const ch = sel[i];\n"
+"        if (ch === '#') {\n"
+"          i++; const s = i; while (i < n && /[A-Za-z0-9_-]/.test(sel[i])) i++;\n"
+"          if (this.id !== sel.slice(s, i)) return false;\n"
+"        } else if (ch === '.') {\n"
+"          i++; const s = i; while (i < n && /[A-Za-z0-9_-]/.test(sel[i])) i++;\n"
+"          if (!this.classList.contains(sel.slice(s, i))) return false;\n"
+"        } else if (ch === '[') {\n"
+"          const end = sel.indexOf(']', i + 1); if (end < 0) return false;\n"
+"          const inner = sel.slice(i + 1, end).trim(); i = end + 1;\n"
+"          const eq = inner.indexOf('=');\n"
+"          if (eq < 0) {\n"
+"            if (!Object.prototype.hasOwnProperty.call(this._attrs, inner)) return false;\n"
+"          } else {\n"
+"            const ak = inner.slice(0, eq).trim();\n"
+"            let av = inner.slice(eq + 1).trim();\n"
+"            if ((av.startsWith('\"') && av.endsWith('\"')) || (av.startsWith(\"'\") && av.endsWith(\"'\"))) av = av.slice(1, -1);\n"
+"            if (this.getAttribute(ak) !== av) return false;\n"
+"          }\n"
+"        } else {\n"
+"          return false;\n"
+"        }\n"
+"      }\n"
+"      return true;\n"
 "    }\n"
 "    querySelectorAll(sel){\n"
 "      const parts = String(sel || '').split(',').map(s => s.trim()).filter(Boolean);\n"
@@ -688,6 +742,7 @@ static const char *JSGL_BOOTSTRAP_JS =
 "  doc.documentElement = docEl; doc.head = head; doc.body = body; doc.hidden = false; doc.visibilityState = 'visible';\n"
 "  doc.createElement = (tag) => new Element(tag);\n"
 "  doc.createElementNS = (ns, tag) => new Element(tag);\n"
+"  doc.createTextNode = (txt) => { const e = new Element('#text'); e.textContent = String(txt ?? ''); return e; };\n"
 "  doc.getElementById = (id) => {\n"
 "    const find = (n) => { if (n.id === id) return n; for (const c of n.children) { const r = find(c); if (r) return r; } return null; };\n"
 "    return find(docEl);\n"
@@ -727,8 +782,8 @@ static const char *JSGL_BOOTSTRAP_JS =
 "    if (!ev._stopped) doc.dispatchEvent(ev);\n"
 "    if (!ev._stopped) G.dispatchEvent(ev);\n"
 "  };\n"
-"  G.__jsgl_dispatch_key = function(type, code, key, repeat){\n"
-"    const ev = new Event(type, { code: code, key: key, repeat: !!repeat });\n"
+"  G.__jsgl_dispatch_key = function(type, code, key, repeat, shiftKey, ctrlKey, altKey, metaKey, keyCode){\n"
+"    const ev = new Event(type, { code: code, key: key, repeat: !!repeat, shiftKey: !!shiftKey, ctrlKey: !!ctrlKey, altKey: !!altKey, metaKey: !!metaKey, keyCode: keyCode|0, which: keyCode|0 });\n"
 "    G.dispatchEvent(ev); doc.dispatchEvent(ev);\n"
 "  };\n"
 "})(globalThis);\n";
@@ -867,23 +922,20 @@ static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, doubl
     setenv("GIO_USE_VFS", "local", 1);
 
     /* Configure JSC JIT tier BEFORE creating the VM/context */
+    long mem_kb = 0;
+    FILE *mf = fopen("/proc/meminfo", "r");
+    if (mf) {
+        char line[128];
+        while (fgets(line, sizeof(line), mf)) {
+            if (sscanf(line, "MemTotal: %ld kB", &mem_kb) == 1) break;
+        }
+        fclose(mf);
+    }
     JsglJitMode eff = jit_mode;
     if (eff == JSGL_JIT_AUTO) {
-        long mem_kb = 0;
-        FILE *mf = fopen("/proc/meminfo", "r");
-        if (mf) {
-            char line[128];
-            while (fgets(line, sizeof(line), mf)) {
-                if (sscanf(line, "MemTotal: %ld kB", &mem_kb) == 1) break;
-            }
-            fclose(mf);
-        }
-        if (mem_kb > 0 && mem_kb <= 4500000L) {
-            /* Baseline JIT gives +30% FPS on old low-RAM Intel (Mini 2012) for only +5 MiB PSS */
-            eff = JSGL_JIT_BASELINE;
-        } else {
-            eff = g_host.vibes_mode ? JSGL_JIT_BASELINE : JSGL_JIT_OFF;
-        }
+        /* Wallpapers stay on LLInt (JIT_OFF) across all RAM tiers for minimum PSS;
+         * Game Vibes & interactive screensavers use Baseline JIT for 50-60 FPS responsiveness. */
+        eff = (g_host.vibes_mode || g_host.screensaver) ? JSGL_JIT_BASELINE : JSGL_JIT_OFF;
     }
 
     if (eff == JSGL_JIT_OFF) {
@@ -892,7 +944,8 @@ static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, doubl
         jsc_options_set_boolean("useDFGJIT", FALSE);
         jsc_options_set_boolean("useFTLJIT", FALSE);
         jsc_options_set_boolean("useConcurrentJIT", FALSE);
-        jsc_options_set_uint("jitMemoryReservationSize", 4 * 1024 * 1024);
+        uint32_t jit_res = (mem_kb > 0 && mem_kb <= 4500000L) ? (2u * 1024u * 1024u) : (4u * 1024u * 1024u);
+        jsc_options_set_uint("jitMemoryReservationSize", jit_res);
     } else if (eff == JSGL_JIT_DFG) {
         jsc_options_set_boolean("useFTLJIT", FALSE);
         jsc_options_set_boolean("useConcurrentJIT", FALSE);
@@ -909,6 +962,7 @@ static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, doubl
     jsgl_set_fn(g_host.js, global, "__jsgl_canvas_resize", native_canvas_resize);
     jsgl_set_fn(g_host.js, global, "__jsgl_quit", native_quit);
     jsgl_set_fn(g_host.js, global, "__jsgl_set_inner_html", native_set_inner_html);
+    jsgl_set_fn(g_host.js, global, "__jsgl_tripwire", native_tripwire);
     jsgl_set_fn(g_host.js, global, "__jsgl_ls_load", native_ls_load);
     jsgl_set_fn(g_host.js, global, "__jsgl_ls_save", native_ls_save);
     jsgl_canvas2d_init_globals(g_host.js);
@@ -921,7 +975,7 @@ static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, doubl
         jsgl_log_exception(g_host.js, exc, "bootstrap");
         return false;
     }
-    jsgl_audio_init(g_host.js);
+    jsgl_audio_init(g_host.js, g_host.vibes_mode || g_host.screensaver);
     jsgl_set_num(g_host.js, global, "innerWidth", (double)logical_w);
     jsgl_set_num(g_host.js, global, "innerHeight", (double)logical_h);
     jsgl_set_num(g_host.js, global, "devicePixelRatio", scale);
@@ -1053,14 +1107,25 @@ static void on_ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t 
         JSValueMakeNumber(g_host.js, (double)g_ptr_buttons),
     };
     JSObjectCallAsFunction(g_host.js, g_host.ptr_dispatch_fn, NULL, 5, args, NULL);
+    if (js_btn == 0 && state == WL_POINTER_BUTTON_STATE_RELEASED) {
+        JSValueRef cargs[5] = {
+            jsgl_str(g_host.js, "click"),
+            JSValueMakeNumber(g_host.js, g_ptr_x),
+            JSValueMakeNumber(g_host.js, g_ptr_y),
+            JSValueMakeNumber(g_host.js, 0),
+            JSValueMakeNumber(g_host.js, (double)g_ptr_buttons),
+        };
+        JSObjectCallAsFunction(g_host.js, g_host.ptr_dispatch_fn, NULL, 5, cargs, NULL);
+    }
 }
 static void on_ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {
     (void)d; (void)p; (void)t;
     if (a != WL_POINTER_AXIS_VERTICAL_SCROLL || !g_host.js || !g_host.wheel_dispatch_fn) return;
+    /* Scale Wayland ~15px/notch to browser ~90-100px/notch for responsive 3D camera zoom */
     JSValueRef args[3] = {
         JSValueMakeNumber(g_host.js, g_ptr_x),
         JSValueMakeNumber(g_host.js, g_ptr_y),
-        JSValueMakeNumber(g_host.js, wl_fixed_to_double(v)),
+        JSValueMakeNumber(g_host.js, wl_fixed_to_double(v) * 6.0),
     };
     JSObjectCallAsFunction(g_host.js, g_host.wheel_dispatch_fn, NULL, 3, args, NULL);
 }
@@ -1080,8 +1145,8 @@ static void on_kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t f
     char *map = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (map == MAP_FAILED) return;
-    if (g_host.xkb_state) xkb_state_unref(g_host.xkb_state);
-    if (g_host.xkb_keymap) xkb_keymap_unref(g_host.xkb_keymap);
+    if (g_host.xkb_state) { xkb_state_unref(g_host.xkb_state); g_host.xkb_state = NULL; }
+    if (g_host.xkb_keymap) { xkb_keymap_unref(g_host.xkb_keymap); g_host.xkb_keymap = NULL; }
     g_host.xkb_keymap = xkb_keymap_new_from_string(g_host.xkb_ctx, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
     munmap(map, sz);
     if (g_host.xkb_keymap) g_host.xkb_state = xkb_state_new(g_host.xkb_keymap);
@@ -1139,13 +1204,35 @@ static void on_kb_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, 
     }
     const char *ev = (state == WL_KEYBOARD_KEY_STATE_PRESSED) ? "keydown" : "keyup";
     if (g_host.key_dispatch_fn) {
-        JSValueRef args[4] = {
+        bool sh = xkb_state_mod_name_is_active(g_host.xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
+        bool ct = xkb_state_mod_name_is_active(g_host.xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+        bool al = xkb_state_mod_name_is_active(g_host.xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0;
+        bool me = xkb_state_mod_name_is_active(g_host.xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0;
+        int kcode = 0;
+        if (sym == XKB_KEY_space) kcode = 32;
+        else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) kcode = 13;
+        else if (sym == XKB_KEY_Escape) kcode = 27;
+        else if (sym == XKB_KEY_BackSpace) kcode = 8;
+        else if (sym == XKB_KEY_Tab) kcode = 9;
+        else if (sym == XKB_KEY_Left) kcode = 37;
+        else if (sym == XKB_KEY_Up) kcode = 38;
+        else if (sym == XKB_KEY_Right) kcode = 39;
+        else if (sym == XKB_KEY_Down) kcode = 40;
+        else if (sym >= 'a' && sym <= 'z') kcode = (int)(sym - 32);
+        else if (sym >= 'A' && sym <= 'Z') kcode = (int)sym;
+        else if (sym >= '0' && sym <= '9') kcode = (int)sym;
+        JSValueRef args[9] = {
             jsgl_str(g_host.js, ev),
             jsgl_str(g_host.js, code_str),
             jsgl_str(g_host.js, key_str),
             JSValueMakeBoolean(g_host.js, false),
+            JSValueMakeBoolean(g_host.js, sh),
+            JSValueMakeBoolean(g_host.js, ct),
+            JSValueMakeBoolean(g_host.js, al),
+            JSValueMakeBoolean(g_host.js, me),
+            JSValueMakeNumber(g_host.js, (double)kcode),
         };
-        JSObjectCallAsFunction(g_host.js, g_host.key_dispatch_fn, NULL, 4, args, NULL);
+        JSObjectCallAsFunction(g_host.js, g_host.key_dispatch_fn, NULL, 9, args, NULL);
     }
 }
 static void on_kb_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
@@ -1354,9 +1441,10 @@ static void write_stamp(const char *status) {
     if (f) { fprintf(f, "%s\n", status); fclose(f); }
 }
 
-static int fallback_or_exit75(const char *reason) {
+static int fallback_or_exit75_ex(const char *reason, bool write_fb_stamp) {
     fprintf(stderr, "omarchy-ambient-jsgl: fallback (%s)\n", reason ? reason : "gate");
-    write_stamp("fallback");
+    if (write_fb_stamp) write_stamp("fallback");
+    else if (g_host.stamp_path[0]) unlink(g_host.stamp_path);
     teardown_host();
     if (g_host.fallback_bin[0] && access(g_host.fallback_bin, X_OK) == 0) {
         unsetenv("OMARCHY_AMBIENT_JSGL_FALLBACK");
@@ -1384,6 +1472,10 @@ static int fallback_or_exit75(const char *reason) {
     return 75;
 }
 
+static int fallback_or_exit75(const char *reason) {
+    return fallback_or_exit75_ex(reason, true);
+}
+
 /* ---- Pure CPU self-test (safe on NODE, zero GPU/Wayland) ---- */
 
 static int run_self_test(void) {
@@ -1393,6 +1485,37 @@ static int run_self_test(void) {
 
     if (!init_js_vm(JSGL_JIT_OFF, 1280, 720, 1.0)) { fprintf(stderr, "FAIL init_js_vm\n"); return 1; }
     printf("ok   JSC VM init (LLInt useJIT=0)\n");
+
+    /* Verify compound CSS selector matching ([data-do], [data-choice], tag.class) + click dispatch */
+    {
+        const char *dom_test =
+            "(function(){\n"
+            "  const d = document.createElement('div'); d.id = 'hud';\n"
+            "  d.innerHTML = '<button class=\"icon lit\" data-do=\"new\">New</button><button data-choice=\"hard\">Hard</button>';\n"
+            "  document.body.appendChild(d);\n"
+            "  const b1 = document.querySelectorAll('[data-do]');\n"
+            "  const b2 = document.querySelectorAll('button.lit[data-do=\"new\"]');\n"
+            "  const b3 = document.querySelectorAll('[data-choice=hard]');\n"
+            "  let clicked = '';\n"
+            "  if (b1.length !== 1 || b2.length !== 1 || b3.length !== 1) return false;\n"
+            "  b1[0].addEventListener('click', () => { clicked = b1[0].dataset.do; });\n"
+            "  __jsgl_dispatch_click(b1[0], 10, 10);\n"
+            "  let onhit = 0; b3[0].onclick = () => { onhit++; };\n"
+            "  __jsgl_dispatch_click(b3[0], 20, 20);\n"
+            "  d.remove();\n"
+            "  return clicked === 'new' && onhit === 1;\n"
+            "})();";
+        JSStringRef sc = JSStringCreateWithUTF8CString(dom_test);
+        JSValueRef exc = NULL;
+        JSValueRef res = JSEvaluateScript(g_host.js, sc, NULL, NULL, 1, &exc);
+        JSStringRelease(sc);
+        if (exc || !jsgl_to_bool(g_host.js, res)) {
+            if (exc) jsgl_log_exception(g_host.js, exc, "dom_selector_self_test");
+            fprintf(stderr, "FAIL dom_selector_self_test\n");
+            return 1;
+        }
+        printf("ok   DOM compound/[attr] selector + click/onclick dispatch\n");
+    }
 
     if (!jsgl_canvas2d_self_test(g_host.js)) { fprintf(stderr, "FAIL canvas2d_self_test\n"); return 1; }
     printf("ok   canvas2d Cairo gradient + Path2D + Pango measureText\n");
@@ -1513,7 +1636,8 @@ int main(int argc, char **argv) {
         snprintf(g_host.source_name, sizeof(g_host.source_name), "%s", getenv("OMARCHY_AMBIENT_SOURCE"));
     if (getenv("OMARCHY_AMBIENT_PLACEMENT") && strcmp(getenv("OMARCHY_AMBIENT_PLACEMENT"), "screensaver") == 0)
         g_host.screensaver = true;
-    if (getenv("OMARCHY_AMBIENT_WEB_MODE") && strcmp(getenv("OMARCHY_AMBIENT_WEB_MODE"), "vibes") == 0)
+    if ((getenv("OMARCHY_AMBIENT_WEB_MODE") && strcmp(getenv("OMARCHY_AMBIENT_WEB_MODE"), "vibes") == 0) ||
+        (getenv("OMARCHY_AMBIENT_SETTING_VIBES") && strcmp(getenv("OMARCHY_AMBIENT_SETTING_VIBES"), "1") == 0))
         g_host.vibes_mode = true;
     if (getenv("OMARCHY_AMBIENT_SETTING_FPS")) {
         int f = atoi(getenv("OMARCHY_AMBIENT_SETTING_FPS"));
@@ -1558,7 +1682,8 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
 
-    if (!init_wayland_and_egl()) return fallback_or_exit75("wayland/egl init failed");
+    /* Transient Wayland/EGL environment failures must NOT permanently poison the scene stamp */
+    if (!init_wayland_and_egl()) return fallback_or_exit75_ex("wayland/egl init failed", false);
     init_storage_path(html_path);
     if (!init_js_vm(jit_mode, g_host.logical_w, g_host.logical_h,
                     g_host.eff_scale > 0.0 ? g_host.eff_scale : g_host.scale)) {
@@ -1722,13 +1847,17 @@ int main(int argc, char **argv) {
             }
             double js_ms = jsgl_now_ms() - f0;
 
-            /* Gate B probation: verify WebGL2 context + draw call + 0 tripwires within 2s before presenting */
-            if (!g_host.probation_passed) {
+            /* Runtime tripwire check on EVERY frame (both during probation and after) */
+            {
                 const char *tw = g_host.tripwire_hit ? g_host.tripwire_reason : jsgl_webgl2_tripwire_reason(g_host.gl);
                 if (tw) {
                     close(tfd);
                     return fallback_or_exit75(tw);
                 }
+            }
+
+            /* Gate B probation: verify WebGL2 context + draw call within 2s before presenting */
+            if (!g_host.probation_passed) {
                 if (g_host.gl && jsgl_webgl2_draw_count(g_host.gl) > 0) {
                     g_host.probation_passed = true;
                     write_stamp("ok");

@@ -12,6 +12,7 @@
 
 #define JSGL_MAX_WORKERS 4
 #define JSGL_CLONE_MAX_DEPTH 32
+#define JSGL_CLONE_MAX_NODES 65536
 
 /* ---- Binary structuredClone (primitives, Arrays, plain Objects, ArrayBuffers, TypedArrays) ---- */
 
@@ -39,6 +40,7 @@ typedef struct JsglCloneMsg {
     ScBuf *bufs;
     size_t buf_count;
     size_t buf_cap;
+    size_t node_count;
     bool is_error;
     char *err_msg;
     struct JsglCloneMsg *next;
@@ -90,7 +92,8 @@ static int32_t sc_add_buf(JsglCloneMsg *m, const void *src, size_t byte_len) {
 }
 
 static bool sc_encode_val(JSContextRef ctx, JSValueRef v, JsglCloneMsg *m, int depth) {
-    if (depth > JSGL_CLONE_MAX_DEPTH) return sc_write_u8(m, SC_UNDEF);
+    if (depth > JSGL_CLONE_MAX_DEPTH || ++m->node_count > JSGL_CLONE_MAX_NODES)
+        return sc_write_u8(m, SC_UNDEF);
     if (!v || JSValueIsUndefined(ctx, v)) return sc_write_u8(m, SC_UNDEF);
     if (JSValueIsNull(ctx, v)) return sc_write_u8(m, SC_NULL);
     if (JSValueIsBoolean(ctx, v)) {
@@ -234,7 +237,7 @@ static JSValueRef sc_decode_val(JSContextRef ctx, ScReader *r, int depth) {
             uint32_t len = 0;
             if (!sc_read(r, &len, 4)) return JSValueMakeUndefined(ctx);
             JSObjectRef arr = JSObjectMakeArray(ctx, 0, NULL, NULL);
-            for (uint32_t i = 0; i < len; i++) {
+            for (uint32_t i = 0; i < len && r->pos < r->len; i++) {
                 JSValueRef elem = sc_decode_val(ctx, r, depth + 1);
                 JSObjectSetPropertyAtIndex(ctx, arr, i, elem, NULL);
             }
@@ -244,7 +247,7 @@ static JSValueRef sc_decode_val(JSContextRef ctx, ScReader *r, int depth) {
             uint32_t count = 0;
             if (!sc_read(r, &count, 4)) return JSValueMakeUndefined(ctx);
             JSObjectRef obj = JSObjectMake(ctx, NULL, NULL);
-            for (uint32_t i = 0; i < count; i++) {
+            for (uint32_t i = 0; i < count && r->pos < r->len; i++) {
                 uint32_t klen = 0;
                 if (!sc_read(r, &klen, 4) || r->pos + klen > r->len) break;
                 char *kb = malloc(klen + 1);
@@ -271,23 +274,41 @@ typedef struct JsglWorker {
     pthread_cond_t cv;
     JsglCloneMsg *in_head, *in_tail;
     JsglCloneMsg *out_head, *out_tail;
-    _Atomic bool terminated;
+    _Atomic int refs;             /* 1 for JS wrapper + 1 for running thread; last to 0 frees w */
+    _Atomic bool stop_requested;  /* Set ONLY by main thread terminate()/shutdown_all() */
+    _Atomic bool closing;         /* Set by worker self.close() or init error; drain still delivers queued msgs */
     char *script_code;
     char *source_url;
-    JSObjectRef main_obj; /* Protected on main ctx until terminated/shutdown */
+    JSObjectRef main_obj;         /* Protected on main ctx until terminated/shutdown */
     struct JsglWorker *next;
 } JsglWorker;
 
-static int g_worker_efd = -1;
+static _Atomic int g_worker_efd = -1;
 static JsglWorker *g_workers_head = NULL;
-static int g_active_workers = 0;
+static _Atomic int g_active_workers = 0;
 static JSClassRef g_worker_cls = NULL;
 static double g_worker_t0_ms = 0.0;
 
+static void worker_unref(JsglWorker *w) {
+    if (!w) return;
+    if (atomic_fetch_sub(&w->refs, 1) == 1) {
+        JsglCloneMsg *m = w->in_head;
+        JsglCloneMsg *o = w->out_head;
+        while (m) { JsglCloneMsg *nx = m->next; sc_msg_free(m); m = nx; }
+        while (o) { JsglCloneMsg *nx = o->next; sc_msg_free(o); o = nx; }
+        pthread_cond_destroy(&w->cv);
+        pthread_mutex_destroy(&w->mtx);
+        free(w->script_code);
+        free(w->source_url);
+        free(w);
+    }
+}
+
 static void wake_main_loop(void) {
-    if (g_worker_efd >= 0) {
+    int efd = atomic_load_explicit(&g_worker_efd, memory_order_relaxed);
+    if (efd >= 0) {
         uint64_t one = 1;
-        if (write(g_worker_efd, &one, sizeof(one)) < 0) {}
+        if (write(efd, &one, sizeof(one)) < 0) {}
     }
 }
 
@@ -316,7 +337,8 @@ static JSValueRef w_native_post_message(JSContextRef ctx, JSObjectRef fn, JSObje
                                         size_t ac, const JSValueRef av[], JSValueRef *e) {
     (void)fn; (void)th; (void)e;
     JsglWorker *w = tls_worker;
-    if (!w || atomic_load(&w->terminated) || ac < 1) return JSValueMakeUndefined(ctx);
+    if (!w || atomic_load(&w->stop_requested) || atomic_load(&w->closing) || ac < 1)
+        return JSValueMakeUndefined(ctx);
     JsglCloneMsg *m = calloc(1, sizeof(*m));
     if (!m) return JSValueMakeUndefined(ctx);
     if (!sc_encode_val(ctx, av[0], m, 0)) {
@@ -336,7 +358,7 @@ static JSValueRef w_native_perf_now(JSContextRef ctx, JSObjectRef fn, JSObjectRe
 static JSValueRef w_native_close(JSContextRef ctx, JSObjectRef fn, JSObjectRef th,
                                  size_t ac, const JSValueRef av[], JSValueRef *e) {
     (void)fn; (void)th; (void)ac; (void)av; (void)e;
-    if (tls_worker) atomic_store(&tls_worker->terminated, true);
+    if (tls_worker) atomic_store(&tls_worker->closing, true);
     return JSValueMakeUndefined(ctx);
 }
 
@@ -402,16 +424,16 @@ static void *worker_thread_main(void *arg) {
         jsgl_log_exception(ctx, exc, "worker-init");
         worker_push_error(w, es);
         free(es);
-        atomic_store(&w->terminated, true);
+        atomic_store(&w->closing, true);
     }
 
     JSObjectRef deliver_fn = (JSObjectRef)jsgl_get_prop(ctx, global, "__w_deliver");
     int processed = 0;
     bool idle_trimmed = false;
 
-    while (!atomic_load(&w->terminated)) {
+    while (!atomic_load(&w->stop_requested) && !atomic_load(&w->closing)) {
         pthread_mutex_lock(&w->mtx);
-        if (!w->in_head && !atomic_load(&w->terminated)) {
+        if (!w->in_head && !atomic_load(&w->stop_requested) && !atomic_load(&w->closing)) {
             if (!idle_trimmed && processed > 0) {
                 /* Wait 200ms; if still idle (e.g. checkmate finished sculpting all 78 jobs), compact heap! */
                 struct timespec ts;
@@ -419,7 +441,7 @@ static void *worker_thread_main(void *arg) {
                 ts.tv_nsec += 200000000L;
                 if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
                 int rc = pthread_cond_timedwait(&w->cv, &w->mtx, &ts);
-                if (rc == ETIMEDOUT && !w->in_head && !atomic_load(&w->terminated)) {
+                if (rc == ETIMEDOUT && !w->in_head && !atomic_load(&w->stop_requested) && !atomic_load(&w->closing)) {
                     pthread_mutex_unlock(&w->mtx);
                     JSGarbageCollect(ctx);
 #ifdef __GLIBC__
@@ -470,6 +492,8 @@ static void *worker_thread_main(void *arg) {
     malloc_trim(0);
 #endif
     tls_worker = NULL;
+    atomic_fetch_sub(&g_active_workers, 1);
+    worker_unref(w);
     return NULL;
 }
 
@@ -477,16 +501,16 @@ static void *worker_thread_main(void *arg) {
 
 static void worker_terminate_impl(JSContextRef main_ctx, JsglWorker *w) {
     if (!w) return;
-    bool was = atomic_exchange(&w->terminated, true);
+    bool was = atomic_exchange(&w->stop_requested, true);
     if (!was) {
         pthread_mutex_lock(&w->mtx);
         pthread_cond_broadcast(&w->cv);
         pthread_mutex_unlock(&w->mtx);
         if (w->thread_started) {
-            pthread_join(w->thread, NULL);
+            /* Non-blocking detach: thread owns its own refcount and frees w safely on exit */
+            pthread_detach(w->thread);
             w->thread_started = false;
         }
-        if (g_active_workers > 0) g_active_workers--;
         if (w->main_obj && main_ctx) {
             JSValueUnprotect(main_ctx, w->main_obj);
             w->main_obj = NULL;
@@ -505,7 +529,8 @@ static JSValueRef main_worker_post_message(JSContextRef ctx, JSObjectRef fn, JSO
                                            size_t ac, const JSValueRef av[], JSValueRef *e) {
     (void)fn; (void)e;
     JsglWorker *w = JSObjectGetPrivate(th);
-    if (!w || atomic_load(&w->terminated) || ac < 1) return JSValueMakeUndefined(ctx);
+    if (!w || atomic_load(&w->stop_requested) || atomic_load(&w->closing) || ac < 1)
+        return JSValueMakeUndefined(ctx);
     JsglCloneMsg *m = calloc(1, sizeof(*m));
     if (!m) return JSValueMakeUndefined(ctx);
     if (!sc_encode_val(ctx, av[0], m, 0)) {
@@ -540,11 +565,7 @@ static void main_worker_finalize(JSObjectRef obj) {
         pp = &(*pp)->next;
     }
     worker_terminate_impl(NULL, w);
-    pthread_cond_destroy(&w->cv);
-    pthread_mutex_destroy(&w->mtx);
-    free(w->script_code);
-    free(w->source_url);
-    free(w);
+    worker_unref(w);
 }
 
 static JSStaticFunction g_worker_fns[] = {
@@ -561,7 +582,7 @@ static JSObjectRef main_worker_construct(JSContextRef ctx, JSObjectRef ctor, siz
         *exc = JSObjectMakeError(ctx, 1, a, NULL);
         return NULL;
     }
-    if (g_active_workers >= JSGL_MAX_WORKERS) {
+    if (atomic_load(&g_active_workers) >= JSGL_MAX_WORKERS) {
         JSValueRef a[1] = { jsgl_str(ctx, "Worker pool limit reached") };
         *exc = JSObjectMakeError(ctx, 1, a, NULL);
         return NULL;
@@ -589,9 +610,18 @@ static JSObjectRef main_worker_construct(JSContextRef ctx, JSObjectRef ctor, siz
     }
 
     JsglWorker *w = calloc(1, sizeof(*w));
+    if (!w) {
+        free(code);
+        free(url);
+        JSValueRef a[1] = { jsgl_str(ctx, "Worker: out of memory") };
+        *exc = JSObjectMakeError(ctx, 1, a, NULL);
+        return NULL;
+    }
     pthread_mutex_init(&w->mtx, NULL);
     pthread_cond_init(&w->cv, NULL);
-    atomic_init(&w->terminated, false);
+    atomic_init(&w->refs, 1); /* JS wrapper ref */
+    atomic_init(&w->stop_requested, false);
+    atomic_init(&w->closing, false);
     w->script_code = code;
     w->source_url = url;
 
@@ -607,11 +637,14 @@ static JSObjectRef main_worker_construct(JSContextRef ctx, JSObjectRef ctor, siz
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 2 * 1024 * 1024); /* 2 MiB stack for deep JSC/SDF recursion */
+    atomic_fetch_add(&w->refs, 1); /* Thread ref */
+    atomic_fetch_add(&g_active_workers, 1);
     if (pthread_create(&w->thread, &attr, worker_thread_main, w) == 0) {
         w->thread_started = true;
-        g_active_workers++;
     } else {
-        atomic_store(&w->terminated, true);
+        atomic_fetch_sub(&g_active_workers, 1);
+        atomic_fetch_sub(&w->refs, 1);
+        atomic_store(&w->stop_requested, true);
         JSValueUnprotect(ctx, obj);
         w->main_obj = NULL;
     }
@@ -621,8 +654,10 @@ static JSObjectRef main_worker_construct(JSContextRef ctx, JSObjectRef ctor, siz
 
 int jsgl_worker_init(JSContextRef ctx, double t0_ms) {
     g_worker_t0_ms = t0_ms;
-    if (g_worker_efd < 0) {
-        g_worker_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    int efd = atomic_load(&g_worker_efd);
+    if (efd < 0) {
+        efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        atomic_store(&g_worker_efd, efd);
     }
     if (!g_worker_cls) {
         JSClassDefinition def = kJSClassDefinitionEmpty;
@@ -634,13 +669,14 @@ int jsgl_worker_init(JSContextRef ctx, double t0_ms) {
     JSObjectRef global = JSContextGetGlobalObject(ctx);
     JSObjectRef ctor = JSObjectMakeConstructor(ctx, g_worker_cls, main_worker_construct);
     jsgl_set_prop(ctx, global, "Worker", ctor);
-    return g_worker_efd;
+    return efd;
 }
 
 void jsgl_worker_drain(JSContextRef ctx) {
-    if (g_worker_efd >= 0) {
+    int efd = atomic_load_explicit(&g_worker_efd, memory_order_relaxed);
+    if (efd >= 0) {
         uint64_t dummy = 0;
-        while (read(g_worker_efd, &dummy, sizeof(dummy)) > 0) {}
+        while (read(efd, &dummy, sizeof(dummy)) > 0) {}
     }
     for (JsglWorker *w = g_workers_head; w; w = w->next) {
         if (!w->main_obj) continue;
@@ -653,7 +689,7 @@ void jsgl_worker_drain(JSContextRef ctx) {
             JsglCloneMsg *m = batch;
             batch = m->next;
             m->next = NULL;
-            if (atomic_load(&w->terminated) || !w->main_obj) {
+            if (atomic_load(&w->stop_requested) || !w->main_obj) {
                 sc_msg_free(m);
                 continue;
             }
@@ -684,31 +720,21 @@ void jsgl_worker_drain(JSContextRef ctx) {
                 if (exc) jsgl_log_exception(ctx, exc, "worker.onmessage");
             }
         }
+        /* If worker self-closed/errored and drained its final messages, release wrapper protection */
+        if (atomic_load(&w->closing) && !w->out_head && w->main_obj) {
+            worker_terminate_impl(ctx, w);
+        }
     }
 }
 
 void jsgl_worker_shutdown_all(JSContextRef ctx) {
     for (JsglWorker *w = g_workers_head; w; w = w->next) {
-        bool was = atomic_exchange(&w->terminated, true);
-        if (!was) {
-            pthread_mutex_lock(&w->mtx);
-            pthread_cond_broadcast(&w->cv);
-            pthread_mutex_unlock(&w->mtx);
-            if (w->thread_started) {
-                /* Process is exiting: detach so Q/SIGTERM never blocks on a long SDF sculpt */
-                pthread_detach(w->thread);
-                w->thread_started = false;
-            }
-            if (g_active_workers > 0) g_active_workers--;
-            if (w->main_obj && ctx) {
-                JSValueUnprotect(ctx, w->main_obj);
-                w->main_obj = NULL;
-            }
-        }
+        worker_terminate_impl(ctx, w);
     }
-    if (g_worker_efd >= 0) {
-        close(g_worker_efd);
-        g_worker_efd = -1;
+    /* Keep g_worker_efd open (O_CLOEXEC) while any detached worker might still call wake_main_loop(). */
+    if (atomic_load(&g_active_workers) == 0) {
+        int efd = atomic_exchange(&g_worker_efd, -1);
+        if (efd >= 0) close(efd);
     }
 }
 

@@ -207,7 +207,7 @@ void jsgl_hud_invalidate(void);
 void jsgl_hud_destroy(JSContextRef ctx);
 
 /* ---- Lazy PipeWire 5-Node Web Audio Synth (jsgl_audio.c) ---- */
-void jsgl_audio_init(JSContextRef ctx);
+void jsgl_audio_init(JSContextRef ctx, bool allow_audio);
 void jsgl_audio_shutdown(void);
 bool jsgl_audio_self_test(JSContextRef ctx);
 
