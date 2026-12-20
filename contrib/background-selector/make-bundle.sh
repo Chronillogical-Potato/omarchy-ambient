@@ -62,13 +62,17 @@ fi
 [[ -x $root/build/omarchy-ambient-web ]] || { echo "make-bundle: missing omarchy-ambient-web (install webkit2gtk-4.1 development files)" >&2; exit 1; }
 install -Dm755 "$root/build/omarchy-ambient-web" "$b/ambient/lib/omarchy-ambient/web/omarchy-ambient-web"
 strip "$b/ambient/lib/omarchy-ambient/web/omarchy-ambient-web" 2>/dev/null || true
+if [[ -f $root/build/gst/libgstambientautoaudio.so ]]; then
+  install -Dm755 "$root/build/gst/libgstambientautoaudio.so" "$b/ambient/lib/omarchy-ambient/web/gst/libgstambientautoaudio.so"
+  strip "$b/ambient/lib/omarchy-ambient/web/gst/libgstambientautoaudio.so" 2>/dev/null || true
+fi
 cp "$renderer" "$b/selector/omarchy-ttfx-layer"
 install -Dm755 "$root/build/omarchy-ambient-selector" "$b/selector/omarchy-ambient-selector"
 strip "$b/selector/omarchy-ambient-selector" 2>/dev/null || true
 cp "$here/catalog.json" "$b/selector/"
 # The scenes the carousel offers; install.sh copies them beside the user's sources.
 for dir in "$root"/sources/*/; do
-  case $(basename "$dir") in amiga | screensaver | ttfx | video) continue ;; esac
+  case $(basename "$dir") in amiga | screensaver | ttfx | vibes | video) continue ;; esac
   if [[ -f $dir/scene.svg && -x $root/build/omarchy-ambient-svg ]]; then
     "$root/build/omarchy-ambient-svg" --check "$dir/scene.svg"
   fi

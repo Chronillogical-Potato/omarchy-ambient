@@ -105,6 +105,12 @@ WEB_SOURCES := web/omarchy-ambient-web.c
 WEB_DEPS := webkit2gtk-4.1 gtk+-3.0 gio-2.0 glib-2.0
 HAVE_WEB := $(shell pkg-config --exists $(WEB_DEPS) 2>/dev/null && echo yes)
 
+# Minimal PipeWire-backed GStreamer autoaudiosink shim so WebKitGTK Web Audio
+# works out of the box on stock Omarchy without installing gst-plugins-good.
+GST_SHIM := $(BUILD)/gst/libgstambientautoaudio.so
+GST_SHIM_SRC := web/gst-autoaudiosink-pipewire.c
+HAVE_GST := $(shell pkg-config --exists gstreamer-1.0 2>/dev/null && echo yes)
+
 SELECTOR := contrib/background-selector
 SELECTOR_BIN := $(BUILD)/omarchy-ambient-selector
 SELECTOR_SRC := $(SELECTOR)/selector.cpp
@@ -186,11 +192,19 @@ $(WPE): $(WPE_SOURCES) $(call protocol_headers,$(WPE_XML))
 		readelf -d $@ | grep NEEDED >&2; rm -f $@; exit 1; fi
 
 ifeq ($(HAVE_WEB),yes)
+ifeq ($(HAVE_GST),yes)
+web: $(WEB) $(GST_SHIM)
+else
 web: $(WEB)
+endif
 else
 web:
 	@echo "No webkit2gtk-4.1 development files: native WebKitGTK HTML host unavailable" >&2
 endif
+
+$(GST_SHIM): $(GST_SHIM_SRC) | $(BUILD)
+	mkdir -p $(BUILD)/gst
+	$(CC) $(CFLAGS) -shared -Wextra -Wno-unused-parameter $(shell pkg-config --cflags gstreamer-1.0) $(LDFLAGS) -Wl,--as-needed -o $@ $(GST_SHIM_SRC) $(shell pkg-config --libs gstreamer-1.0)
 
 $(WEB): $(WEB_SOURCES) | $(BUILD)
 	$(CC) $(CFLAGS) -Wextra -Wno-unused-parameter $(shell pkg-config --cflags $(WEB_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(WEB_SOURCES) $(shell pkg-config --libs $(WEB_DEPS)) -lpthread -lm
@@ -250,6 +264,9 @@ install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) web video vdirect wpe
 	fi
 	if [ -x $(WEB) ]; then \
 		install -Dm755 $(WEB) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/omarchy-ambient-web; \
+	fi
+	if [ -f $(GST_SHIM) ]; then \
+		install -Dm755 $(GST_SHIM) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/gst/libgstambientautoaudio.so; \
 	fi
 	mkdir -p $(DESTDIR)$(PREFIX)/share/omarchy-ambient
 	cp -r sources $(DESTDIR)$(PREFIX)/share/omarchy-ambient/

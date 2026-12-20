@@ -2513,10 +2513,8 @@ static gboolean is_vibes_mode(void) {
     return sv && (strcmp(sv, "1") == 0 || strcmp(sv, "true") == 0 || strcmp(sv, "yes") == 0);
 }
 
-/* WebKitGTK's AudioDestinationGStreamer requires GStreamer's autoaudiosink
- * (gst-plugins-good). Without it, every AudioContext.resume() stalls the audio
- * thread and throws InvalidStateError on every key-repeat event. */
-static gboolean has_gst_autoaudiosink(void) {
+/* Check for system GStreamer autoaudiosink (gst-plugins-good). */
+static gboolean has_system_autoaudiosink(void) {
     static const char *const paths[] = {
         "/usr/lib/gstreamer-1.0/libgstautodetect.so",
         "/usr/lib64/gstreamer-1.0/libgstautodetect.so",
@@ -2527,6 +2525,54 @@ static gboolean has_gst_autoaudiosink(void) {
         if (access(paths[i], R_OK) == 0)
             return TRUE;
     return FALSE;
+}
+
+static gboolean has_system_pipewiresink(void) {
+    static const char *const paths[] = {
+        "/usr/lib/gstreamer-1.0/libgstpipewire.so",
+        "/usr/lib64/gstreamer-1.0/libgstpipewire.so",
+        "/usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstpipewire.so",
+        "/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstpipewire.so",
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(paths); i++)
+        if (access(paths[i], R_OK) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+/* Locate our bundled PipeWire-backed autoaudiosink GStreamer plugin directory,
+ * installed beside omarchy-ambient-web (web/gst/) or in build/gst/. */
+static char *find_ambient_gst_dir(void) {
+    if (!HERE || !HERE[0])
+        return NULL;
+    char *cands[2] = {
+        g_build_filename(HERE, "gst", NULL),
+        g_build_filename(HERE, "..", "build", "gst", NULL),
+    };
+    char *found = NULL;
+    for (int i = 0; i < 2 && !found; i++) {
+        char *so = g_build_filename(cands[i], "libgstambientautoaudio.so", NULL);
+        if (access(so, R_OK) == 0)
+            found = resolve_path(cands[i]);
+        g_free(so);
+    }
+    g_free(cands[0]);
+    g_free(cands[1]);
+    return found;
+}
+
+/* WebKitGTK's AudioDestinationGStreamer requires `autoaudiosink`. Use system
+ * gst-plugins-good when present, otherwise our bundled PipeWire-backed shim
+ * (requiring only stock gst-plugin-pipewire). */
+static gboolean has_gst_autoaudiosink(void) {
+    if (has_system_autoaudiosink())
+        return TRUE;
+    if (!has_system_pipewiresink())
+        return FALSE;
+    char *dir = find_ambient_gst_dir();
+    gboolean ok = dir != NULL;
+    g_free(dir);
+    return ok;
 }
 
 /* Strictly resolve ../three.min.js or ../../shared/three.min.js for Game Vibes
@@ -5262,6 +5308,18 @@ int main(int argc, char **argv) {
          * overlay surface so printable game keys (WASD, P, Q, M) deliver raw
          * KeyboardEvent.code instead of being intercepted by IME composition. */
         g_setenv("GTK_IM_MODULE", "gtk-im-context-none", TRUE);
+        /* If gst-plugins-good (autoaudiosink) is absent, expose our bundled
+         * PipeWire-backed autoaudiosink GStreamer plugin to WebKitWebProcess. */
+        if (!has_system_autoaudiosink() && has_system_pipewiresink()) {
+            char *gst_dir = find_ambient_gst_dir();
+            if (gst_dir) {
+                const char *cur = env_nonempty("GST_PLUGIN_PATH");
+                char *next = cur ? g_strdup_printf("%s:%s", gst_dir, cur) : g_strdup(gst_dir);
+                g_setenv("GST_PLUGIN_PATH", next, TRUE);
+                g_free(next);
+                g_free(gst_dir);
+            }
+        }
     }
 
     if (!gtk_init_check(&argc, &argv)) {
