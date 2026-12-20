@@ -2343,6 +2343,7 @@ typedef struct Scene {
     guint theme_debounce;
     guint stdin_watch;
     char *start_uri;
+    gboolean vibes;
     gboolean in_main;
     gboolean quitting;
     char *runtime_js;
@@ -2503,6 +2504,108 @@ static int learned_level(const Scene *s) {
     return 0;
 }
 
+/* True when running a finished Game Vibes or Arcade HTML/WebGL game in player mode. */
+static gboolean is_vibes_mode(void) {
+    const char *mode = env_nonempty("OMARCHY_AMBIENT_WEB_MODE");
+    if (mode && strcmp(mode, "vibes") == 0)
+        return TRUE;
+    const char *sv = setting("vibes");
+    return sv && (strcmp(sv, "1") == 0 || strcmp(sv, "true") == 0 || strcmp(sv, "yes") == 0);
+}
+
+/* Strictly resolve ../three.min.js or ../../shared/three.min.js for Game Vibes
+ * / Arcade games without ever opening general parent-directory traversal. */
+static char *resolve_vibes_three_js(const char *root, const char *lib) {
+    const char *home = env_nonempty("HOME");
+    const char *omarchy_path = env_nonempty("OMARCHY_PATH");
+    if (!omarchy_path)
+        omarchy_path = "/usr/share/omarchy";
+    char *cands[5] = {NULL, NULL, NULL, NULL, NULL};
+    int n = 0;
+    if (root && root[0]) {
+        cands[n++] = g_build_filename(root, "..", "three.min.js", NULL);
+        cands[n++] = g_build_filename(root, "..", "..", "shared", "three.min.js", NULL);
+    }
+    if (home && home[0])
+        cands[n++] = g_build_filename(home, "Games", "vibes", "three.min.js", NULL);
+    cands[n++] = g_build_filename(omarchy_path, "default", "games", "vibes", "three.min.js", NULL);
+    if (lib && lib[0])
+        cands[n++] = g_build_filename(lib, "three", "three.min.js", NULL);
+    char *out = NULL;
+    for (int i = 0; i < n && !out; i++) {
+        char *real = realpath(cands[i], NULL);
+        if (real && is_regular_file(real))
+            out = g_strdup(real);
+        free(real);
+    }
+    for (int i = 0; i < n; i++)
+        g_free(cands[i]);
+    return out;
+}
+
+static gboolean parse_hex_rgb(const char *hex, int *r, int *g, int *b) {
+    if (!hex)
+        return FALSE;
+    if (*hex == '#')
+        hex++;
+    if (strlen(hex) != 6)
+        return FALSE;
+    for (int i = 0; i < 6; i++)
+        if (!g_ascii_isxdigit(hex[i]))
+            return FALSE;
+    unsigned int v = (unsigned int)strtoul(hex, NULL, 16);
+    *r = (int)((v >> 16) & 0xff);
+    *g = (int)((v >> 8) & 0xff);
+    *b = (int)(v & 0xff);
+    return TRUE;
+}
+
+/* Enrich raw colors.toml keys with the semantic palette keys Game Vibes &
+ * Arcade games read (red/green/blue/muted/bright_* / mode), in pure C11. */
+static JVal *vibes_palette_object(const JVal *theme) {
+    JVal *p = (theme && theme->t == J_OBJ) ? jv_copy(theme) : jv_new(J_OBJ);
+    static const struct {
+        const char *alias;
+        const char *src;
+    } map[] = {
+        {"bg", "background"}, {"fg", "foreground"},
+        {"red", "color1"}, {"green", "color2"}, {"yellow", "color3"},
+        {"blue", "color4"}, {"magenta", "color5"}, {"purple", "color5"},
+        {"cyan", "color6"}, {"muted", "color8"},
+        {"bright_red", "color9"}, {"bright_green", "color10"}, {"bright_yellow", "color11"},
+        {"bright_blue", "color12"}, {"bright_magenta", "color13"}, {"bright_purple", "color13"},
+        {"bright_cyan", "color14"}, {"bright_foreground", "color15"}, {"bright_fg", "color15"},
+        {"orange", "color3"},
+    };
+    for (size_t i = 0; i < G_N_ELEMENTS(map); i++) {
+        if (!jv_get(p, map[i].alias)) {
+            const JVal *v = jv_get(p, map[i].src);
+            if (v && v->t == J_STR)
+                jv_set(p, map[i].alias, jv_str(v->s));
+        }
+    }
+    int r = 0, g = 0, b = 0;
+    const JVal *bg = jv_get(p, "background");
+    if (bg && bg->t == J_STR && parse_hex_rgb(bg->s, &r, &g, &b)) {
+        double lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+        if (!jv_get(p, "mode"))
+            jv_set(p, "mode", jv_str(lum > 0.5 ? "light" : "dark"));
+        if (!jv_get(p, "darker_background")) {
+            char buf[8];
+            int dr = (int)(r * 0.7), dg = (int)(g * 0.7), db = (int)(b * 0.7);
+            snprintf(buf, sizeof(buf), "#%02x%02x%02x", dr, dg, db);
+            jv_set(p, "darker_background", jv_str(buf));
+        }
+        if (!jv_get(p, "lighter_background")) {
+            char buf[8];
+            int lr = MIN(255, r + 18), lg = MIN(255, g + 18), lb = MIN(255, b + 18);
+            snprintf(buf, sizeof(buf), "#%02x%02x%02x", lr, lg, lb);
+            jv_set(p, "lighter_background", jv_str(buf));
+        }
+    }
+    return p;
+}
+
 static JVal *scene_config(const Scene *s) {
     gboolean idle_rest = !s->preview && g_strcmp0(s->placement, "background") == 0 && s->rest_fps > 0;
     Resolution res = parse_resolution(s->resolution_setting);
@@ -2511,7 +2614,8 @@ static JVal *scene_config(const Scene *s) {
     jv_set(c, "placement", jv_str(s->placement));
     jv_set(c, "output", jv_str(s->output));
     jv_set(c, "settings", jv_copy(SETTINGS));
-    jv_set(c, "theme", jv_copy(s->theme));
+    jv_set(c, "theme", s->vibes ? vibes_palette_object(s->theme) : jv_copy(s->theme));
+    jv_set(c, "vibes", jv_bool(s->vibes));
     jv_set(c, "fps", jv_int(scene_effective_fps(s)));
     jv_set(c, "resting", jv_bool(scene_is_resting(s)));
     jv_set(c, "paused", jv_bool(scene_is_occluded(s)));
@@ -2732,7 +2836,7 @@ G_GNUC_NORETURN static void scene_fail(const char *text) {
     exit(1);
 }
 
-static char *scene_page_uri(void) {
+static char *scene_page_uri(const Scene *s) {
     const char *url_raw = setting("url");
     char *url = str_strip_dup(url_raw ? url_raw : "");
     if (url[0]) {
@@ -2752,8 +2856,21 @@ static char *scene_page_uri(void) {
     }
     g_free(resolved);
     char *quoted = g_uri_escape_string(page, "/", FALSE);
-    char *uri = has_suffix_ci(page, ".svg") ? g_strdup_printf("ambient://scene/_ambient/svg-stage.html#%s", quoted)
-                                            : g_strdup_printf("ambient://scene/%s", quoted);
+    char *uri;
+    if (has_suffix_ci(page, ".svg")) {
+        uri = g_strdup_printf("ambient://scene/_ambient/svg-stage.html#%s", quoted);
+    } else if (s && s->vibes) {
+        JVal *pal = vibes_palette_object(s->theme);
+        char *pal_json = json_dumps(pal);
+        jv_free(pal);
+        char *pal_enc = g_uri_escape_string(pal_json ? pal_json : "{}", NULL, FALSE);
+        g_free(pal_json);
+        const char *q = g_strcmp0(s->placement, "screensaver") == 0 ? "mode=attract&screensaver=1" : "mode=attract";
+        uri = g_strdup_printf("ambient://scene/%s?%s#palette=%s", quoted, q, pal_enc);
+        g_free(pal_enc);
+    } else {
+        uri = g_strdup_printf("ambient://scene/%s", quoted);
+    }
     g_free(quoted);
     g_free(page);
     return uri;
@@ -2799,11 +2916,41 @@ static gboolean poster_wanted(const char *page) {
 
 /* ---- serving ambient:// ---- */
 
+static gboolean on_quit_signal(gpointer data);
+
 static void on_ambient_request(WebKitURISchemeRequest *request, gpointer data) {
-    (void)data;
+    Scene *s = data;
     char *relative = request_relative(webkit_uri_scheme_request_get_path(request));
+    if (s && s->vibes && relative) {
+        if (strcmp(relative, "__exit") == 0) {
+            const char *ok = "{\"ok\":true}";
+            GInputStream *mem = g_memory_input_stream_new_from_data(g_strdup(ok), (gssize)strlen(ok), g_free);
+            webkit_uri_scheme_request_finish(request, mem, (gint64)strlen(ok), "application/json");
+            g_object_unref(mem);
+            g_free(relative);
+            g_idle_add(on_quit_signal, s);
+            return;
+        }
+        if (strcmp(relative, "__theme") == 0) {
+            JVal *pal = vibes_palette_object(s->theme);
+            char *json = json_dumps(pal);
+            jv_free(pal);
+            if (!json)
+                json = g_strdup("{}");
+            gsize len = strlen(json);
+            GInputStream *mem = g_memory_input_stream_new_from_data(json, (gssize)len, g_free);
+            webkit_uri_scheme_request_finish(request, mem, (gint64)len, "application/json");
+            g_object_unref(mem);
+            g_free(relative);
+            return;
+        }
+    }
     /* A remote page gets nothing from the scene's directory. */
     char *target = (relative && !setting_url_raw()) ? scene_resolve(relative) : NULL;
+    if (!target && s && s->vibes && relative &&
+        (strcmp(relative, "three.min.js") == 0 || strcmp(relative, "shared/three.min.js") == 0)) {
+        target = resolve_vibes_three_js(ROOT, LIB);
+    }
     if (!target) {
         GError *e = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "%s: not found", relative ? relative : "");
         webkit_uri_scheme_request_finish_error(request, e);
@@ -2881,6 +3028,8 @@ static void scene_reveal_window(Scene *s) {
             gtk_widget_show(s->window);
         else
             gtk_widget_show_all(s->window);
+        if (s->vibes && s->view && !s->view_hidden)
+            gtk_widget_grab_focus(GTK_WIDGET(s->view));
     }
 }
 
@@ -3389,6 +3538,15 @@ static void scene_handle_message(Scene *s, const char *text) {
         jv_free(message);
         return;
     }
+    if (s->vibes && jv_truthy(jv_get(message, "quit"))) {
+        jv_free(message);
+        scene_quit(s, 0);
+        return;
+    }
+    const JVal *audio = s->vibes ? jv_get(message, "audio") : NULL;
+    if (audio && s->view) {
+        webkit_web_view_set_is_muted(s->view, !jv_truthy(audio));
+    }
     if (jv_truthy(jv_get(message, "ready"))) {
         scene_reveal_window(s);
         if (s->governor_timer) {
@@ -3584,8 +3742,13 @@ static void scene_reload_theme(Scene *s) {
     s->theme = theme;
     scene_apply_background(s);
     scene_install_scripts(s);
-    if (s->view && !setting_url_stripped())
+    if (s->vibes && s->view && !setting_url_stripped()) {
+        JVal *msg = jv_new(J_OBJ);
+        jv_set(msg, "theme", vibes_palette_object(s->theme));
+        scene_tell(s, msg);
+    } else if (s->view && !setting_url_stripped()) {
         webkit_web_view_reload(s->view);
+    }
 }
 
 static gboolean on_theme_debounce(gpointer data) {
@@ -3924,6 +4087,7 @@ static Scene *scene_new(gboolean preview, int skew, const char *placement_overri
     s->wd_state = s->wd_theme = -1;
     s->hypr_buf = g_byte_array_new();
     s->preview = preview;
+    s->vibes = is_vibes_mode();
     s->skew = skew;
     s->placement = g_strdup(placement_override ? placement_override
                                                : (env_nonempty("OMARCHY_AMBIENT_PLACEMENT") ? env_nonempty("OMARCHY_AMBIENT_PLACEMENT") : "background"));
@@ -4015,6 +4179,10 @@ static void scene_start(Scene *s, int argc, char **argv) {
     };
     for (size_t i = 0; i < G_N_ELEMENTS(off); i++)
         settings_set(settings, off[i], FALSE);
+    if (s->vibes) {
+        settings_set(settings, "enable-webaudio", TRUE);
+        settings_set(settings, "enable-html5-local-storage", TRUE);
+    }
 
     s->view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", context, "user-content-manager",
                                            s->content, "settings", settings, NULL));
@@ -4077,7 +4245,7 @@ static void scene_start(Scene *s, int argc, char **argv) {
     g_signal_connect(s->window, "destroy", G_CALLBACK(on_window_destroy), s);
 
     scene_watch(s);
-    s->start_uri = scene_page_uri();
+    s->start_uri = scene_page_uri(s);
     s->show_timer = g_timeout_add(WINDOW_SHOW_FALLBACK_MS, on_show_timeout, s);
     webkit_web_view_load_uri(s->view, s->start_uri);
 }
@@ -4928,6 +5096,74 @@ static void st_scene_logic(void) {
     st_scene_free(s);
 }
 
+static void st_vibes(void) {
+    /* Semantic palette enrichment from raw colors.toml keys. */
+    JVal *raw = jv_new(J_OBJ);
+    jv_set(raw, "background", jv_str("#1a1b26"));
+    jv_set(raw, "foreground", jv_str("#a9b1d6"));
+    jv_set(raw, "accent", jv_str("#7aa2f7"));
+    jv_set(raw, "color1", jv_str("#f7768e"));
+    jv_set(raw, "color2", jv_str("#9ece6a"));
+    jv_set(raw, "color4", jv_str("#7aa2f7"));
+    jv_set(raw, "color8", jv_str("#414868"));
+    jv_set(raw, "color15", jv_str("#c0caf5"));
+    JVal *pal = vibes_palette_object(raw);
+    const JVal *mode = jv_get(pal, "mode");
+    const JVal *red = jv_get(pal, "red");
+    const JVal *muted = jv_get(pal, "muted");
+    const JVal *bfg = jv_get(pal, "bright_foreground");
+    st_check(mode && mode->t == J_STR && strcmp(mode->s, "dark") == 0 &&
+                 red && red->t == J_STR && strcmp(red->s, "#f7768e") == 0 &&
+                 muted && muted->t == J_STR && strcmp(muted->s, "#414868") == 0 &&
+                 bfg && bfg->t == J_STR && strcmp(bfg->s, "#c0caf5") == 0 &&
+                 jv_get(pal, "darker_background") != NULL && jv_get(pal, "lighter_background") != NULL,
+             "vibes palette enriches dark colors.toml with semantic keys", NULL);
+    jv_free(pal);
+
+    jv_set(raw, "background", jv_str("#eff1f5"));
+    pal = vibes_palette_object(raw);
+    mode = jv_get(pal, "mode");
+    st_check(mode && mode->t == J_STR && strcmp(mode->s, "light") == 0,
+             "vibes palette detects light theme mode", NULL);
+    jv_free(pal);
+    jv_free(raw);
+
+    /* Strict three.min.js resolution for Game Vibes / Arcade packs. */
+    g_free(st_write("vibes-pack/shared/three.min.js", "/* three */"));
+    g_free(st_write("vibes-pack/games/drift/index.html", "<html></html>"));
+    char *groot = st_path("vibes-pack/games/drift");
+    char *three = resolve_vibes_three_js(groot, LIB);
+    st_check(three != NULL && g_str_has_suffix(three, "/vibes-pack/shared/three.min.js"),
+             "vibes resolves ../../shared/three.min.js", three);
+    g_free(three);
+    g_free(groot);
+
+    g_free(st_write("vibes-flat/three.min.js", "/* flat three */"));
+    g_free(st_write("vibes-flat/dodge/index.html", "<html></html>"));
+    char *froot = st_path("vibes-flat/dodge");
+    three = resolve_vibes_three_js(froot, LIB);
+    st_check(three != NULL && g_str_has_suffix(three, "/vibes-flat/three.min.js"),
+             "vibes resolves ../three.min.js", three);
+    g_free(three);
+
+    /* Vibes page URI carries attract/screensaver query + encoded #palette=. */
+    char *prev_root = ROOT;
+    ROOT = froot;
+    Scene *s = st_scene();
+    g_free(s->placement);
+    s->placement = g_strdup("screensaver");
+    s->vibes = TRUE;
+    jv_set(s->theme, "background", jv_str("#1a1b26"));
+    char *uri = scene_page_uri(s);
+    st_check(g_str_has_prefix(uri, "ambient://scene/index.html?mode=attract&screensaver=1#palette=") &&
+                 strstr(uri, "1a1b26") != NULL,
+             "vibes screensaver URI includes attract query and palette hash", uri);
+    g_free(uri);
+    st_scene_free(s);
+    ROOT = prev_root;
+    g_free(froot);
+}
+
 static int run_self_test(void) {
     st_made = g_ptr_array_new_with_free_func(g_free);
     GError *error = NULL;
@@ -4959,6 +5195,7 @@ static int run_self_test(void) {
     st_meters();
     st_power();
     st_scene_logic();
+    st_vibes();
 
     st_cleanup();
     g_ptr_array_free(st_made, TRUE);

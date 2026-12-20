@@ -317,7 +317,72 @@
     }
     if (budgetChanged) rescale()
     if ('counter' in message) overlay.show(message.counter)
+    if (config.vibes && message.theme && typeof message.theme === 'object') {
+      const rootStyle = document.documentElement?.style
+      if (rootStyle) {
+        for (const [k, v] of Object.entries(message.theme)) {
+          if (typeof v === 'string') rootStyle.setProperty(`--${k}`, v)
+        }
+      }
+      try { window.dispatchEvent(new CustomEvent('vibes:palette', { detail: message.theme })) } catch (_) {}
+      try { window.postMessage({ type: 'vibes:palette', palette: message.theme }, '*') } catch (_) {}
+    }
     overlay.update()
+  }
+
+  if (config.vibes) {
+    // Seed CSS custom properties from the desktop palette before page paint.
+    const seedPalette = () => {
+      const rootStyle = document.documentElement?.style
+      if (!rootStyle || !config.theme) return
+      for (const [k, v] of Object.entries(config.theme)) {
+        if (typeof v === 'string') rootStyle.setProperty(`--${k}`, v)
+      }
+    }
+    seedPalette()
+    if (config.placement === 'screensaver') {
+      let audioUnlocked = false
+      const bootAt = performance.now()
+      let titleOriginX = null
+      let titleOriginY = null
+      const unlockAudio = () => {
+        if (audioUnlocked) return
+        audioUnlocked = true
+        post({ audio: true })
+      }
+      addEventListener('message', event => {
+        if (event?.data && event.data.type === 'vibes:leave') post({ quit: true })
+      })
+      addEventListener('keydown', event => {
+        const code = event.code || ''
+        if (code === 'Space' || code === 'Enter') {
+          unlockAudio()
+          return
+        }
+        // Standard Omarchy Game Vibes overlays (#title / #paused / #over):
+        // quit cleanly on Q from any overlay, or Esc before entering play.
+        const onTitle = !!document.querySelector('#title.show')
+        const onPaused = !!document.querySelector('#paused.show')
+        const onOver = !!document.querySelector('#over.show')
+        if ((onTitle || onPaused || onOver) && code === 'KeyQ' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault()
+          post({ quit: true })
+        } else if ((onTitle || onOver) && code === 'Escape') {
+          event.preventDefault()
+          post({ quit: true })
+        }
+      }, true)
+      addEventListener('pointerdown', () => unlockAudio(), true)
+      addEventListener('pointermove', event => {
+        if (audioUnlocked || performance.now() - bootAt < 600) return
+        // Only dismiss on pointer motion for standard Game Vibes title screens;
+        // Arcade screensavers with #attractPill handle dismissal via /__exit.
+        if (!document.querySelector('#title.show') || document.querySelector('#attractPill')) return
+        if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return
+        if (titleOriginX === null) { titleOriginX = event.clientX; titleOriginY = event.clientY; return }
+        if (Math.hypot(event.clientX - titleOriginX, event.clientY - titleOriginY) >= 24) post({ quit: true })
+      }, { passive: true })
+    }
   }
 
   if (config.placement === 'background' && restFpsAC > 0) {

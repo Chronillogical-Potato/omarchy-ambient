@@ -1,0 +1,135 @@
+#!/bin/bash
+
+# Pure player for finished Omarchy Game Vibes & Arcade HTML/WebGL games in
+# screensaver mode (Attract Mode + Drop-In Play). Runs directly through
+# `omarchy-ambient web --screensaver` without Node, Chromium or Python.
+
+set -euo pipefail
+
+choice=${1:-${OMARCHY_AMBIENT_CHOICE:-}}
+list_only=false
+if [[ $choice == --list ]]; then
+  list_only=true
+  choice=
+fi
+
+vibes_home=${HOME:-/tmp}/Games/vibes
+arcade_home=${XDG_DATA_HOME:-${HOME:-/tmp}/.local/share}/omarchy-arcade-screensavers/games
+shipped_vibes=${OMARCHY_PATH:-/usr/share/omarchy}/default/games/vibes
+
+declare -A seen_slug=()
+declare -a all_slugs=() all_dirs=() all_titles=() all_attract=() attract_idx=()
+
+read_title() {
+  local dir=$1 fallback=$2 t=
+  if [[ -r $dir/game.json ]]; then
+    t=$(sed -n 's/.*"title"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/game.json" | head -n 1)
+  fi
+  if [[ -z $t && -r $dir/index.html ]]; then
+    t=$(sed -n 's:.*<title>\([^<]*\)</title>.*:\1:p' "$dir/index.html" | head -n 1)
+  fi
+  printf '%s' "${t:-$fallback}"
+}
+
+has_attract() {
+  local dir=$1
+  [[ -r $dir/game.json ]] && return 0
+  grep -qm1 -E '(mode=attract|bootMode|attractPill|/__exit)' "$dir/index.html" 2>/dev/null
+}
+
+register_game() {
+  local dir=$1 slug=$2 attract=0
+  [[ -f $dir/index.html ]] || return 0
+  [[ $slug =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || return 0
+  [[ -z ${seen_slug[$slug]:-} ]] || return 0
+  seen_slug[$slug]=1
+  if has_attract "$dir"; then
+    attract=1
+    attract_idx+=("${#all_slugs[@]}")
+  fi
+  all_slugs+=("$slug")
+  all_dirs+=("$dir")
+  all_titles+=("$(read_title "$dir" "$slug")")
+  all_attract+=("$attract")
+}
+
+scan_root() {
+  local root=$1 d sub slug has_sub
+  [[ -d $root ]] || return 0
+  for d in "$root"/*; do
+    [[ -d $d ]] || continue
+    has_sub=false
+    if [[ -d $d/games ]]; then
+      for sub in "$d"/games/*; do
+        [[ -d $sub && -f $sub/index.html ]] || continue
+        has_sub=true
+        register_game "$sub" "$(basename "$sub")"
+      done
+    fi
+    # Skip multi-game hub wrappers (e.g. arcade-screensavers root) when we
+    # already registered its individual games, unless explicitly requested.
+    if ! $has_sub && [[ -f $d/index.html ]]; then
+      slug=$(basename "$d")
+      register_game "$d" "$slug"
+    fi
+  done
+}
+
+if [[ -n ${OMARCHY_AMBIENT_VIBES_DIRS:-} ]]; then
+  IFS=: read -ra _roots <<<"$OMARCHY_AMBIENT_VIBES_DIRS"
+  for _r in "${_roots[@]}"; do
+    [[ -n $_r ]] && scan_root "$_r"
+  done
+else
+  # Prefer installed arcade / user Game Vibes games over shipped defaults.
+  scan_root "$arcade_home"
+  scan_root "$vibes_home"
+  scan_root "$shipped_vibes"
+fi
+
+if $list_only; then
+  for i in "${!all_slugs[@]}"; do
+    printf '%s\t%s\t%s\t%s\n' "${all_slugs[$i]}" "${all_titles[$i]}" "${all_dirs[$i]}" "${all_attract[$i]}"
+  done
+  exit 0
+fi
+
+((${#all_slugs[@]} > 0)) || {
+  echo "vibes: no games found in $vibes_home or $shipped_vibes" >&2
+  exit 1
+}
+
+picked=-1
+if [[ -n $choice && $choice != random ]]; then
+  for i in "${!all_slugs[@]}"; do
+    if [[ ${all_slugs[$i]} == "$choice" || "omarchy-${all_slugs[$i]}" == "$choice" ]]; then
+      picked=$i
+      break
+    fi
+  done
+  # Also allow selecting a multi-game pack root explicitly (e.g. arcade-screensavers).
+  if ((picked < 0)) && [[ -f $vibes_home/$choice/index.html ]]; then
+    register_game "$vibes_home/$choice" "$choice"
+    picked=$((${#all_slugs[@]} - 1))
+  fi
+  if ((picked < 0)); then
+    echo "vibes: unknown game '$choice'" >&2
+    exit 1
+  fi
+elif ((${#attract_idx[@]} > 0)); then
+  picked=${attract_idx[$((RANDOM % ${#attract_idx[@]}))]}
+else
+  picked=$((RANDOM % ${#all_slugs[@]}))
+fi
+
+game_slug=${all_slugs[$picked]}
+game_dir=${all_dirs[$picked]}
+
+export OMARCHY_AMBIENT_SOURCE="vibes-${game_slug}"
+export OMARCHY_AMBIENT_SOURCE_DIR="$game_dir"
+export OMARCHY_AMBIENT_WEB_MODE="vibes"
+export OMARCHY_AMBIENT_SETTING_VIBES="1"
+export OMARCHY_AMBIENT_SETTING_PAGE="index.html"
+export OMARCHY_AMBIENT_SETTING_FPS="${OMARCHY_AMBIENT_SETTING_FPS:-60}"
+
+exec omarchy-ambient web --screensaver

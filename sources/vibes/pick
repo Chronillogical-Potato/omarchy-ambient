@@ -1,0 +1,32 @@
+#!/bin/bash
+
+# Offers every discovered Game Vibes / Arcade game plus a random rotator,
+# and prints the chosen slug.
+
+set -euo pipefail
+
+here=$(cd "${0%/*}" && pwd)
+mapfile -t rows < <("$here/run" --list)
+((${#rows[@]} > 0)) || exit 1
+
+if ! command -v walker >/dev/null 2>&1 && ! command -v gum >/dev/null 2>&1; then
+  echo "random"
+  exit 0
+fi
+
+menu=$'random\tRandom (rotate each idle)\n'
+for row in "${rows[@]}"; do
+  IFS=$'\t' read -r slug title _ attract <<<"$row"
+  badge=""
+  [[ $attract == 1 ]] && badge=" · Attract + Drop-In"
+  menu+="${slug}"$'\t'"${title}${badge}"$'\n'
+done
+
+if command -v walker >/dev/null 2>&1; then
+  picked=$(printf '%s' "$menu" | awk -F'\t' '{print $2}' | walker --dmenu -p "Game Vibes Screensaver" 2>/dev/null || true)
+else
+  picked=$(printf '%s' "$menu" | awk -F'\t' '{print $2}' | gum filter --placeholder="Pick a Game Vibes screensaver" 2>/dev/null || true)
+fi
+
+[[ -n $picked ]] || exit 0
+printf '%s' "$menu" | awk -F'\t' -v p="$picked" '$2 == p { print $1; exit }'

@@ -579,6 +579,9 @@ wpe_bin() {
 web_wpe() {
   local engine=${OMARCHY_AMBIENT_SETTING_ENGINE:-} pref=${OMARCHY_AMBIENT_WEB_ENGINE:-auto} bin
   [[ ${engine,,} != webkitgtk && $pref != webkitgtk ]] || return 1
+  # Game Vibes & Arcade screensavers need GTK keyboard/pointer input, Web Audio
+  # and the vibes:// protocol bridge in omarchy-ambient-web.
+  [[ ${OMARCHY_AMBIENT_WEB_MODE:-} != vibes && ${OMARCHY_AMBIENT_SETTING_VIBES:-0} != 1 ]] || return 1
   # On NVIDIA-only hosts without a non-NVIDIA DRM render node, WPE falls back
   # to software llvmpipe in WPEWebProcess (+40-110 MiB over WebKitGTK). Keep
   # web/host.py + cgroup2 zram reclaim there unless WPE is explicitly asked.
@@ -3239,7 +3242,7 @@ menu_rows() {
   # images, the scenes in the selector with live previews, and a random pick.
   # A row without an action is a submenu, even over a stock row that has one.
   # The selector installed beside this command, even when it is a link to it.
-  local select scenes='' amiga=''
+  local select scenes='' amiga='' vibes=''
   for select in "$(cd "${0%/*}" 2>/dev/null && pwd)/omarchy-ambient-select" "${self%/*}/omarchy-ambient-select" \
     "$(command -v omarchy-ambient-select)" omarchy-ambient-select; do
     [[ -x $select ]] && break
@@ -3247,6 +3250,7 @@ menu_rows() {
   while read -r id; do
     dir=$(source_dir "$id")
     [[ $id == amiga ]] && { supports "$id" "$dir" background && amiga=yes; continue; }
+    [[ $id == vibes ]] && { supports "$id" "$dir" screensaver && vibes=yes; continue; }
     supports "$id" "$dir" background && scenes=yes
   done < <(source_ids)
   if menu_has "$style.theme"; then
@@ -3274,10 +3278,14 @@ menu_rows() {
   row "$screensaver.live-text" "Text Effects" "󱄄" "The stock Omarchy screensaver" \
     "[[ \$($self screensaver --get) == text ]]" "$self screensaver --set text"
   row "$screensaver.live-scenes" "Set ASCII Scenes …" "󱄄" "Pick a scene, with live previews" \
-    "[[ ! \$($self screensaver --get) =~ ^(text|amiga)\$ ]]" "$select screensaver"
+    "[[ ! \$($self screensaver --get) =~ ^(text|amiga|vibes)\$ ]]" "$select screensaver"
   if [[ -n $amiga ]]; then
     row "$screensaver.live-amiga" "Amiga Demos" "󰊗" "" \
       "[[ \$($self screensaver --get) == amiga ]]" "$self screensaver --set amiga"
+  fi
+  if [[ -n $vibes ]]; then
+    row "$screensaver.live-vibes" "Game Vibes" "󰮂" "Playable Game Vibes & Arcade screensavers" \
+      "[[ \$($self screensaver --get) == vibes ]]" "$self screensaver --set vibes"
   fi
   if ! native_launcher; then
     row "$screensaver.live-preview" "Preview" "" "" "" "$LAUNCHER force"
