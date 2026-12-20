@@ -98,15 +98,18 @@ test("backgrounds: empty categories are dropped unless asked for", () => {
   assert.deepEqual(M.parseBackgroundRows(tsv).categories.map(c => c.id), ["web"])
   const all = M.parseBackgroundRows(tsv, { keepEmpty: true }).categories
   assert.deepEqual(all.map(c => c.id), M.CATEGORY_ORDER)
-  assert.deepEqual(all.map(c => c.count), [0, 0, 0, 0, 1, 0])
+  assert.deepEqual(all.map(c => c.count), [0, 0, 0, 0, 1, 0, 0])
 })
 
-test("backgrounds: the screensaver takes only parallax, animated and web", () => {
-  const { items, categories } = M.parseBackgroundRows(BACKGROUNDS, { only: M.SCREENSAVER_CATEGORIES })
-  assert.deepEqual(categories.map(c => c.id), ["parallax", "animated", "web"])
-  assert.deepEqual(items.map(item => item.id), ["aurora-drift", "crystal-drift", "neon-city", "ocean"])
-  assert.deepEqual(items.map(item => item.index), [0, 1, 2, 3])
-  assert.deepEqual(categories[1].indices, [1, 2])
+test("backgrounds: the screensaver accepts all non-image categories including videos, amiga and vibes", () => {
+  const withVibes = BACKGROUNDS + "\n" + row("vibes", "vibes:neon-swarm", "Neon Swarm", "/p/neon.svg", "", "vibes:neon-swarm", "0", "0", "0", "0", "vibes")
+  const { items, categories } = M.parseBackgroundRows(withVibes, { only: M.SCREENSAVER_CATEGORIES })
+  assert.deepEqual(categories.map(c => c.id), ["parallax", "videos", "animated", "web", "amiga", "vibes"])
+  assert.equal(M.canBeScreensaver(items[0]), true)
+  assert.equal(M.canBeScreensaver(items[items.length - 1]), true)
+  assert.equal(M.canBeScreensaver({ kind: "image", category: "images" }), false)
+  assert.equal(M.matchesChoice(items[items.length - 1], "vibes:neon-swarm"), true)
+  assert.equal(M.matchesChoice(items[items.length - 1], "none"), false)
 })
 
 test("backgrounds: legacy 6-column rows have no tuning and a category from the kind", () => {

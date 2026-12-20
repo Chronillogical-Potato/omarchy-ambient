@@ -2,20 +2,30 @@
 // filtering, windowing, grid geometry, scrolling and pointer scrubbing.
 // Nothing here touches QML, so tests/selector-model-test.mjs runs it in node.
 
-var CATEGORY_ORDER = ["images", "parallax", "videos", "animated", "web", "amiga"]
-var SCREENSAVER_CATEGORIES = ["parallax", "animated", "web"]
+var CATEGORY_ORDER = ["images", "parallax", "videos", "animated", "web", "amiga", "vibes"]
+var SCREENSAVER_CATEGORIES = ["parallax", "videos", "animated", "web", "amiga", "vibes"]
 var CATEGORY_META = {
   images: { label: "Images", icon: "\u{F0E09}" },
   parallax: { label: "Parallax", icon: "\u{F0563}" },
   videos: { label: "Videos", icon: "\u{F0567}" },
   animated: { label: "Animated", icon: "\u{F040C}" },
   web: { label: "Web", icon: "\u{F059F}" },
-  amiga: { label: "Amiga", icon: "\u{F0297}" }
+  amiga: { label: "Amiga", icon: "\u{F0297}" },
+  vibes: { label: "Game Vibes", icon: "\u{F0B82}" }
 }
 // A row without a category column (older selectors) is filed by its kind.
 var KIND_CATEGORY = {
   image: "images", parallax: "parallax", video: "videos", gl: "animated",
-  audio: "animated", amiga: "amiga", retro: "animated", web: "web"
+  audio: "animated", amiga: "amiga", vibes: "vibes", retro: "animated", web: "web"
+}
+
+function canBeScreensaver(item) {
+  return !!item && item.kind !== "theme" && item.kind !== "image" && item.category !== "images"
+}
+
+function matchesChoice(item, choice) {
+  if (!item || !choice || choice === "none" || choice === "text") return false
+  return item.applied === choice || item.id === choice
 }
 
 var HERO_WIDTH = 768
@@ -585,6 +595,8 @@ if (typeof module !== "undefined") {
     replacementSelection: replacementSelection,
     normalizeViewMode: normalizeViewMode,
     tunable: tunable,
+    canBeScreensaver: canBeScreensaver,
+    matchesChoice: matchesChoice,
     previewPlan: previewPlan,
     cellsDaemonWanted: cellsDaemonWanted,
     gridShown: gridShown

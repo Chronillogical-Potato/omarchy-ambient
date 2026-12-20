@@ -9,6 +9,8 @@ Item {
  // What the pending open asks for: "" keeps the selector's own default.
  property string pendingMode: ""
  property bool pendingScreensaver: false
+ property string pendingTab: ""
+ property bool pendingForceOpen: false
 
  // All that stays in memory while the selector is unloaded: the two lists as
  // text (a few KiB each) and where the last one stood, so the next open draws
@@ -40,7 +42,12 @@ Item {
   onLoaded: {
    if (root.pendingOpen) {
     root.pendingOpen = false
-    item.toggleMode(root.pendingMode, root.pendingScreensaver)
+    if (root.pendingForceOpen) {
+     root.pendingForceOpen = false
+     item.openMode(root.pendingMode, root.pendingScreensaver, root.pendingTab)
+    } else {
+     item.toggleMode(root.pendingMode, root.pendingScreensaver, root.pendingTab)
+    }
    }
   }
  }
@@ -77,12 +84,17 @@ Item {
 
  // mode is "backgrounds", "themes" or "" (whatever the selector opens on).
  // Asked for the mode that is open, it closes; for the other, it switches.
- function toggleSelector(mode, screensaver) {
+ // When forceOpen is true (from Omarchy menu), always opens/focuses mode+tab.
+ function toggleSelector(mode, screensaver, tab, forceOpen) {
+  tab = String(tab || "")
+  forceOpen = !!forceOpen
   unloadTimer.stop()
   if (!switcherLoader.active) {
    root.pendingOpen = true
    root.pendingMode = mode
    root.pendingScreensaver = screensaver
+   root.pendingTab = tab
+   root.pendingForceOpen = forceOpen
    switcherLoader.setSource(Qt.resolvedUrl("BackgroundSwitcher.qml"), {
     pluginDir: root.pluginDir,
     ipcTarget: "avillagran.ambient-selector",
@@ -94,13 +106,18 @@ Item {
    switcherLoader.active = true
    if (switcherLoader.status === Loader.Ready && switcherLoader.item && root.pendingOpen) {
     root.pendingOpen = false
-    switcherLoader.item.toggleMode(mode, screensaver)
+    root.pendingForceOpen = false
+    if (forceOpen) switcherLoader.item.openMode(mode, screensaver, tab)
+    else switcherLoader.item.toggleMode(mode, screensaver, tab)
    }
   } else if (switcherLoader.status === Loader.Ready && switcherLoader.item) {
-   switcherLoader.item.toggleMode(mode, screensaver)
-  } else if (root.pendingOpen && root.pendingMode !== mode) {
+   if (forceOpen) switcherLoader.item.openMode(mode, screensaver, tab)
+   else switcherLoader.item.toggleMode(mode, screensaver, tab)
+  } else if (root.pendingOpen && (root.pendingMode !== mode || root.pendingTab !== tab || forceOpen)) {
    root.pendingMode = mode
    root.pendingScreensaver = screensaver
+   root.pendingTab = tab
+   root.pendingForceOpen = forceOpen
   } else {
    root.pendingOpen = !root.pendingOpen
   }
@@ -108,10 +125,12 @@ Item {
 
  IpcHandler {
   target: "avillagran.ambient-selector"
-  function toggle(): void { root.toggleSelector("", false) }
-  function toggleBackgrounds(): void { root.toggleSelector("backgrounds", false) }
-  function toggleThemes(): void { root.toggleSelector("themes", false) }
-  function toggleScreensaver(): void { root.toggleSelector("backgrounds", true) }
+  function toggle(): void { root.toggleSelector("", false, "", false) }
+  function toggleBackgrounds(): void { root.toggleSelector("backgrounds", false, "", false) }
+  function toggleThemes(): void { root.toggleSelector("themes", false, "", false) }
+  function toggleScreensaver(): void { root.toggleSelector("backgrounds", true, "", false) }
+  function openBackgrounds(tab: string): void { root.toggleSelector("backgrounds", false, tab || "", true) }
+  function openScreensaver(tab: string): void { root.toggleSelector("backgrounds", true, tab || "", true) }
   function toggleViewMode(): void {
    var s = switcherLoader.item
    if (s && s.opened) s.toggleViewMode()

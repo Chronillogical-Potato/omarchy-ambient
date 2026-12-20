@@ -3004,14 +3004,14 @@ screensaver_selected() {
 }
 
 screensaver_choice() {
-  sed -n 's/^[[:space:]]*choice[[:space:]]*=[[:space:]]*\([A-Za-z0-9:._-]*\).*$/\1/p' "$SCREENSAVER_CONF" 2>/dev/null
+  sed -n 's/^[[:space:]]*choice[[:space:]]*=[[:space:]]*\([^[:cntrl:]]*\)$/\1/p' "$SCREENSAVER_CONF" 2>/dev/null | sed 's/[[:space:]]*$//'
 }
 
 # Selecting a source prepares it now, so the idle timeout never has to
 # install or download anything. A choice picks one thing inside the source.
 select_screensaver() {
   local id=$1 choice=$2 dir temp
-  [[ $choice =~ ^[A-Za-z0-9:._-]*$ ]] || fail "$choice is not a valid choice"
+  [[ $choice != *".."* && $choice =~ ^[A-Za-z0-9/:._\ -]*$ ]] || fail "$choice is not a valid choice"
   if [[ $id != text ]]; then
     dir=$(source_dir "$id") || fail "There is no live screensaver named $id"
     supports "$id" "$dir" screensaver || fail "$(setting "$id" "$dir" name "$id") can't be a screensaver"
@@ -3260,13 +3260,14 @@ menu_rows() {
   fi
   jq -cn --arg id "$style.background" '{($id): {icon: "", label: "Background", aliases: ["background", "wallpaper"]}}' |
     sed 's/^{\(.*\)}$/  \1,/'
-  row "$style.background.theme" "Theme" "󰸌" "The images of the current theme" "" "$select theme"
-  [[ -z $scenes ]] || row "$style.background.screensaver" "Screensaver" "󱄄" "Live ASCII scenes, with previews" \
-    "[[ \$($select --current-category) == background ]]" "$select background"
-  [[ -z $amiga ]] || row "$style.background.amiga" "Amiga Demos" "󰊗" "" \
-    "[[ \$($select --current-category) == amiga ]]" "$select amiga"
+  row "$style.background.selector" "Selector" "󰋫" "Browse all backgrounds and live scenes" "" "$select backgrounds"
+  row "$style.background.theme" "Theme" "󰸌" "The images of the current theme" "" "$select backgrounds images"
+  [[ -z $scenes ]] || row "$style.background.screensaver" "ASCII & Live Scenes" "󱄄" "Live ASCII, shader and web scenes" \
+    "[[ \$($select --current-category) == background ]]" "$select backgrounds animated"
+  [[ -z $amiga ]] || row "$style.background.amiga" "Amiga Demos" "󰊗" "Classic Amiga demos" \
+    "[[ \$($select --current-category) == amiga ]]" "$select backgrounds amiga"
   [[ -z $vibes_bg ]] || row "$style.background.vibes" "Game Vibes" "󰮂" "Playable Game Vibes & Arcade scenes" \
-    "[[ \$($self status) == vibes ]]" "$self start vibes"
+    "[[ \$($self status) == vibes ]]" "$select backgrounds vibes"
   row "$style.background.random" "Random" "󰒟" "A random image or scene" "" "$select random"
   # Only where there is a charger to unplug.
   row "$style.background.battery" "On Battery" "󰂃" "What live backgrounds do without the charger" "" "" "$self battery --available"
@@ -3279,17 +3280,18 @@ menu_rows() {
 
   jq -cn --arg id "$screensaver" '{($id): {icon: "󱄄", label: "Screensaver", aliases: ["screensaver"]}}' |
     sed 's/^{\(.*\)}$/  \1,/'
+  row "$screensaver.live-selector" "Selector" "󱄄" "Browse all screensavers" "" "$select screensaver"
   row "$screensaver.live-text" "Text Effects" "󱄄" "The stock Omarchy screensaver" \
     "[[ \$($self screensaver --get) == text ]]" "$self screensaver --set text"
-  row "$screensaver.live-scenes" "Set ASCII Scenes …" "󱄄" "Pick a scene, with live previews" \
-    "[[ ! \$($self screensaver --get) =~ ^(text|amiga|vibes)\$ ]]" "$select screensaver"
+  row "$screensaver.live-scenes" "ASCII & Live Scenes" "󱄄" "Pick a scene, with live previews" \
+    "[[ ! \$($self screensaver --get) =~ ^(text|amiga|vibes)\$ ]]" "$select screensaver animated"
   if [[ -n $amiga ]]; then
-    row "$screensaver.live-amiga" "Amiga Demos" "󰊗" "" \
-      "[[ \$($self screensaver --get) == amiga ]]" "$self screensaver --set amiga"
+    row "$screensaver.live-amiga" "Amiga Demos" "󰊗" "Classic Amiga demos" \
+      "[[ \$($self screensaver --get) == amiga ]]" "$select screensaver amiga"
   fi
   if [[ -n $vibes ]]; then
     row "$screensaver.live-vibes" "Game Vibes" "󰮂" "Playable Game Vibes & Arcade screensavers" \
-      "[[ \$($self screensaver --get) == vibes ]]" "$self screensaver --set vibes"
+      "[[ \$($self screensaver --get) == vibes ]]" "$select screensaver vibes"
   fi
   if ! native_launcher; then
     row "$screensaver.live-preview" "Preview" "" "" "" "$LAUNCHER force"

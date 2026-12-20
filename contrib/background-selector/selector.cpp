@@ -74,7 +74,7 @@ constexpr long long LOW_MEM_THRESHOLD_KB = 2621440LL;
 
 const std::vector<std::string> GL_SCENES = {"crystal-drift", "signal-field"};
 const std::vector<std::string> BG_CATEGORIES = {
-    "images", "parallax", "videos", "animated", "web", "amiga"
+    "images", "parallax", "videos", "animated", "web", "amiga", "vibes"
 };
 const std::vector<std::string> SHADER_EXTS = {".frag", ".glsl"};
 const std::vector<std::string> LOOSE_EXTS = {".html", ".svg", ".frag", ".glsl"};
@@ -2795,6 +2795,118 @@ std::vector<ChoiceItem> discover_amiga(SelectorEnv& env) {
     return out;
 }
 
+std::string extract_html_title_fast(const fs::path& html_path, const std::string& fallback) {
+    auto text = read_file_opt(html_path);
+    if (!text) return fallback;
+    std::string low = to_lower(*text);
+    auto open = low.find("<title>");
+    if (open == std::string::npos) return fallback;
+    auto close = low.find("</title>", open + 7);
+    if (close == std::string::npos || close <= open + 7) return fallback;
+    std::string raw = trim(text->substr(open + 7, close - (open + 7)));
+    return raw.empty() ? fallback : raw;
+}
+
+std::vector<ChoiceItem> discover_vibes(SelectorEnv& env) {
+    std::vector<ChoiceItem> out;
+    std::unordered_set<std::string> seen;
+
+    auto add_game = [&](const fs::path& game_dir, const std::string& slug) {
+        if (slug.empty() || seen.count(slug)) return;
+        if (!is_reg_file(game_dir / "index.html")) return;
+        seen.insert(slug);
+
+        std::string title;
+        if (is_reg_file(game_dir / "game.json")) {
+            auto txt = read_file_opt(game_dir / "game.json");
+            if (txt) {
+                auto parsed = json_parse_opt(*txt);
+                if (parsed && parsed->is_object()) {
+                    title = trim(parsed->get_str("title", ""));
+                }
+            }
+        }
+        if (title.empty()) {
+            title = extract_html_title_fast(game_dir / "index.html", title_word(slug));
+        }
+
+        const auto& gfiles = dir_listing(env, game_dir).files;
+        std::string poster;
+        for (const char* n : {"poster.png", "poster.jpg", "poster.webp", "preview.png", "preview.jpg", "preview.webp", "icon.svg"}) {
+            if (gfiles.count(n)) {
+                poster = (game_dir / n).string();
+                break;
+            }
+        }
+        if (poster.empty()) {
+            fs::path cached = env.posters / ("vibes-" + slug + ".png");
+            if (is_reg_file(cached)) poster = cached.string();
+        }
+
+        ChoiceItem item;
+        item.id = "vibes:" + slug;
+        item.label = std::move(title);
+        item.source = "vibes";
+        item.choice = slug;
+        item.kind = "vibes";
+        item.poster = std::move(poster);
+        item.media = "";
+        item.applied = "vibes:" + slug;
+        item.has_applied = true;
+        item.category = "vibes";
+        out.push_back(std::move(item));
+    };
+
+    auto scan_root = [&](const fs::path& root) {
+        if (!is_dir_follow(root)) return;
+        const auto& rdirs = dir_listing(env, root).dirs;
+        std::vector<std::string> dirs(rdirs.begin(), rdirs.end());
+        std::sort(dirs.begin(), dirs.end());
+        for (const auto& dname : dirs) {
+            if (dname.empty() || dname[0] == '.') continue;
+            fs::path d = root / dname;
+            bool has_sub = false;
+            fs::path games_sub = d / "games";
+            if (is_dir_follow(games_sub)) {
+                const auto& sdirs = dir_listing(env, games_sub).dirs;
+                std::vector<std::string> subs(sdirs.begin(), sdirs.end());
+                std::sort(subs.begin(), subs.end());
+                for (const auto& sub : subs) {
+                    if (sub.empty() || sub[0] == '.') continue;
+                    if (is_reg_file(games_sub / sub / "index.html")) {
+                        has_sub = true;
+                        add_game(games_sub / sub, sub);
+                    }
+                }
+            }
+            if (!has_sub && is_reg_file(d / "index.html")) {
+                add_game(d, dname);
+            }
+        }
+    };
+
+    if (const char* custom = std::getenv("OMARCHY_AMBIENT_VIBES_DIRS"); custom && *custom) {
+        std::string s(custom);
+        size_t start = 0;
+        while (start <= s.size()) {
+            size_t pos = s.find(':', start);
+            std::string part = (pos == std::string::npos) ? s.substr(start) : s.substr(start, pos - start);
+            if (!part.empty()) scan_root(fs::path(part));
+            if (pos == std::string::npos) break;
+            start = pos + 1;
+        }
+        return out;
+    }
+
+    fs::path xdg_data = env.data.parent_path();
+    scan_root(xdg_data / "omarchy-arcade-screensavers/games");
+    scan_root(env.home / "Games/vibes");
+    const char* op = std::getenv("OMARCHY_PATH");
+    fs::path omarchy_root = (op && *op) ? fs::path(op) : fs::path("/usr/share/omarchy");
+    scan_root(omarchy_root / "default/games/vibes");
+    return out;
+}
+
 std::vector<ChoiceItem> choices(SelectorEnv& env, const std::string& category) {
     if (category == "screensaver") {
         const JsonValue& cat = load_catalog_json(env);
@@ -2821,6 +2933,9 @@ std::vector<ChoiceItem> choices(SelectorEnv& env, const std::string& category) {
     }
     if (category == "amiga") {
         return discover_amiga(env);
+    }
+    if (category == "vibes") {
+        return discover_vibes(env);
     }
     if (category == "theme") {
         fs::path theme_file = env.state_dir / "current/theme.name";
@@ -2869,9 +2984,10 @@ std::vector<ChoiceItem> choices(SelectorEnv& env, const std::string& category) {
         auto vids = discover_videos(env);
         auto anim = discover_animated(env, cat, part.gl_items);
         auto amig = discover_amiga(env);
+        auto vibs = discover_vibes(env);
 
         std::vector<ChoiceItem> out;
-        out.reserve(imgs.size() + part.parallax.size() + vids.size() + anim.size() + part.web_items.size() + amig.size());
+        out.reserve(imgs.size() + part.parallax.size() + vids.size() + anim.size() + part.web_items.size() + amig.size() + vibs.size());
         auto append_vec = [&](std::vector<ChoiceItem>& v) {
             for (auto& x : v) out.push_back(std::move(x));
         };
@@ -2881,6 +2997,7 @@ std::vector<ChoiceItem> choices(SelectorEnv& env, const std::string& category) {
         append_vec(anim);
         append_vec(part.web_items);
         append_vec(amig);
+        append_vec(vibs);
         return out;
     }
     throw SelectorError("unknown category");
@@ -3761,10 +3878,14 @@ bool energy_saver_enabled(const SelectorEnv& env) {
     return !(v == "off" || v == "0" || v == "false" || v == "no");
 }
 
-void open_carousel(const SelectorEnv& env, const std::string& method = "toggle") {
-    if (!succeeds_cmd({"omarchy-shell", "-q", PLUGIN_ID, method})) {
+void open_carousel(const SelectorEnv& env, const std::string& method = "toggle", const std::string& arg = "") {
+    std::vector<std::string> cmd = {"omarchy-shell", "-q", PLUGIN_ID, method};
+    if (!arg.empty() || method == "openBackgrounds" || method == "openScreensaver") {
+        cmd.push_back(arg);
+    }
+    if (!succeeds_cmd(cmd)) {
         run_cmd({env.ambient, "selector", "enable"});
-        run_cmd({"omarchy-shell", "-q", PLUGIN_ID, method});
+        run_cmd(cmd);
     }
 }
 
@@ -3772,6 +3893,7 @@ std::string active_category(SelectorEnv& env) {
     auto [source, _] = split_first_ws(capture_cmd({env.ambient, "status"}));
     if (source.empty()) source = "none";
     if (source == "amiga") return "amiga";
+    if (source == "vibes") return "vibes";
     if (source == "screensaver" || source == "ttfx") return "background";
     for (const auto& i : choices(env, "screensaver")) {
         if (i.source == source) return "background";
@@ -3779,13 +3901,15 @@ std::string active_category(SelectorEnv& env) {
     return "theme";
 }
 
-std::string current_tab(SelectorEnv& env) {
-    if (for_screensaver(env)) {
+std::string current_tab_for(SelectorEnv& env, bool screensaver_target) {
+    if (screensaver_target) {
         std::string source = trim(capture_cmd({env.ambient, "screensaver", "--get"}));
-        if (source.empty() || source == "text" || source == "ttfx" ||
-            source == "screensaver" || source == "amiga") {
+        if (source.empty() || source == "text" || source == "ttfx" || source == "screensaver") {
             return "animated";
         }
+        if (source == "amiga") return "amiga";
+        if (source == "vibes") return "vibes";
+        if (source == "video") return "videos";
         if (is_gl_scene(env, source)) return "animated";
         if (is_parallax_scene(env, source)) return "parallax";
         if (is_web(env, source)) return "web";
@@ -3796,6 +3920,7 @@ std::string current_tab(SelectorEnv& env) {
     if (source.empty()) source = "none";
     if (source == "video") return "videos";
     if (source == "amiga") return "amiga";
+    if (source == "vibes") return "vibes";
     if (source == "screensaver" || source == "ttfx") return "animated";
     if (!source.empty() && source != "none") {
         const JsonValue& cat = load_catalog_json(env);
@@ -3818,13 +3943,26 @@ std::string current_tab(SelectorEnv& env) {
     return "images";
 }
 
-std::string current_choice_value(const SelectorEnv& env) {
-    if (for_screensaver(env)) {
-        std::string sc = capture_cmd({env.ambient, "screensaver", "--get"});
+std::string current_tab(SelectorEnv& env) {
+    return current_tab_for(env, for_screensaver(env));
+}
+
+std::string current_choice_for(const SelectorEnv& env, bool screensaver_target) {
+    if (screensaver_target) {
+        std::string sc = trim(capture_cmd({env.ambient, "screensaver", "--get"}));
+        auto cl = conf_lines(env.config / "screensaver.conf");
+        std::string ch = trim(map_get(cl, "choice"));
         if (sc == "ttfx" || sc == "screensaver") {
-            auto cl = conf_lines(env.config / "screensaver.conf");
-            std::string ch = map_get(cl, "choice");
             if (starts_with(ch, "fx:")) return ch.substr(3);
+        }
+        if (sc == "vibes" && !ch.empty()) return "vibes:" + ch;
+        if (sc == "amiga" && !ch.empty()) return ch;
+        if (sc == "video" && !ch.empty()) {
+            if (path_exists_follow(ch)) {
+                auto rp = realpath_opt(ch);
+                if (rp) return *rp;
+            }
+            return ch;
         }
         return sc;
     }
@@ -3840,6 +3978,7 @@ std::string current_choice_value(const SelectorEnv& env) {
         return choice;
     }
     if (source == "amiga" && !choice.empty()) return choice;
+    if (source == "vibes" && !choice.empty()) return "vibes:" + choice;
     if (source.empty() || source == "none") {
         fs::path cur_bg = env.state_dir / "current/background";
         if (path_exists_follow(cur_bg)) {
@@ -3849,6 +3988,10 @@ std::string current_choice_value(const SelectorEnv& env) {
         return "none";
     }
     return source;
+}
+
+std::string current_choice_value(const SelectorEnv& env) {
+    return current_choice_for(env, for_screensaver(env));
 }
 
 std::string format_preview_list_11(SelectorEnv& env, const std::string& category) {
@@ -3902,21 +4045,31 @@ void apply_category_item(
     SelectorEnv& env,
     const std::string& category,
     const std::string& item_id,
-    std::optional<std::pair<int, int>> tuning = std::nullopt)
+    std::optional<std::pair<int, int>> tuning = std::nullopt,
+    std::optional<bool> explicit_screensaver = std::nullopt)
 {
+    bool as_screensaver = explicit_screensaver.has_value() ? *explicit_screensaver : for_screensaver(env);
     unlink_quiet(env.resolution_undo);
     if (category == "images" || category == "image") {
+        if (as_screensaver) {
+            throw SelectorError("still images cannot be set as a live screensaver");
+        }
         ChoiceItem it; it.path = item_id;
         apply_item(env, "images", it);
         return;
     }
     if (category == "videos" || category == "video") {
+        if (as_screensaver) {
+            if (!explicit_screensaver.has_value()) unlink_quiet(env.target);
+            run_cmd({env.ambient, "screensaver", "--set", "video", item_id});
+            return;
+        }
         ChoiceItem it; it.path = item_id;
         apply_item(env, "videos", it);
         return;
     }
     if (category != "parallax" && category != "animated" &&
-        category != "web" && category != "amiga" && category != "all") {
+        category != "web" && category != "amiga" && category != "vibes" && category != "all") {
         throw SelectorError("unknown category: " + category);
     }
     auto list = choices(env, category);
@@ -3928,11 +4081,19 @@ void apply_category_item(
         throw SelectorError("unknown " + category + " item: " + item_id);
     }
     if (hit->kind == "image") {
+        if (as_screensaver) {
+            throw SelectorError("still images cannot be set as a live screensaver");
+        }
         ChoiceItem it; it.path = hit->id;
         apply_item(env, "images", it);
         return;
     }
     if (hit->kind == "video") {
+        if (as_screensaver) {
+            if (!explicit_screensaver.has_value()) unlink_quiet(env.target);
+            run_cmd({env.ambient, "screensaver", "--set", "video", hit->id});
+            return;
+        }
         ChoiceItem it; it.path = hit->id;
         apply_item(env, "videos", it);
         return;
@@ -3941,8 +4102,8 @@ void apply_category_item(
         (hit->kind == "gl" || hit->kind == "audio" || hit->kind == "parallax" || hit->kind == "web")) {
         store_tuning(env, *hit, tuning->first, tuning->second);
     }
-    if (for_screensaver(env)) {
-        unlink_quiet(env.target);
+    if (as_screensaver) {
+        if (!explicit_screensaver.has_value()) unlink_quiet(env.target);
         run_cmd({env.ambient, "screensaver", "--set", hit->source, hit->choice});
     } else {
         apply_item(env, "screensaver", *hit);
@@ -4514,12 +4675,16 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
         return;
     }
 
-    if ((args.size() == 3 || args.size() == 5) && args[0] == "--apply") {
+    if ((args.size() == 3 || args.size() == 5) &&
+        (args[0] == "--apply" || args[0] == "--apply-bg" || args[0] == "--apply-ss")) {
         std::optional<std::pair<int, int>> tuning;
         if (args.size() == 5) {
             tuning = std::make_pair(parse_int_strict(args[3]), parse_int_strict(args[4]));
         }
-        apply_category_item(env, args[1], args[2], tuning);
+        std::optional<bool> explicit_ss;
+        if (args[0] == "--apply-bg") explicit_ss = false;
+        else if (args[0] == "--apply-ss") explicit_ss = true;
+        apply_category_item(env, args[1], args[2], tuning, explicit_ss);
         return;
     }
 
@@ -4563,6 +4728,14 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
 
     if (args.size() == 1 && args[0] == "--current-tab") {
         std::cout << current_tab(env) << '\n';
+        return;
+    }
+
+    if (args.size() == 1 && args[0] == "--current-both") {
+        std::cout << clean_tsv(current_choice_for(env, false)) << '\t'
+                  << clean_tsv(current_tab_for(env, false)) << '\n'
+                  << clean_tsv(current_choice_for(env, true)) << '\t'
+                  << clean_tsv(current_tab_for(env, true)) << '\n';
         return;
     }
 
@@ -4665,27 +4838,44 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
 
     static const std::vector<std::string> kModes = {
         "background", "backgrounds", "screensaver", "saver",
-        "theme", "themes", "amiga", "random"
+        "theme", "themes", "amiga", "vibes", "random"
     };
-    if (args.size() != 1 || !contains_str(kModes, args[0])) {
-        throw SelectorError("usage: omarchy-ambient-select background|screensaver|theme|themes|amiga|random|current");
+    if ((args.size() != 1 && args.size() != 2) || !contains_str(kModes, args[0])) {
+        throw SelectorError("usage: omarchy-ambient-select background|screensaver [tab]|theme|themes|amiga|vibes|random|current");
     }
 
     std::string category = (args[0] == "saver") ? "screensaver" : args[0];
+    std::string requested_tab = (args.size() == 2) ? args[1] : "";
+    if (requested_tab == "theme") requested_tab = "images";
     if (category == "themes") {
         open_carousel(env, "toggleThemes");
         return;
     }
-    if (category == "backgrounds") {
+    if (category == "backgrounds" || category == "background") {
         ensure_dirs(env.cache);
         unlink_quiet(env.resolution_undo);
         unlink_quiet(env.target);
-        open_carousel(env, "toggleBackgrounds");
+        if (!requested_tab.empty()) {
+            open_carousel(env, "openBackgrounds", requested_tab);
+        } else {
+            open_carousel(env, "toggleBackgrounds");
+        }
+        return;
+    }
+    if (category == "screensaver") {
+        ensure_dirs(env.cache);
+        unlink_quiet(env.resolution_undo);
+        write_file_text(env.target, "screensaver");
+        if (!requested_tab.empty()) {
+            open_carousel(env, "openScreensaver", requested_tab);
+        } else {
+            open_carousel(env, "toggleScreensaver");
+        }
         return;
     }
     if (category == "random") {
         std::vector<std::pair<std::string, std::vector<ChoiceItem>>> available;
-        for (const char* k : {"theme", "screensaver", "amiga"}) {
+        for (const char* k : {"theme", "screensaver", "amiga", "vibes"}) {
             auto list = choices(env, k);
             if (!list.empty()) available.emplace_back(k, std::move(list));
         }
@@ -4706,27 +4896,26 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
         return;
     }
     if (category == "theme") {
-        std::string picked = capture_cmd({"omarchy-theme-bg-switcher"});
-        if (!picked.empty()) {
-            ChoiceItem it;
-            it.path = picked;
-            apply_item(env, category, it);
-        }
+        ensure_dirs(env.cache);
+        unlink_quiet(env.resolution_undo);
+        unlink_quiet(env.target);
+        open_carousel(env, "openBackgrounds", "images");
         return;
     }
     if (category == "amiga") {
-        run_cmd({env.ambient, "start", "amiga"});
+        ensure_dirs(env.cache);
+        unlink_quiet(env.resolution_undo);
+        unlink_quiet(env.target);
+        open_carousel(env, "openBackgrounds", "amiga");
         return;
     }
-
-    ensure_dirs(env.cache);
-    unlink_quiet(env.resolution_undo);
-    if (category == "screensaver") {
-        write_file_text(env.target, "screensaver");
-    } else {
+    if (category == "vibes") {
+        ensure_dirs(env.cache);
+        unlink_quiet(env.resolution_undo);
         unlink_quiet(env.target);
+        open_carousel(env, "openBackgrounds", "vibes");
+        return;
     }
-    open_carousel(env, "toggle");
 }
 
 } // namespace

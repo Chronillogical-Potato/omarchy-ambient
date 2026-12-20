@@ -586,6 +586,11 @@ Item {
 
   // What is applied now, as `select --current-choice` names it.
   property string originalPath: ""
+  property string activeBgChoice: ""
+  property string activeSsChoice: ""
+  property string activeBgTab: ""
+  property string activeSsTab: ""
+  property string requestedTab: ""
 
   // An item to select once the next list has it: what takes a deleted
   // theme's place.
@@ -651,34 +656,42 @@ Item {
   // The single IpcHandler for the whole plugin lives in Service.qml (target
   // = plugin id); it delegates here. mode is "backgrounds", "themes" or ""
   // for the mode last shown.
-  function toggleMode(mode, screensaver) {
+  function toggleMode(mode, screensaver, tab) {
     mode = mode || root.selectorMode
-    if (!root.opened) root.open(mode, screensaver)
-    else if (mode === root.selectorMode && !!screensaver === root.pickingScreensaver) root.close(true)
-    else root.showMode(mode, screensaver)
+    tab = String(tab || "")
+    if (!root.opened) root.open(mode, screensaver, tab)
+    else if (mode === root.selectorMode && !!screensaver === root.pickingScreensaver && (!tab || tab === root.activeCategoryId)) root.close(true)
+    else root.showMode(mode, screensaver, tab)
   }
-  function toggle() { root.toggleMode("", root.pickingScreensaver) }
+  function openMode(mode, screensaver, tab) {
+    mode = mode || root.selectorMode
+    tab = String(tab || "")
+    if (!root.opened) root.open(mode, screensaver, tab)
+    else root.showMode(mode, screensaver, tab)
+  }
+  function toggle() { root.toggleMode("", root.pickingScreensaver, "") }
 
-  function open(mode, screensaver) {
+  function open(mode, screensaver, tab) {
     root.opened = true
-    root.showMode(mode || root.selectorMode, screensaver)
+    root.showMode(mode || root.selectorMode, screensaver, tab || "")
     loadFallbackTimer.restart()
   }
 
   // Draws the mode from what is at hand (the list kept in memory, else the
   // snapshot on disk) and asks for the fresh one behind it.
-  function showMode(mode, screensaver) {
+  function showMode(mode, screensaver, tab) {
     if (root.resolutionChanged) Quickshell.execDetached([root.scriptPath("bin/select"),"--tune-revert"])
     root.resolutionChanged = false
     resolutionApplyTimer.stop()
     root.resetSelection()
     root.selectorMode = mode === "themes" ? "themes" : "backgrounds"
     root.pickingScreensaver = root.backgroundsMode && !!screensaver
+    root.requestedTab = root.backgroundsMode ? String(tab || "") : ""
     root.userNavigated = false
     root.posterAsked = false
     // The screensaver's choice is its own: nothing remembered applies to it.
-    root.originalPath = root.pickingScreensaver ? "" : (root.originalPath || root.cachedChoice)
-    root.currentTab = root.pickingScreensaver ? "" : (root.currentTab || root.cachedTab)
+    root.originalPath = root.pickingScreensaver ? root.activeSsChoice : (root.activeBgChoice || root.originalPath || root.cachedChoice)
+    root.currentTab = root.requestedTab || (root.pickingScreensaver ? root.activeSsTab : (root.activeBgTab || root.currentTab || root.cachedTab))
     root.loadViewMode()
     var known = root.themesMode ? (root.themeTsv || root.cachedThemeTsv) : (root.bgTsv || root.cachedBgTsv)
     if (!known) {
@@ -689,11 +702,10 @@ Item {
     if (known) root.ingest(root.selectorMode, known)
     root.refreshList()
     if (root.backgroundsMode) {
-      pickingForRead.running = true
+      if (!root.requestedTab && !screensaver) pickingForRead.running = true
       fpsCounterRead.running = true
       energySaverRead.running = true
-      readPathProc.running = true
-      currentTabProc.running = true
+      currentBothProc.running = true
     }
     Qt.callLater(() => { if (root.opened) keyHandler.forceActiveFocus() })
   }
@@ -762,9 +774,19 @@ Item {
       applied = SelectorModel.indexOfApplied(items, root.originalPath)
     }
     var selected = keepId ? SelectorModel.indexOfId(items, keepId) : -1
+    var category = -1
+    if (mode === "backgrounds" && root.requestedTab && !root.userNavigated) {
+      category = SelectorModel.categoryIndexFor(cats, root.requestedTab)
+      if (category !== -1) {
+        if (applied !== -1 && items[applied].category === root.requestedTab) selected = applied
+        else selected = SelectorModel.indexAtPos(cats[category].indices, 0, 0)
+      }
+    }
     if (selected === -1) selected = applied
-    var category = SelectorModel.categoryIndexFor(cats, selected !== -1 ? items[selected].category
-      : (root.userNavigated ? keepCategory : root.currentTab || keepCategory))
+    if (category === -1) {
+      category = SelectorModel.categoryIndexFor(cats, selected !== -1 ? items[selected].category
+        : (root.userNavigated ? keepCategory : root.currentTab || keepCategory))
+    }
     if (category === -1) category = 0
     if (selected === -1) selected = SelectorModel.indexAtPos(cats.length > 0 ? cats[category].indices : null, 0, 0)
 
@@ -787,13 +809,24 @@ Item {
     Qt.callLater(() => { if (root.opened) keyHandler.forceActiveFocus() })
   }
 
-  // Selects what is applied, once the selector has said what that is, unless
-  // the user has already moved.
+  // Selects what is applied (or the explicitly requested section tab), once
+  // the selector has reported both active choices, unless the user moved.
   function selectCurrentItem() {
     if (!root.itemsLoaded || !root.backgroundsMode || root.currentItems.length === 0) return
     var applied = SelectorModel.indexOfApplied(root.currentItems, root.originalPath)
     root.appliedIndex = applied
     if (root.userNavigated) return
+    if (root.requestedTab) {
+      var reqCat = SelectorModel.categoryIndexFor(root.categories, root.requestedTab)
+      if (reqCat !== -1) {
+        if (reqCat !== root.categoryIndex) root.setCategory(reqCat)
+        if (applied !== -1 && root.currentItems[applied].category === root.requestedTab) {
+          root.selectedIndex = applied
+        }
+        root.revealSelected(true)
+        return
+      }
+    }
     if (applied !== -1) {
       var category = SelectorModel.categoryIndexFor(root.categories, root.currentItems[applied].category)
       if (category !== -1 && category !== root.categoryIndex) root.setCategory(category)
@@ -1012,6 +1045,39 @@ Item {
     root.tuningOverrides=({})
     root.opened=false
   }
+  function applyAs(asScreensaver, closeAfter) {
+    const item = root.currentItems[root.selectedIndex]
+    if (!item) {
+      if (closeAfter) root.opened = false
+      return
+    }
+    if (asScreensaver && !SelectorModel.canBeScreensaver(item)) return
+    const pending = resolutionApplyTimer.running && root.resolutionItem === item.path
+    resolutionApplyTimer.stop()
+    root.resolutionChanged = false
+    const flag = asScreensaver ? "--apply-ss" : "--apply-bg"
+    Quickshell.execDetached([root.scriptPath("bin/select"), flag, item.category, item.id]
+      .concat(pending ? [String(root.resolutionSteps), String(root.fpsLimit)] : []))
+    const choiceId = item.applied || item.id
+    if (asScreensaver) {
+      root.activeSsChoice = choiceId
+      root.activeSsTab = item.category
+      if (root.pickingScreensaver) {
+        root.originalPath = choiceId
+        root.currentTab = item.category
+        root.appliedIndex = root.selectedIndex
+      }
+    } else {
+      root.activeBgChoice = choiceId
+      root.activeBgTab = item.category
+      if (!root.pickingScreensaver) {
+        root.originalPath = choiceId
+        root.currentTab = item.category
+        root.appliedIndex = root.selectedIndex
+      }
+    }
+    if (closeAfter) root.opened = false
+  }
   function applyCurrent() {
     const item=root.currentItems[root.selectedIndex]
     if (root.themesMode) {
@@ -1019,17 +1085,7 @@ Item {
       root.opened=false
       return
     }
-    const pending=resolutionApplyTimer.running && item && root.resolutionItem === item.path
-    resolutionApplyTimer.stop()
-    root.resolutionChanged=false
-    if (item) {
-      Quickshell.execDetached([root.scriptPath("bin/select"),"--apply",item.category,item.id].concat(pending ? [String(root.resolutionSteps),String(root.fpsLimit)] : []))
-      if (!root.pickingScreensaver) {
-        root.originalPath=item.applied || item.id
-        root.currentTab=item.category
-      }
-    }
-    root.opened=false
+    root.applyAs(root.pickingScreensaver, true)
   }
 
   // ------------------------------------------------------ theme delete
@@ -1198,9 +1254,12 @@ Item {
         const screensaver = this.text.trim()==="screensaver"
         if (!root.opened || !root.backgroundsMode || screensaver === root.pickingScreensaver) return
         root.pickingScreensaver = screensaver
-        if (screensaver) { root.originalPath = ""; root.currentTab = "" }
+        if (screensaver) {
+          root.originalPath = root.activeSsChoice
+          if (!root.requestedTab) root.currentTab = root.activeSsTab
+        }
         if (root.shownTsv) root.ingest("backgrounds", root.shownTsv)
-        readPathProc.running = true
+        currentBothProc.running = true
       }
     }
   }
@@ -1237,26 +1296,23 @@ Item {
   }
 
   Process {
-    id: readPathProc
-    command: [root.scriptPath("bin/select"),"--current-choice"]
+    id: currentBothProc
+    command: [root.scriptPath("bin/select"),"--current-both"]
     stdout: StdioCollector {
       onStreamFinished: {
-        const choice = this.text.trim()
-        if (!root.opened || !root.backgroundsMode || !choice) return
-        root.originalPath = choice
-        root.selectCurrentItem()
-      }
-    }
-  }
-
-  Process {
-    id: currentTabProc
-    command: [root.scriptPath("bin/select"),"--current-tab"]
-    stdout: StdioCollector {
-      onStreamFinished: {
-        const tab = this.text.trim()
-        if (!root.opened || !root.backgroundsMode || !SelectorModel.CATEGORY_META[tab] || tab === root.currentTab) return
-        root.currentTab = tab
+        if (!root.opened || !root.backgroundsMode) return
+        const lines = this.text.replace(/\r/g, "").split("\n")
+        const bgParts = (lines[0] || "").split("\t")
+        const ssParts = (lines[1] || "").split("\t")
+        root.activeBgChoice = (bgParts[0] || "").trim()
+        root.activeBgTab = (bgParts[1] || "").trim()
+        root.activeSsChoice = (ssParts[0] || "").trim()
+        root.activeSsTab = (ssParts[1] || "").trim()
+        root.originalPath = root.pickingScreensaver ? root.activeSsChoice : root.activeBgChoice
+        if (!root.requestedTab) {
+          const tab = root.pickingScreensaver ? root.activeSsTab : root.activeBgTab
+          if (SelectorModel.CATEGORY_META[tab]) root.currentTab = tab
+        }
         root.selectCurrentItem()
       }
     }
@@ -1284,6 +1340,7 @@ Item {
     // A scene dropped into ~/Wallpapers/Web shows up while the selector is open.
     if (cat === "web") return Quickshell.env("OMARCHY_AMBIENT_WEB_DIR") || home + "/Wallpapers/Web"
     if (cat === "amiga") return home + "/.local/share/omarchy-ambient/amiga/demos"
+    if (cat === "vibes") return home + "/Games/vibes"
     if (cat === "parallax") return home + "/Wallpapers/Animated"
     if (cat === "videos") return home + "/Wallpapers/Videos"
     if (cat === "images") return home + "/Wallpapers/Images"
@@ -1367,6 +1424,8 @@ Item {
 
     if (key === Qt.Key_G) { root.toggleViewMode(); return true }
     if (!root.backgroundsMode) return false
+    if (key === Qt.Key_S) { if (!event.isAutoRepeat) root.applyAs(true, false); return true }
+    if (key === Qt.Key_B) { if (!event.isAutoRepeat) root.applyAs(false, false); return true }
     if (key >= Qt.Key_1 && key <= Qt.Key_9) { root.switchCategory(key - Qt.Key_1); return true }
     if (key === Qt.Key_F) { if (!event.isAutoRepeat) root.toggleFpsCounter(); return true }
     if (key === Qt.Key_E) { if (!event.isAutoRepeat) root.toggleEnergySaver(); return true }
@@ -1390,7 +1449,12 @@ Item {
     const tiles = root.viewMode === "tiles", many = root.catCount > 1
     const list = [{ text: tiles ? "← → ↑ ↓ item" : "← → item", color: fg }]
     if (many) list.push({ text: tiles ? "pgup pgdn category" : "↑ ↓ category", color: fg })
-    list.push({ text: "⏎ apply", color: on, bold: true })
+    list.push({ text: root.pickingScreensaver ? "⏎ screensaver" : "⏎ apply", color: on, bold: true })
+    if (root.backgroundsMode) {
+      list.push({ text: "B background", color: fg })
+      const ssOk = SelectorModel.canBeScreensaver(root.selectedItem)
+      list.push({ text: "S screensaver", color: ssOk ? fg : off })
+    }
     list.push({ text: "tab " + (tiles ? "carousel" : "tiles"), color: fg })
     list.push({ text: root.themesMode ? "type to filter" : "/ filter", color: root.filterFocused || root.filterText ? on : fg })
     if (root.themesMode && root.selectedItem && root.selectedItem.deletable === true) list.push({ text: "del delete", color: fg })
@@ -1709,6 +1773,56 @@ Item {
               font.pixelSize: Style.font.display
             }
 
+            // Active Background / Screensaver badges on the card (top-right inside skew).
+            readonly property bool isBg: root.backgroundsMode && SelectorModel.matchesChoice(card.itemData, root.activeBgChoice)
+            readonly property bool isSs: root.backgroundsMode && SelectorModel.matchesChoice(card.itemData, root.activeSsChoice)
+            Row {
+              visible: (card.isBg || card.isSs) && opacity > 0
+              opacity: Math.max(card.hero * (1 - card.m), card.m)
+              anchors.top: parent.top
+              anchors.topMargin: 10
+              anchors.right: parent.right
+              anchors.rightMargin: 10 + Math.round(Math.abs(face.skew) * 0.25)
+              spacing: 6
+              z: 10
+              Rectangle {
+                visible: card.isBg
+                width: bgBadgeTxt.implicitWidth + 14
+                height: 20
+                radius: 10
+                color: Util.alpha(root.dimColor, 0.9)
+                border.width: 1
+                border.color: root.selectedBorder
+                Text {
+                  id: bgBadgeTxt
+                  anchors.centerIn: parent
+                  text: "Background"
+                  color: root.selectedBorder
+                  font.family: Style.fontFamily
+                  font.pixelSize: Math.max(10, Style.font.body - 2)
+                  font.weight: Font.DemiBold
+                }
+              }
+              Rectangle {
+                visible: card.isSs
+                width: ssBadgeTxt.implicitWidth + 14
+                height: 20
+                radius: 10
+                color: Util.alpha(root.dimColor, 0.9)
+                border.width: 1
+                border.color: Util.alpha(root.foreground, 0.85)
+                Text {
+                  id: ssBadgeTxt
+                  anchors.centerIn: parent
+                  text: "Screensaver"
+                  color: root.foreground
+                  font.family: Style.fontFamily
+                  font.pixelSize: Math.max(10, Style.font.body - 2)
+                  font.weight: Font.DemiBold
+                }
+              }
+            }
+
             // A theme's palette, from its colors.toml: the accent as a capsule,
             // the text color, then its chromatic colors, on its own background.
             Rectangle {
@@ -2018,32 +2132,73 @@ Item {
         }
       }
 
-      // ---- selected item name, under the hero: the live preview window
-      // covers the slice once it draws, so a name inside it would vanish.
-      Rectangle {
+      // ---- selected item name + live Background/Screensaver badges under the hero:
+      // visible even when a live preview window covers the center slice.
+      Row {
+        id: heroCaptionRow
         visible: root.showLabels && opacity > 0 && heroLabel.text !== ""
         opacity: (1 - root.morph) * root.bandOpen
         x: Math.round(root.heroRect.x + (root.expandedWidth - width) / 2)
         y: root.carouselTop + root.expandedHeight + 4
-        width: Math.min(root.expandedWidth - 40, heroLabel.implicitWidth + 24)
-        height: 26
-        radius: 13
-        color: Util.alpha(root.dimColor, 0.86)
-        border.width: 1
-        border.color: Util.alpha(root.foreground, 0.16)
-        Text {
-          id: heroLabel
-          anchors.centerIn: parent
-          width: Math.min(implicitWidth, parent.width - 18)
-          textFormat: Text.PlainText
-          text: root.visibleCount === 0 ? "" : root.selectedItem ? root.selectedItem.name : ""
-          color: root.foreground
-          font.family: Style.fontFamily
-          font.pixelSize: Style.font.heading
-          font.weight: Font.DemiBold
-          horizontalAlignment: Text.AlignHCenter
-          verticalAlignment: Text.AlignVCenter
-          elide: Text.ElideRight
+        spacing: 8
+
+        Rectangle {
+          width: Math.min(root.expandedWidth - 40, heroLabel.implicitWidth + 24)
+          height: 26
+          radius: 13
+          color: Util.alpha(root.dimColor, 0.86)
+          border.width: 1
+          border.color: Util.alpha(root.foreground, 0.16)
+          Text {
+            id: heroLabel
+            anchors.centerIn: parent
+            width: Math.min(implicitWidth, parent.width - 18)
+            textFormat: Text.PlainText
+            text: root.visibleCount === 0 ? "" : root.selectedItem ? root.selectedItem.name : ""
+            color: root.foreground
+            font.family: Style.fontFamily
+            font.pixelSize: Style.font.heading
+            font.weight: Font.DemiBold
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+          }
+        }
+        Rectangle {
+          visible: root.backgroundsMode && SelectorModel.matchesChoice(root.selectedItem, root.activeBgChoice)
+          width: heroBgTag.implicitWidth + 16
+          height: 26
+          radius: 13
+          color: Util.alpha(root.dimColor, 0.92)
+          border.width: 1.5
+          border.color: root.selectedBorder
+          Text {
+            id: heroBgTag
+            anchors.centerIn: parent
+            text: "Background"
+            color: root.selectedBorder
+            font.family: Style.fontFamily
+            font.pixelSize: Style.font.body
+            font.weight: Font.DemiBold
+          }
+        }
+        Rectangle {
+          visible: root.backgroundsMode && SelectorModel.matchesChoice(root.selectedItem, root.activeSsChoice)
+          width: heroSsTag.implicitWidth + 16
+          height: 26
+          radius: 13
+          color: Util.alpha(root.dimColor, 0.92)
+          border.width: 1.5
+          border.color: Util.alpha(root.foreground, 0.85)
+          Text {
+            id: heroSsTag
+            anchors.centerIn: parent
+            text: "Screensaver"
+            color: root.foreground
+            font.family: Style.fontFamily
+            font.pixelSize: Style.font.body
+            font.weight: Font.DemiBold
+          }
         }
       }
 

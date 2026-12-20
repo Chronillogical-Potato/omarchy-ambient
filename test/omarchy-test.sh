@@ -80,8 +80,9 @@ assert "the extension still parses" eval "parse \"\$extension\" >/dev/null"
 assert_eq "the user's rows stay" "$(row personal.notes label)" "Notes"
 assert_eq "Background becomes a submenu under Style on Omarchy 4.0" "$(row style.background action)" ""
 assert_eq "it keeps its label" "$(row style.background label)" "Background"
-assert_eq "Background > Screensaver opens the selector" "$(row style.background.screensaver action)" "omarchy-ambient-select background"
-assert_eq "Background > Theme opens the theme images" "$(row style.background.theme action)" "omarchy-ambient-select theme"
+assert_eq "Background > Selector opens the unified selector" "$(row style.background.selector action)" "omarchy-ambient-select backgrounds"
+assert_eq "Background > ASCII & Live Scenes opens animated section" "$(row style.background.screensaver action)" "omarchy-ambient-select backgrounds animated"
+assert_eq "Background > Theme opens the theme images section" "$(row style.background.theme action)" "omarchy-ambient-select backgrounds images"
 assert_eq "Background > Random picks one" "$(row style.background.random action)" "omarchy-ambient-select random"
 assert_eq "no Amiga row without an Amiga source" "$(row style.background.amiga label)" ""
 assert_eq "Background > On Battery is a submenu" "$(row style.background.battery action)" ""
@@ -90,7 +91,8 @@ assert_eq "On Battery > Full" "$(row style.background.battery.full action)" "$AM
 assert_eq "On Battery > 20 FPS" "$(row style.background.battery.20fps label)" "20 FPS"
 assert_eq "On Battery > Turn Off" "$(row style.background.battery.off action)" "$AMBIENT battery --set off"
 assert_eq "the current choice is checked" "$(row style.background.battery.off checked)" "[[ \$($AMBIENT battery --get) == off ]]"
-assert_eq "the screensaver menu opens the selector" "$(row style.screensaver.live-scenes action)" "omarchy-ambient-select screensaver"
+assert_eq "Screensaver > Selector opens unified screensaver selector" "$(row style.screensaver.live-selector action)" "omarchy-ambient-select screensaver"
+assert_eq "the screensaver menu opens the animated section" "$(row style.screensaver.live-scenes action)" "omarchy-ambient-select screensaver animated"
 assert_eq "the stock one can be chosen back" "$(row style.screensaver.live-text action)" "$AMBIENT screensaver --set text"
 assert_eq "the scenes are checked unless text, Amiga or Game Vibes is chosen" "$(row style.screensaver.live-scenes checked)" "[[ ! \$($AMBIENT screensaver --get) =~ ^(text|amiga|vibes)\$ ]]"
 assert_eq "Preview runs the routed launcher" "$(row style.screensaver.live-preview action)" "$launcher force"
@@ -123,11 +125,13 @@ assert_eq "status says nothing is installed" "$("$AMBIENT" installed)" "menu=no 
 rm "$extension"
 fake_omarchy appearance
 "$AMBIENT" install >/dev/null 2>&1
-assert_eq "a missing extension is created" "$(row appearance.background.screensaver label)" "Screensaver"
+assert_eq "a missing extension is created" "$(row appearance.background.screensaver label)" "ASCII & Live Scenes"
 assert_eq "Appearance > Background has its icon" "$(row appearance.background icon)" ""
+assert_eq "Appearance > Background > Selector exists" "$(row appearance.background.selector label)" "Selector"
 assert_eq "Appearance > Background > Theme has its icon" "$(row appearance.background.theme icon)" "󰸌"
-assert_eq "Screensaver lives directly under Appearance (not Branding)" "$(row appearance.screensaver.live-scenes label)" "Set ASCII Scenes …"
+assert_eq "Screensaver lives directly under Appearance (not Branding)" "$(row appearance.screensaver.live-scenes label)" "ASCII & Live Scenes"
 assert_eq "Appearance > Screensaver has its icon" "$(row appearance.screensaver icon)" "󱄄"
+assert_eq "Appearance > Screensaver > Selector exists" "$(row appearance.screensaver.live-selector label)" "Selector"
 "$AMBIENT" remove >/dev/null 2>&1
 
 # An Omarchy that does it all itself.
@@ -152,7 +156,7 @@ omarchy plugin list --json >/dev/null; omarchy plugin enable amiga.idle
 "$AMBIENT" install >"$scratch/out" 2>&1
 assert "another idle clone is not replaced" test ! -e "$plugin"
 assert "and the user is told" grep -q "already replaced by amiga.idle" "$scratch/out"
-assert_eq "the menu rows still go in" "$(row style.background.screensaver action)" "omarchy-ambient-select background"
+assert_eq "the menu rows still go in" "$(row style.background.screensaver action)" "omarchy-ambient-select backgrounds animated"
 
 "$AMBIENT" remove >/dev/null 2>&1
 omarchy plugin disable amiga.idle; rm -rf "$XDG_CONFIG_HOME/omarchy/plugins/amiga.idle"
