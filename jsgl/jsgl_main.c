@@ -1139,10 +1139,11 @@ static void update_surface_size(void) {
     int bh = (int)lround((double)g_host.logical_h * g_host.scale);
     if (bw < 1) bw = 1;
     if (bh < 1) bh = 1;
-    /* Cap buffer pixels near 1080p in wallpaper mode (and 1440p in screensaver/vibes) unless --no-cap */
+    /* Cap buffer pixels near 900p (~1.30M px) in background mode (keeping screensaver
+     * crisp at 1440p) unless --no-cap, cutting Retina/4K GEM VRAM & fragment fill ~38%. */
     double eff_scale = g_host.scale;
-    int64_t max_px = g_host.screensaver ? (2560LL * 1440LL) : (2048LL * 1280LL);
-    double target_px = g_host.screensaver ? (2560.0 * 1440.0) : (1920.0 * 1080.0);
+    int64_t max_px = g_host.screensaver ? (2560LL * 1440LL) : (1440LL * 960LL);
+    double target_px = g_host.screensaver ? (2560.0 * 1440.0) : (1440.0 * 900.0);
     if (!g_host.no_cap && (int64_t)bw * bh > max_px) {
         double ratio = sqrt(target_px / (double)((int64_t)bw * bh));
         bw = (int)lround(bw * ratio);
@@ -1526,6 +1527,9 @@ static bool init_wayland_and_egl(void) {
 
     wl_surface_commit(g_host.surface);
     while (!g_host.configured && wl_display_dispatch(g_host.display) >= 0) {}
+    /* Catch fractional_scale.preferred_scale before creating the EGL swapchain so
+     * Mesa never allocates & discards a full-size initial swapchain in bo-cache. */
+    wl_display_roundtrip(g_host.display);
 
     g_host.egl_dpy = eglGetDisplay((EGLNativeDisplayType)g_host.display);
     if (g_host.egl_dpy == EGL_NO_DISPLAY || !eglInitialize(g_host.egl_dpy, NULL, NULL)) {
@@ -1912,6 +1916,8 @@ int main(int argc, char **argv) {
     double exc_window_ms = bench_t0;
     bool use_frame_cb = (g_host.bench_frames == 0 && strcmp(g_host.pause_mode, "none") != 0);
     bool want_frame = false;
+    double last_worker_ms = 0.0;
+    bool worker_idle_trim_pending = false;
 
     while (!g_quit) {
         while (wl_display_prepare_read(g_host.display) != 0) {
@@ -1953,6 +1959,18 @@ int main(int argc, char **argv) {
         /* Drain Worker replies immediately on eventfd wakeup (<15us latency) */
         if (pr > 0 && widx >= 0 && (pfds[widx].revents & POLLIN)) {
             jsgl_worker_drain(g_host.js);
+            last_worker_ms = jsgl_now_ms();
+            worker_idle_trim_pending = true;
+        }
+        /* One-shot cleanup 2s after a Worker burst goes idle (e.g. checkmate sculpting) */
+        if (worker_idle_trim_pending && g_host.probation_passed &&
+            (jsgl_now_ms() - last_worker_ms) >= 2000.0) {
+            worker_idle_trim_pending = false;
+            glReleaseShaderCompiler();
+            JSGarbageCollect(g_host.js);
+#ifdef __GLIBC__
+            malloc_trim(0);
+#endif
         }
 
         /* Live Omarchy theme hot-reload via inotify (re-arms watches after symlink/dir replacement) */
