@@ -748,6 +748,29 @@ typedef struct {
     char *title;
 } HtmlWalkOut;
 
+static bool is_js_script_type(const char *type) {
+    if (!type || !type[0]) return true;
+    /* Strip leading/trailing whitespace and optional MIME parameters (;charset=...) */
+    while (*type && isspace((unsigned char)*type)) type++;
+    const char *end = type;
+    while (*end && *end != ';' && !isspace((unsigned char)*end)) end++;
+    size_t len = (size_t)(end - type);
+    if (len == 0) return true;
+    static const char *const js_types[] = {
+        "module", "importmap",
+        "text/javascript", "application/javascript",
+        "text/ecmascript", "application/ecmascript",
+        "text/x-javascript", "application/x-javascript",
+        "text/x-ecmascript", "application/x-ecmascript",
+        "text/jscript", "text/livescript",
+    };
+    for (size_t i = 0; i < sizeof(js_types) / sizeof(js_types[0]); i++) {
+        if (strlen(js_types[i]) == len && strncasecmp(type, js_types[i], len) == 0)
+            return true;
+    }
+    return false;
+}
+
 static void walk_add_script(HtmlWalkOut *w, const char *type, const char *src, const char *code) {
     if (w->count >= w->cap) {
         w->cap = w->cap ? w->cap * 2 : 8;
@@ -769,13 +792,19 @@ static void populate_js_dom(JSContextRef ctx, xmlNode *node, JSObjectRef parent_
             const char *tag = (const char *)cur->name;
             if (strcasecmp(tag, "script") == 0) {
                 xmlChar *type = xmlGetProp(cur, (const xmlChar *)"type");
-                xmlChar *src = xmlGetProp(cur, (const xmlChar *)"src");
-                xmlChar *content = xmlNodeGetContent(cur);
-                walk_add_script(out, (const char *)type, (const char *)src, (const char *)content);
+                bool is_js = is_js_script_type((const char *)type);
+                if (is_js) {
+                    xmlChar *src = xmlGetProp(cur, (const xmlChar *)"src");
+                    xmlChar *content = xmlNodeGetContent(cur);
+                    walk_add_script(out, (const char *)type, (const char *)src, (const char *)content);
+                    if (type) xmlFree(type);
+                    if (src) xmlFree(src);
+                    if (content) xmlFree(content);
+                    continue;
+                }
                 if (type) xmlFree(type);
-                if (src) xmlFree(src);
-                if (content) xmlFree(content);
-                continue;
+                /* Non-JS <script type="application/json"> etc. is an HTML5 data block:
+                 * fall through to attach it to the DOM so getElementById().textContent works. */
             }
             if (strcasecmp(tag, "style") == 0) {
                 xmlChar *content = xmlNodeGetContent(cur);
@@ -800,8 +829,15 @@ static void populate_js_dom(JSContextRef ctx, xmlNode *node, JSObjectRef parent_
             }
 
             JSObjectRef elem_js = NULL;
-            if (strcasecmp(tag, "html") == 0 || strcasecmp(tag, "head") == 0) {
+            if (strcasecmp(tag, "html") == 0) {
                 populate_js_dom(ctx, cur->children, parent_js, out);
+                continue;
+            }
+            if (strcasecmp(tag, "head") == 0) {
+                JSValueRef doc_v = jsgl_get_prop(ctx, JSContextGetGlobalObject(ctx), "document");
+                JSValueRef head_v = doc_v && JSValueIsObject(ctx, doc_v) ? jsgl_get_prop(ctx, (JSObjectRef)doc_v, "head") : NULL;
+                elem_js = (head_v && JSValueIsObject(ctx, head_v)) ? (JSObjectRef)head_v : parent_js;
+                populate_js_dom(ctx, cur->children, elem_js, out);
                 continue;
             }
             if (strcasecmp(tag, "body") == 0) {
@@ -837,7 +873,7 @@ static void populate_js_dom(JSContextRef ctx, xmlNode *node, JSObjectRef parent_
                 }
             }
             populate_js_dom(ctx, cur->children, elem_js ? elem_js : parent_js, out);
-        } else if (cur->type == XML_TEXT_NODE && parent_js && cur->content) {
+        } else if ((cur->type == XML_TEXT_NODE || cur->type == XML_CDATA_SECTION_NODE) && parent_js && cur->content) {
             /* Append non-empty text into parent.textContent */
             const char *txt = (const char *)cur->content;
             bool all_ws = true;
@@ -1056,6 +1092,11 @@ static bool probe_scan_html_tags(xmlNode *node, HtmlWalkOut *out, char *reason, 
             snprintf(reason, rsz, "unsupported HTML media/frame tag <%s>", tag);
             return false;
         }
+        if (strcasecmp(tag, "input") == 0 || strcasecmp(tag, "select") == 0 ||
+            strcasecmp(tag, "textarea") == 0) {
+            snprintf(reason, rsz, "unsupported HTML form control <%s>", tag);
+            return false;
+        }
         if (strcasecmp(tag, "link") == 0) {
             xmlChar *href = xmlGetProp(cur, (const xmlChar *)"href");
             if (href) {
@@ -1070,12 +1111,14 @@ static bool probe_scan_html_tags(xmlNode *node, HtmlWalkOut *out, char *reason, 
         }
         if (strcasecmp(tag, "script") == 0) {
             xmlChar *type = xmlGetProp(cur, (const xmlChar *)"type");
-            xmlChar *src = xmlGetProp(cur, (const xmlChar *)"src");
-            xmlChar *content = xmlNodeGetContent(cur);
-            walk_add_script(out, (const char *)type, (const char *)src, (const char *)content);
+            if (is_js_script_type((const char *)type)) {
+                xmlChar *src = xmlGetProp(cur, (const xmlChar *)"src");
+                xmlChar *content = xmlNodeGetContent(cur);
+                walk_add_script(out, (const char *)type, (const char *)src, (const char *)content);
+                if (src) xmlFree(src);
+                if (content) xmlFree(content);
+            }
             if (type) xmlFree(type);
-            if (src) xmlFree(src);
-            if (content) xmlFree(content);
             continue;
         }
         if (!probe_scan_html_tags(cur->children, out, reason, rsz)) return false;

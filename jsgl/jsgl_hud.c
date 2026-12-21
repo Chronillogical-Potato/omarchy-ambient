@@ -396,23 +396,183 @@ static void collect_buttons(JSContextRef ctx, JSObjectRef el, JSObjectRef *out, 
 static void button_label(JSContextRef ctx, JSObjectRef btn, char *out, size_t cap) {
     collect_text(ctx, btn, out, cap);
     if (out[0]) return;
-    /* Fallback to data-do or title attribute for icon-only buttons */
+    /* Fallback to aria-label, data-do, or title attribute for icon-only buttons */
     JSValueRef get_a = jsgl_get_prop(ctx, btn, "getAttribute");
     if (get_a && JSValueIsObject(ctx, get_a)) {
-        JSValueRef a1[1] = { jsgl_str(ctx, "data-do") };
-        char *dd = jsgl_val_to_cstr(ctx, JSObjectCallAsFunction(ctx, (JSObjectRef)get_a, btn, 1, a1, NULL));
-        if (dd && dd[0]) {
-            snprintf(out, cap, "%s", dd);
-            if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 32);
+        const char *attrs[3] = { "aria-label", "data-do", "title" };
+        for (int i = 0; i < 3; i++) {
+            JSValueRef a1[1] = { jsgl_str(ctx, attrs[i]) };
+            JSValueRef av = JSObjectCallAsFunction(ctx, (JSObjectRef)get_a, btn, 1, a1, NULL);
+            if (!av || JSValueIsNull(ctx, av) || JSValueIsUndefined(ctx, av)) continue;
+            char *dd = jsgl_val_to_cstr(ctx, av);
+            if (dd && dd[0]) {
+                snprintf(out, cap, "%s", dd);
+                if (out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 32);
+                free(dd);
+                return;
+            }
             free(dd);
-            return;
         }
-        free(dd);
     }
     snprintf(out, cap, "Act");
 }
 
 /* ---- Rasterize top #hud bar & centered .screen/.dialog card ---- */
+
+typedef struct {
+    double bg_r, bg_g, bg_b;
+    double fg_r, fg_g, fg_b;
+    double ac_r, ac_g, ac_b;
+    int cw, ch;
+    float ox, oy;
+    double cur_y;
+} HudModalCtx;
+
+static void paint_modal_children(JSContextRef ctx, cairo_t *cr, JSObjectRef container, HudModalCtx *m, int depth) {
+    if (!container || depth > 8 || m->cur_y >= m->ch - 24.0) return;
+    JSValueRef ich_v = jsgl_get_prop(ctx, container, "children");
+    uint32_t icnt = (ich_v && JSValueIsObject(ctx, ich_v)) ? jsgl_to_u32(ctx, jsgl_get_prop(ctx, (JSObjectRef)ich_v, "length")) : 0;
+    for (uint32_t i = 0; i < icnt && m->cur_y < m->ch - 24.0; i++) {
+        JSValueRef iv = JSObjectGetPropertyAtIndex(ctx, (JSObjectRef)ich_v, i, NULL);
+        if (!iv || !JSValueIsObject(ctx, iv)) continue;
+        JSObjectRef child = (JSObjectRef)iv;
+        if (el_is_hidden(ctx, child)) continue;
+        char *tag = jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, child, "tagName"));
+        if (!tag) continue;
+
+        if (strcmp(tag, "SECTION") == 0 || strcmp(tag, "HEADER") == 0 || strcmp(tag, "MAIN") == 0 ||
+            strcmp(tag, "FOOTER") == 0 || strcmp(tag, "ARTICLE") == 0 || strcmp(tag, "NAV") == 0) {
+            paint_modal_children(ctx, cr, child, m, depth + 1);
+        } else if (strcmp(tag, "H1") == 0 || strcmp(tag, "H2") == 0) {
+            char txt[160];
+            collect_text(ctx, child, txt, sizeof(txt));
+            if (!txt[0]) {
+                JSValueRef ga = jsgl_get_prop(ctx, child, "getAttribute");
+                if (ga && JSValueIsObject(ctx, ga)) {
+                    JSValueRef a[1] = { jsgl_str(ctx, "aria-label") };
+                    JSValueRef av = JSObjectCallAsFunction(ctx, (JSObjectRef)ga, child, 1, a, NULL);
+                    if (av && !JSValueIsNull(ctx, av) && !JSValueIsUndefined(ctx, av)) {
+                        char *al = jsgl_val_to_cstr(ctx, av);
+                        if (al) { snprintf(txt, sizeof(txt), "%s", al); free(al); }
+                    }
+                }
+            }
+            if (txt[0]) {
+                const char *font = (strcmp(tag, "H1") == 0) ? "Sans Bold 26" : "Sans Bold 18";
+                int th = draw_pango_text(cr, txt, font, 28.0, m->cur_y, m->cw - 56.0, PANGO_ALIGN_CENTER,
+                                         m->ac_r, m->ac_g, m->ac_b, 1.0, NULL);
+                m->cur_y += th + 14.0;
+            }
+        } else if (strcmp(tag, "P") == 0) {
+            char txt[256];
+            collect_text(ctx, child, txt, sizeof(txt));
+            if (txt[0]) {
+                bool dim = el_has_class(ctx, child, "dim");
+                bool key = el_has_class(ctx, child, "key");
+                int th = draw_pango_text(cr, txt, key ? "Sans Bold 12" : "Sans 12",
+                                         32.0, m->cur_y, m->cw - 64.0, PANGO_ALIGN_CENTER,
+                                         key ? m->ac_r : m->fg_r, key ? m->ac_g : m->fg_g, key ? m->ac_b : m->fg_b,
+                                         dim ? 0.68 : 0.94, NULL);
+                m->cur_y += th + 10.0;
+            }
+        } else if (strcmp(tag, "BUTTON") == 0) {
+            if (!jsgl_to_bool(ctx, jsgl_get_prop(ctx, child, "disabled"))) {
+                char lbl[64];
+                button_label(ctx, child, lbl, sizeof(lbl));
+                double bw = fmin((double)(m->cw - 96), 280.0);
+                double bh = 34.0;
+                double bx = ((double)m->cw - bw) * 0.5;
+                bool on = el_has_class(ctx, child, "play") || el_has_class(ctx, child, "on") || el_has_class(ctx, child, "lit");
+                int my_hit = g_hud.hit_count;
+                bool hov = (my_hit == g_hud.hover_idx);
+                hud_round_rect(cr, bx, m->cur_y, bw, bh, 7.0);
+                if (on) cairo_set_source_rgba(cr, m->ac_r, m->ac_g, m->ac_b, hov ? 1.0 : 0.88);
+                else cairo_set_source_rgba(cr, m->fg_r, m->fg_g, m->fg_b, hov ? 0.25 : 0.13);
+                cairo_fill(cr);
+                draw_pango_text_ex(cr, lbl, "Sans Bold 11", bx + 8.0, m->cur_y + 8.0, bw - 16.0, PANGO_ALIGN_CENTER,
+                                   true, on ? m->bg_r : m->fg_r, on ? m->bg_g : m->fg_g, on ? m->bg_b : m->fg_b, 0.98, NULL);
+                hud_add_hit(ctx, m->ox + (float)bx, m->oy + (float)m->cur_y, (float)bw, (float)bh, child, on);
+                m->cur_y += bh + 10.0;
+            }
+        } else if (strcmp(tag, "TABLE") == 0) {
+            JSValueRef rows_v = jsgl_get_prop(ctx, child, "children");
+            uint32_t rn = (rows_v && JSValueIsObject(ctx, rows_v)) ? jsgl_to_u32(ctx, jsgl_get_prop(ctx, (JSObjectRef)rows_v, "length")) : 0;
+            for (uint32_t r = 0; r < rn && m->cur_y < m->ch - 36.0; r++) {
+                JSValueRef rv = JSObjectGetPropertyAtIndex(ctx, (JSObjectRef)rows_v, r, NULL);
+                if (!rv || !JSValueIsObject(ctx, rv)) continue;
+                char row_txt[160];
+                collect_text(ctx, (JSObjectRef)rv, row_txt, sizeof(row_txt));
+                if (row_txt[0]) {
+                    int th = draw_pango_text(cr, row_txt, "Monospace 10", 36.0, m->cur_y, m->cw - 72.0, PANGO_ALIGN_LEFT,
+                                             m->fg_r, m->fg_g, m->fg_b, 0.88, NULL);
+                    m->cur_y += th + 5.0;
+                }
+            }
+            m->cur_y += 8.0;
+        } else if (strcmp(tag, "DIV") == 0) {
+            char *cid = jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, child, "id"));
+            bool is_logo = (cid && strcmp(cid, "logo") == 0);
+            free(cid);
+            if (is_logo) {
+                JSValueRef doc_v = jsgl_get_prop(ctx, JSContextGetGlobalObject(ctx), "document");
+                char *dt = (doc_v && JSValueIsObject(ctx, doc_v)) ? jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, (JSObjectRef)doc_v, "title")) : strdup("");
+                if (dt && dt[0]) {
+                    int th = draw_pango_text(cr, dt, "Sans Bold 26", 28.0, m->cur_y, m->cw - 56.0, PANGO_ALIGN_CENTER,
+                                             m->ac_r, m->ac_g, m->ac_b, 0.98, NULL);
+                    m->cur_y += th + 12.0;
+                }
+                free(dt);
+            } else {
+                JSObjectRef row_btns[16];
+                int rbc = 0;
+                collect_buttons(ctx, child, row_btns, &rbc, 16);
+                if (rbc > 0) {
+                    char non_btn[160];
+                    size_t nbl = 0;
+                    non_btn[0] = '\0';
+                    collect_text_rec(ctx, child, true, false, 0, non_btn, sizeof(non_btn), &nbl);
+                    if (non_btn[0]) {
+                        int th = draw_pango_text(cr, non_btn, "Sans 11", 32.0, m->cur_y, m->cw - 64.0, PANGO_ALIGN_CENTER,
+                                                 m->fg_r, m->fg_g, m->fg_b, 0.88, NULL);
+                        m->cur_y += th + 6.0;
+                    }
+                    int cols = rbc > 5 ? 5 : rbc;
+                    double gap = 8.0;
+                    double total_w = m->cw - 64.0;
+                    double bw = (total_w - gap * (cols - 1)) / cols;
+                    double bh = 32.0;
+                    for (int b = 0; b < rbc; b++) {
+                        int col = b % cols;
+                        if (col == 0 && b > 0) m->cur_y += bh + 8.0;
+                        char lbl[64];
+                        button_label(ctx, row_btns[b], lbl, sizeof(lbl));
+                        double bx = 32.0 + col * (bw + gap);
+                        bool on = el_has_class(ctx, row_btns[b], "on") || el_has_class(ctx, row_btns[b], "lit") || el_has_class(ctx, row_btns[b], "sel");
+                        int my_hit = g_hud.hit_count;
+                        bool hov = (my_hit == g_hud.hover_idx);
+                        hud_round_rect(cr, bx, m->cur_y, bw, bh, 7.0);
+                        if (on) cairo_set_source_rgba(cr, m->ac_r, m->ac_g, m->ac_b, hov ? 1.0 : 0.88);
+                        else cairo_set_source_rgba(cr, m->fg_r, m->fg_g, m->fg_b, hov ? 0.25 : 0.13);
+                        cairo_fill(cr);
+                        draw_pango_text_ex(cr, lbl, "Sans Bold 10", bx + 6.0, m->cur_y + 8.0, bw - 12.0, PANGO_ALIGN_CENTER,
+                                           true, on ? m->bg_r : m->fg_r, on ? m->bg_g : m->fg_g, on ? m->bg_b : m->fg_b, 0.98, NULL);
+                        hud_add_hit(ctx, m->ox + (float)bx, m->oy + (float)m->cur_y, (float)bw, (float)bh, row_btns[b], on);
+                    }
+                    m->cur_y += bh + 12.0;
+                } else {
+                    char txt[200];
+                    collect_text(ctx, child, txt, sizeof(txt));
+                    if (txt[0]) {
+                        int th = draw_pango_text(cr, txt, "Sans 12", 32.0, m->cur_y, m->cw - 64.0, PANGO_ALIGN_CENTER,
+                                                 m->fg_r, m->fg_g, m->fg_b, 0.85, NULL);
+                        m->cur_y += th + 10.0;
+                    }
+                }
+            }
+        }
+        free(tag);
+    }
+}
 
 static void hud_rebuild(JSContextRef ctx, const OmTheme *theme, int win_w, int win_h) {
     hud_clear_hits(ctx);
@@ -587,99 +747,13 @@ static void hud_rebuild(JSContextRef ctx, const OmTheme *theme, int win_w, int w
             if (first && JSValueIsObject(ctx, first)) inner = (JSObjectRef)first;
         }
 
-        double cur_y = 28.0;
-        JSValueRef ich_v = jsgl_get_prop(ctx, inner, "children");
-        uint32_t icnt = (ich_v && JSValueIsObject(ctx, ich_v)) ? jsgl_to_u32(ctx, jsgl_get_prop(ctx, (JSObjectRef)ich_v, "length")) : 0;
-        for (uint32_t i = 0; i < icnt && cur_y < ch - 24.0; i++) {
-            JSValueRef iv = JSObjectGetPropertyAtIndex(ctx, (JSObjectRef)ich_v, i, NULL);
-            if (!iv || !JSValueIsObject(ctx, iv)) continue;
-            JSObjectRef child = (JSObjectRef)iv;
-            if (el_is_hidden(ctx, child)) continue;
-            char *tag = jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, child, "tagName"));
-            if (!tag) continue;
-
-            if (strcmp(tag, "H1") == 0 || strcmp(tag, "H2") == 0) {
-                char txt[160];
-                collect_text(ctx, child, txt, sizeof(txt));
-                const char *font = (strcmp(tag, "H1") == 0) ? "Sans Bold 26" : "Sans Bold 18";
-                int th = draw_pango_text(cr, txt, font, 28.0, cur_y, cw - 56.0, PANGO_ALIGN_CENTER,
-                                         ac_r, ac_g, ac_b, 1.0, NULL);
-                cur_y += th + 14.0;
-            } else if (strcmp(tag, "P") == 0) {
-                char txt[256];
-                collect_text(ctx, child, txt, sizeof(txt));
-                if (txt[0]) {
-                    bool dim = el_has_class(ctx, child, "dim");
-                    bool key = el_has_class(ctx, child, "key");
-                    int th = draw_pango_text(cr, txt, key ? "Sans Bold 12" : "Sans 12",
-                                             32.0, cur_y, cw - 64.0, PANGO_ALIGN_CENTER,
-                                             key ? ac_r : fg_r, key ? ac_g : fg_g, key ? ac_b : fg_b,
-                                             dim ? 0.68 : 0.94, NULL);
-                    cur_y += th + 10.0;
-                }
-            } else if (strcmp(tag, "TABLE") == 0) {
-                /* Render compact two-column keybinding rows */
-                JSValueRef rows_v = jsgl_get_prop(ctx, child, "children");
-                uint32_t rn = (rows_v && JSValueIsObject(ctx, rows_v)) ? jsgl_to_u32(ctx, jsgl_get_prop(ctx, (JSObjectRef)rows_v, "length")) : 0;
-                for (uint32_t r = 0; r < rn && cur_y < ch - 36.0; r++) {
-                    JSValueRef rv = JSObjectGetPropertyAtIndex(ctx, (JSObjectRef)rows_v, r, NULL);
-                    if (!rv || !JSValueIsObject(ctx, rv)) continue;
-                    char row_txt[160];
-                    collect_text(ctx, (JSObjectRef)rv, row_txt, sizeof(row_txt));
-                    if (row_txt[0]) {
-                        int th = draw_pango_text(cr, row_txt, "Monospace 10", 36.0, cur_y, cw - 72.0, PANGO_ALIGN_LEFT,
-                                                 fg_r, fg_g, fg_b, 0.88, NULL);
-                        cur_y += th + 5.0;
-                    }
-                }
-                cur_y += 8.0;
-            } else if (strcmp(tag, "DIV") == 0) {
-                char *cid = jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, child, "id"));
-                bool is_logo = (cid && strcmp(cid, "logo") == 0);
-                free(cid);
-                if (is_logo) {
-                    JSValueRef doc_v = jsgl_get_prop(ctx, JSContextGetGlobalObject(ctx), "document");
-                    char *dt = (doc_v && JSValueIsObject(ctx, doc_v)) ? jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, (JSObjectRef)doc_v, "title")) : strdup("");
-                    if (dt && dt[0]) {
-                        int th = draw_pango_text(cr, dt, "Sans Bold 26", 28.0, cur_y, cw - 56.0, PANGO_ALIGN_CENTER,
-                                                 ac_r, ac_g, ac_b, 0.98, NULL);
-                        cur_y += th + 12.0;
-                    }
-                    free(dt);
-                } else {
-                    /* Button row or multi-row grid (.choice / .buttons / #rooms) */
-                    JSObjectRef row_btns[16];
-                    int rbc = 0;
-                    collect_buttons(ctx, child, row_btns, &rbc, 16);
-                    if (rbc > 0) {
-                        int cols = rbc > 5 ? 5 : rbc;
-                        double gap = 8.0;
-                        double total_w = cw - 64.0;
-                        double bw = (total_w - gap * (cols - 1)) / cols;
-                        double bh = 32.0;
-                        for (int b = 0; b < rbc; b++) {
-                            int col = b % cols;
-                            if (col == 0 && b > 0) cur_y += bh + 8.0;
-                            char lbl[64];
-                            button_label(ctx, row_btns[b], lbl, sizeof(lbl));
-                            double bx = 32.0 + col * (bw + gap);
-                            bool on = el_has_class(ctx, row_btns[b], "on") || el_has_class(ctx, row_btns[b], "lit") || el_has_class(ctx, row_btns[b], "sel");
-                            int my_hit = g_hud.hit_count;
-                            bool hov = (my_hit == g_hud.hover_idx);
-                            hud_round_rect(cr, bx, cur_y, bw, bh, 7.0);
-                            if (on) cairo_set_source_rgba(cr, ac_r, ac_g, ac_b, hov ? 1.0 : 0.88);
-                            else cairo_set_source_rgba(cr, fg_r, fg_g, fg_b, hov ? 0.25 : 0.13);
-                            cairo_fill(cr);
-                            draw_pango_text_ex(cr, lbl, "Sans Bold 10", bx + 6.0, cur_y + 8.0, bw - 12.0, PANGO_ALIGN_CENTER,
-                                               true, on ? bg_r : fg_r, on ? bg_g : fg_g, on ? bg_b : fg_b, 0.98, NULL);
-                            hud_add_hit(ctx, ox + (float)bx, oy + (float)cur_y, (float)bw, (float)bh, row_btns[b], on);
-                        }
-                        cur_y += bh + 12.0;
-                    }
-                }
-            }
-            free(tag);
-        }
+        HudModalCtx mctx = {
+            .bg_r = bg_r, .bg_g = bg_g, .bg_b = bg_b,
+            .fg_r = fg_r, .fg_g = fg_g, .fg_b = fg_b,
+            .ac_r = ac_r, .ac_g = ac_g, .ac_b = ac_b,
+            .cw = cw, .ch = ch, .ox = ox, .oy = oy, .cur_y = 28.0
+        };
+        paint_modal_children(ctx, cr, inner, &mctx, 0);
 
         cairo_destroy(cr);
         upload_cairo_surface_to_tex(surf, &g_hud.card_tex, &g_hud.card_w, &g_hud.card_h);
