@@ -608,6 +608,30 @@ jsgl_gate_stamp() {
   printf '%s/%s.stamp\n' "$stamp_dir" "$key"
 }
 
+# Read-only check used by restart() so a host where jsgl was never eligible
+# (NVIDIA-only default, missing binary, or Gate A fallback) does not consume a
+# restart attempt before disabling systemd web_scope.
+web_jsgl_active() {
+  local engine=${OMARCHY_AMBIENT_SETTING_ENGINE:-} pref=${OMARCHY_AMBIENT_WEB_ENGINE:-auto} bin
+  [[ ${engine,,} != webkitgtk && ${engine,,} != wpe && $pref != webkitgtk && $pref != wpe ]] || return 1
+  local forced=false
+  [[ ${engine,,} == jsgl || $pref == jsgl ]] && forced=true
+  if ! $forced && [[ -z ${OMARCHY_AMBIENT_JSGL_BIN+x} ]] && declare -F drm_nvidia_only >/dev/null 2>&1 && drm_nvidia_only; then
+    return 1
+  fi
+  bin=$(jsgl_bin) || return 1
+  "$bin" --check >/dev/null 2>&1 || return 1
+  local stamp prev=""
+  stamp=$(jsgl_gate_stamp "$bin" "$@")
+  if [[ -r $stamp ]]; then
+    IFS= read -r prev <"$stamp" || true
+  fi
+  if ! $forced && [[ $prev == fallback ]]; then
+    return 1
+  fi
+  return 0
+}
+
 # web_jsgl [host arguments]: prints omarchy-ambient-jsgl when Gate A (--probe)
 # and the crash-loop breaker approve running this HTML scene natively without
 # WebKit (wallpapers and Game Vibes). Fails closed (returns 1) on previews,
@@ -1889,7 +1913,7 @@ restart() {
     # web/host.py when omarchy-ambient-wpe may have drawn it, then outside a
     # scope of its own.
     if [[ ${scene_kind:-} == web ]]; then
-      if [[ ${OMARCHY_AMBIENT_WEB_ENGINE:-} != webkitgtk ]] && { jsgl_bin >/dev/null 2>&1 || web_wpe >/dev/null 2>&1; }; then
+      if [[ ${OMARCHY_AMBIENT_WEB_ENGINE:-} != webkitgtk ]] && { web_jsgl_active || web_wpe >/dev/null 2>&1; }; then
         export OMARCHY_AMBIENT_WEB_ENGINE=webkitgtk
       else
         export OMARCHY_AMBIENT_NO_WEB_SCOPE=1

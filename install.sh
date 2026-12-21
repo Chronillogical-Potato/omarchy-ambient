@@ -320,7 +320,7 @@ uninstall() {
   unbind_shortcut
   rm -rf "${config:?}/omarchy/plugins/$plugin_id" "$selector" "${cache:?}/omarchy/ambient-selector" "${cache:?}/omarchy-ttfx-layer"
   if ! $ambient_stays; then
-    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient"
+    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient" "${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/ambient-jsgl"
     rmdir "$data/omarchy-ambient/vibes" "$data/omarchy-ambient/video" "$data/omarchy-ambient/ttfx" "$data/omarchy-ambient/screensaver" "$data/omarchy-ambient" 2>/dev/null || true
   fi
   rm -f "$bindir/omarchy-ambient-select" "$bindir/omarchy-ambient-background-select"
@@ -453,6 +453,12 @@ if [[ -f $web_renderer ]]; then
   absent=$({ ldd "$web_renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
   [[ -z $absent ]] ||
     say "The native HTML host lacks libraries here (${absent% }): HTML scenes need webkit2gtk-4.1."
+fi
+jsgl_renderer=$HOME/.local/lib/omarchy-ambient/web/omarchy-ambient-jsgl
+if [[ -f $jsgl_renderer ]]; then
+  absent=$({ ldd "$jsgl_renderer" 2>/dev/null || true; } | awk '/not found/ {print $1}' | tr '\n' ' ')
+  [[ -z $absent ]] ||
+    say "The browserless JS/WebGL2 host lacks libraries here (${absent% }): Game Vibes and HTML scenes fall back to WebKitGTK until they are installed."
 fi
 
 # Unlink first: a running scene keeps its old copy, and Linux refuses to overwrite it.

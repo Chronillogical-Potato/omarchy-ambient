@@ -344,7 +344,7 @@ stub fake-wpe '
 echo "$$ $* [preload=$LD_PRELOAD]" >>"'"$wpe_calls"'"
 [[ -z ${FAKE_WPE_DIES:-} ]] || exit 1
 [[ -z ${OMARCHY_AMBIENT_RUNTIME:-} ]] || exec sleep infinity'
-export OMARCHY_AMBIENT_GL_BIN=$scratch/stubs/fake-gl OMARCHY_AMBIENT_WEB_BIN=$scratch/stubs/fake-web OMARCHY_AMBIENT_WPE_BIN=
+export OMARCHY_AMBIENT_GL_BIN=$scratch/stubs/fake-gl OMARCHY_AMBIENT_WEB_BIN=$scratch/stubs/fake-web OMARCHY_AMBIENT_WPE_BIN= OMARCHY_AMBIENT_JSGL_BIN=
 reset_calls() { : >"$gl_calls"; : >"$host_calls"; : >"$wpe_calls"; : >"$scope_calls"; }
 reset_calls
 
