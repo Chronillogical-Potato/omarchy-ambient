@@ -1,5 +1,6 @@
 #include "jsgl.h"
 #include "../svg/theme.h"
+#include "../svg/fps_hud.h"
 
 #include <pango/pangocairo.h>
 #include <libxml/HTMLparser.h>
@@ -31,8 +32,12 @@ typedef struct {
     GLuint prog;
     GLuint vao;
     GLuint vbo;
+    GLint u_solid;
+    GLint u_color;
+    GLint u_tex;
     GLuint bar_tex;
     int bar_w, bar_h;
+    float bar_y;
     GLuint card_tex;
     int card_w, card_h;
     float card_x, card_y;
@@ -44,11 +49,14 @@ typedef struct {
     bool has_hud_dom;
 
     uint64_t last_hash;
-    int last_w, last_h;
+    int last_w, last_h, last_inset;
     int hover_idx;
+    uint32_t frame_tick;
+    bool force_check;
 
     HudHitBox hits[HUD_MAX_HITS];
     int hit_count;
+    OmFpsHud fps_hud;
 } JsglHud;
 
 static JsglHud g_hud;
@@ -664,7 +672,7 @@ static void hud_rebuild(JSContextRef ctx, const OmTheme *theme, int win_w, int w
             cairo_fill(cr);
             draw_pango_text(cr, llbl[i], "Sans Bold 11", px + pw * 0.5, py + 6.0, 0, PANGO_ALIGN_CENTER,
                             lit ? bg_r : fg_r, lit ? bg_g : fg_g, lit ? bg_b : fg_b, 0.96, NULL);
-            hud_add_hit(ctx, (float)(px * scale_x), (float)py, (float)(pw * scale_x), (float)ph, lbtns[i], lit);
+            hud_add_hit(ctx, (float)(px * scale_x), (float)py + g_hud.bar_y, (float)(pw * scale_x), (float)ph, lbtns[i], lit);
         }
 
         double rtotal = 0.0;
@@ -682,7 +690,7 @@ static void hud_rebuild(JSContextRef ctx, const OmTheme *theme, int win_w, int w
             cairo_fill(cr);
             draw_pango_text(cr, rlbl[i], "Sans Bold 11", px + pw * 0.5, py + 6.0, 0, PANGO_ALIGN_CENTER,
                             lit ? bg_r : fg_r, lit ? bg_g : fg_g, lit ? bg_b : fg_b, 0.96, NULL);
-            hud_add_hit(ctx, (float)(px * scale_x), (float)py, (float)(pw * scale_x), (float)ph, rbtns[i], lit);
+            hud_add_hit(ctx, (float)(px * scale_x), (float)py + g_hud.bar_y, (float)(pw * scale_x), (float)ph, rbtns[i], lit);
         }
 
         /* Center HUD summary text (score / wave / time / status / best, excluding buttons & hidden toasts) */
@@ -799,6 +807,9 @@ static bool hud_ensure_gl(void) {
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) { glDeleteProgram(p); return false; }
     g_hud.prog = p;
+    g_hud.u_solid = glGetUniformLocation(p, "uSolid");
+    g_hud.u_color = glGetUniformLocation(p, "uColor");
+    g_hud.u_tex = glGetUniformLocation(p, "uTex");
     glGenVertexArrays(1, &g_hud.vao);
     glGenBuffers(1, &g_hud.vbo);
     glBindVertexArray(g_hud.vao);
@@ -827,43 +838,62 @@ static void hud_draw_quad(float x, float y, float w, float h, float win_w, float
         x1, y1, 1.0f, 1.0f,
         x0, y1, 0.0f, 1.0f,
     };
-    glUniform1i(glGetUniformLocation(g_hud.prog, "uSolid"), solid ? 1 : 0);
+    glUniform1i(g_hud.u_solid, solid ? 1 : 0);
     if (solid) {
-        glUniform4fv(glGetUniformLocation(g_hud.prog, "uColor"), 1, rgba);
+        glUniform4fv(g_hud.u_color, 1, rgba);
     } else {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex);
-        glUniform1i(glGetUniformLocation(g_hud.prog, "uTex"), 0);
+        glUniform1i(g_hud.u_tex, 0);
     }
     glBindBuffer(GL_ARRAY_BUFFER, g_hud.vbo);
     glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
     glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
-void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int buf_h, int logical_w, int logical_h) {
+void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int buf_h, int logical_w, int logical_h, int top_inset) {
     const OmTheme *theme = (const OmTheme *)theme_ptr;
     if (!ctx || buf_w <= 0 || buf_h <= 0 || logical_w <= 0 || logical_h <= 0) return;
 
-    /* Quick detection: zero cost on wallpapers with no #hud / .screen / .dialog */
-    JSObjectRef hud_el = find_by_id(ctx, "hud");
-    JSObjectRef dlg = find_visible_overlay(ctx, "dialog");
-    JSObjectRef scr = find_visible_overlay(ctx, "screen");
-    if (!hud_el && !dlg && !scr) {
-        g_hud.has_hud_dom = false;
-        return;
-    }
-    g_hud.has_hud_dom = true;
+    double now_sec = jsgl_now_ms() * 0.001;
+    bool draw_fps = om_fps_hud_poll(&g_hud.fps_hud, now_sec, false);
 
-    uint64_t h = 14695981039346656037ULL;
-    if (hud_el) hash_dom_rec(ctx, hud_el, &h, 0);
-    if (dlg) hash_dom_rec(ctx, dlg, &h, 0);
-    if (scr) hash_dom_rec(ctx, scr, &h, 0);
-    JSObjectRef ban = find_by_id(ctx, "banner");
-    if (ban) hash_dom_rec(ctx, ban, &h, 0);
-    h ^= (uint64_t)(g_hud.hover_idx + 17) * 2654435761ULL;
+    g_hud.frame_tick++;
+    bool do_check = g_hud.force_check || g_hud.last_hash == 0 ||
+                    logical_w != g_hud.last_w || logical_h != g_hud.last_h ||
+                    top_inset != g_hud.last_inset || (g_hud.frame_tick & 3u) == 0;
+    bool need_rebuild = false;
+    uint64_t h = g_hud.last_hash;
+
+    if (do_check) {
+        g_hud.force_check = false;
+        /* Quick detection: zero cost on wallpapers with no #hud / .screen / .dialog */
+        JSObjectRef hud_el = find_by_id(ctx, "hud");
+        JSObjectRef dlg = find_visible_overlay(ctx, "dialog");
+        JSObjectRef scr = find_visible_overlay(ctx, "screen");
+        if (!hud_el && !dlg && !scr) {
+            g_hud.has_hud_dom = false;
+        } else {
+            g_hud.has_hud_dom = true;
+            h = 14695981039346656037ULL;
+            if (hud_el) hash_dom_rec(ctx, hud_el, &h, 0);
+            if (dlg) hash_dom_rec(ctx, dlg, &h, 0);
+            if (scr) hash_dom_rec(ctx, scr, &h, 0);
+            JSObjectRef ban = find_by_id(ctx, "banner");
+            if (ban) hash_dom_rec(ctx, ban, &h, 0);
+            h ^= (uint64_t)(uint32_t)(g_hud.hover_idx + 17) * 1099511628211ULL;
+            h ^= (uint64_t)(uint32_t)(top_inset + 3) * 1099511628211ULL;
+            if (h != g_hud.last_hash || logical_w != g_hud.last_w || logical_h != g_hud.last_h || top_inset != g_hud.last_inset) {
+                need_rebuild = true;
+            }
+        }
+    }
+
+    bool draw_overlay = g_hud.has_hud_dom && (need_rebuild || g_hud.has_scrim || g_hud.has_bar || g_hud.has_card);
+    if (!draw_overlay && !draw_fps) return;
 
     /* Save Three.js GL bindings before any texture upload or HUD draw */
-    GLint prev_prog = 0, prev_vao = 0, prev_vbo = 0, prev_fbo = 0, prev_active = 0, prev_tex0 = 0;
+    GLint prev_prog = 0, prev_vao = 0, prev_vbo = 0, prev_fbo = 0, prev_active = 0, prev_tex0 = 0, prev_unpack = 4;
     GLint prev_vp[4] = {0};
     GLboolean prev_blend = glIsEnabled(GL_BLEND);
     GLboolean prev_depth = glIsEnabled(GL_DEPTH_TEST);
@@ -880,6 +910,7 @@ void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int 
     glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex0);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack);
     glGetIntegerv(GL_VIEWPORT, prev_vp);
     glGetIntegerv(GL_BLEND_SRC_RGB, &prev_src_rgb);
     glGetIntegerv(GL_BLEND_DST_RGB, &prev_dst_rgb);
@@ -889,10 +920,12 @@ void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int 
     glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &prev_eq_a);
     glGetBooleanv(GL_COLOR_WRITEMASK, prev_cmask);
 
-    if (h != g_hud.last_hash || logical_w != g_hud.last_w || logical_h != g_hud.last_h) {
+    if (need_rebuild) {
         g_hud.last_hash = h;
         g_hud.last_w = logical_w;
         g_hud.last_h = logical_h;
+        g_hud.last_inset = top_inset;
+        g_hud.bar_y = (float)top_inset;
         hud_rebuild(ctx, theme, logical_w, logical_h);
     }
 
@@ -914,7 +947,7 @@ void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int 
             hud_draw_quad(0, 0, (float)logical_w, (float)logical_h, (float)logical_w, (float)logical_h, 0, true, g_hud.scrim_rgba);
         }
         if (g_hud.has_bar && g_hud.bar_tex) {
-            hud_draw_quad(0, 0, (float)logical_w, (float)g_hud.bar_h, (float)logical_w, (float)logical_h, g_hud.bar_tex, false, NULL);
+            hud_draw_quad(0, g_hud.bar_y, (float)logical_w, (float)g_hud.bar_h, (float)logical_w, (float)logical_h, g_hud.bar_tex, false, NULL);
         }
         if (g_hud.has_card && g_hud.card_tex) {
             hud_draw_quad(g_hud.card_x, g_hud.card_y, (float)g_hud.card_w, (float)g_hud.card_h,
@@ -922,7 +955,20 @@ void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int 
         }
     }
 
+    if (draw_fps) {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glViewport(0, 0, buf_w, buf_h);
+        glBindVertexArray(0);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_SCISSOR_TEST);
+        om_fps_hud_draw(&g_hud.fps_hud, now_sec, buf_w, buf_h, logical_w, false);
+    }
+
     /* Restore Three.js GL state identically */
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prev_fbo);
     glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
     glColorMask(prev_cmask[0], prev_cmask[1], prev_cmask[2], prev_cmask[3]);
@@ -948,12 +994,16 @@ bool jsgl_hud_on_pointer_motion(double x, double y) {
         HudHitBox *b = &g_hud.hits[i];
         if (x >= b->x && x <= b->x + b->w && y >= b->y && y <= b->y + b->h) { hit = i; break; }
     }
-    g_hud.hover_idx = hit;
+    if (hit != g_hud.hover_idx) {
+        g_hud.hover_idx = hit;
+        g_hud.force_check = true;
+    }
     return hit >= 0;
 }
 
 bool jsgl_hud_on_pointer_click(JSContextRef ctx, double x, double y) {
     if (!g_hud.has_hud_dom || !ctx) return false;
+    g_hud.force_check = true;
     for (int i = g_hud.hit_count - 1; i >= 0; i--) {
         HudHitBox *b = &g_hud.hits[i];
         if (x >= b->x && x <= b->x + b->w && y >= b->y && y <= b->y + b->h) {
@@ -978,6 +1028,7 @@ void jsgl_hud_invalidate(void) {
 
 void jsgl_hud_destroy(JSContextRef ctx) {
     hud_clear_hits(ctx);
+    om_fps_hud_cleanup(&g_hud.fps_hud);
     if (g_hud.bar_tex) glDeleteTextures(1, &g_hud.bar_tex);
     if (g_hud.card_tex) glDeleteTextures(1, &g_hud.card_tex);
     if (g_hud.vbo) glDeleteBuffers(1, &g_hud.vbo);

@@ -200,7 +200,7 @@ void jsgl_worker_shutdown_all(JSContextRef ctx);
 bool jsgl_worker_self_test(JSContextRef ctx);
 
 /* ---- Dirty-Checked Cairo/Pango HUD Overlay (jsgl_hud.c) ---- */
-void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int buf_h, int logical_w, int logical_h);
+void jsgl_hud_composite(JSContextRef ctx, const void *theme_ptr, int buf_w, int buf_h, int logical_w, int logical_h, int top_inset);
 bool jsgl_hud_on_pointer_motion(double x, double y);
 bool jsgl_hud_on_pointer_click(JSContextRef ctx, double x, double y);
 void jsgl_hud_invalidate(void);

@@ -1023,9 +1023,14 @@ static bool init_js_vm(JsglJitMode jit_mode, int logical_w, int logical_h, doubl
     }
     JsglJitMode eff = jit_mode;
     if (eff == JSGL_JIT_AUTO) {
-        /* Wallpapers stay on LLInt (JIT_OFF) across all RAM tiers for minimum PSS;
-         * Game Vibes & interactive screensavers use Baseline JIT for 50-60 FPS responsiveness. */
-        eff = (g_host.vibes_mode || g_host.screensaver) ? JSGL_JIT_BASELINE : JSGL_JIT_OFF;
+        /* Wallpapers stay on LLInt (JIT_OFF) across all RAM tiers for minimum PSS.
+         * Game Vibes & interactive screensavers use Baseline JIT on <=4.5 GiB hosts
+         * and DFG JIT (no FTL, 8 MiB reservation) on >=6 GiB hosts for locked 60 FPS. */
+        if (g_host.vibes_mode || g_host.screensaver) {
+            eff = (mem_kb > 0 && mem_kb <= 4500000L) ? JSGL_JIT_BASELINE : JSGL_JIT_DFG;
+        } else {
+            eff = JSGL_JIT_OFF;
+        }
     }
 
     if (eff == JSGL_JIT_OFF) {
@@ -1854,6 +1859,7 @@ int main(int argc, char **argv) {
     int exc_burst = 0;
     double exc_window_ms = bench_t0;
     bool use_frame_cb = (g_host.bench_frames == 0 && strcmp(g_host.pause_mode, "none") != 0);
+    bool want_frame = false;
 
     while (!g_quit) {
         while (wl_display_prepare_read(g_host.display) != 0) {
@@ -1918,11 +1924,15 @@ int main(int argc, char **argv) {
         if (pr > 0 && (pfds[1].revents & POLLIN)) {
             uint64_t exp = 0;
             if (read(tfd, &exp, sizeof(exp)) < 0) {}
+            want_frame = true;
+        }
 
-            /* Occlusion / DPMS-off pause: do not render while compositor holds wl_surface.frame */
-            if (use_frame_cb && g_host.probation_passed && g_host.frame_pending) {
-                continue;
-            }
+        /* Render as soon as BOTH a timer tick is due AND the compositor has returned
+         * wl_surface.frame. Preserving want_frame across frame_pending prevents
+         * timerfd/vblank beat aliasing (60->30 FPS halving on 60/120 Hz displays)
+         * while still pausing completely when occluded or DPMS-off. */
+        if (want_frame && (!use_frame_cb || !g_host.probation_passed || !g_host.frame_pending)) {
+            want_frame = false;
 
             double f0 = jsgl_now_ms();
             double now = f0 - g_host.t0_ms;
@@ -1990,7 +2000,8 @@ int main(int argc, char **argv) {
 
             /* Composite dirty-checked Cairo/Pango HUD overlay (0 cost on wallpapers) */
             if (g_host.probation_passed) {
-                jsgl_hud_composite(g_host.js, &g_host.theme, g_host.buf_w, g_host.buf_h, g_host.logical_w, g_host.logical_h);
+                int top_inset = g_host.screensaver ? 0 : 32;
+                jsgl_hud_composite(g_host.js, &g_host.theme, g_host.buf_w, g_host.buf_h, g_host.logical_w, g_host.logical_h, top_inset);
             }
 
             if (g_host.bench_frames > 0 && frames + 1 >= g_host.bench_frames && g_host.dump_frame_path[0]) {
