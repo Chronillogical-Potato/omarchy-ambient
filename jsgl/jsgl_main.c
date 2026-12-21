@@ -104,6 +104,7 @@ typedef struct {
     bool frame_pending;
     bool screensaver;
     bool vibes_mode;
+    bool deferred_kb_on_demand;
     bool no_cap;
     int target_fps;
     int effective_fps;
@@ -1433,19 +1434,31 @@ static bool init_wayland_and_egl(void) {
 
     g_host.surface = wl_compositor_create_surface(g_host.compositor);
     uint32_t layer = g_host.screensaver ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+    const char *layer_env = getenv("OMARCHY_AMBIENT_LAYER");
+    if (layer_env && layer_env[0]) {
+        if (strcmp(layer_env, "background") == 0) layer = ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
+        else if (strcmp(layer_env, "bottom") == 0) layer = ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+        else if (strcmp(layer_env, "top") == 0) layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP;
+        else if (strcmp(layer_env, "overlay") == 0) layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+    }
+    const char *ns_env = getenv("OMARCHY_AMBIENT_NAMESPACE");
+    const char *ns = (ns_env && ns_env[0]) ? ns_env : (g_host.screensaver ? "omarchy-ambient-screensaver" : "omarchy-ambient-jsgl");
     g_host.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
-        g_host.layer_shell, g_host.surface, g_host.target_output, layer,
-        g_host.screensaver ? "omarchy-ambient-screensaver" : "omarchy-ambient-jsgl");
+        g_host.layer_shell, g_host.surface, g_host.target_output, layer, ns);
     zwlr_layer_surface_v1_set_anchor(g_host.layer_surface,
         ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
     zwlr_layer_surface_v1_set_exclusive_zone(g_host.layer_surface, -1);
     uint32_t kb_mode = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
+    g_host.deferred_kb_on_demand = false;
     const char *kb_env = getenv("OMARCHY_AMBIENT_KEYBOARD");
     if (g_host.screensaver || (kb_env && strcmp(kb_env, "exclusive") == 0)) {
         kb_mode = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
-    } else if (g_host.vibes_mode || (kb_env && strcmp(kb_env, "on_demand") == 0)) {
-        kb_mode = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+    } else if ((!kb_env || strcmp(kb_env, "none") != 0) &&
+               (g_host.vibes_mode || (kb_env && strcmp(kb_env, "on_demand") == 0))) {
+        /* Map with NONE first and upgrade to ON_DEMAND after first commit so
+         * Hyprland 0.57+ does not steal keyboard focus on layer map. */
+        g_host.deferred_kb_on_demand = true;
     }
     zwlr_layer_surface_v1_set_keyboard_interactivity(g_host.layer_surface, kb_mode);
     zwlr_layer_surface_v1_add_listener(g_host.layer_surface, &g_layer_listener, NULL);
@@ -1669,6 +1682,11 @@ static bool resolve_html_target(const char *arg_path, char *out_path, size_t out
     }
     const char *sdir = getenv("OMARCHY_AMBIENT_SOURCE_DIR");
     if (sdir && sdir[0]) {
+        const char *page_env = getenv("OMARCHY_AMBIENT_SETTING_PAGE");
+        if (page_env && page_env[0]) {
+            snprintf(out_path, out_sz, "%s/%s", sdir, page_env);
+            if (stat(out_path, &st) == 0 && S_ISREG(st.st_mode)) return true;
+        }
         snprintf(out_path, out_sz, "%s/index.html", sdir);
         if (stat(out_path, &st) == 0 && S_ISREG(st.st_mode)) return true;
     }
@@ -1959,6 +1977,11 @@ int main(int argc, char **argv) {
                 if (g_host.gl && jsgl_webgl2_draw_count(g_host.gl) > 0) {
                     g_host.probation_passed = true;
                     write_stamp("ok");
+                    if (g_host.deferred_kb_on_demand && g_host.layer_surface) {
+                        g_host.deferred_kb_on_demand = false;
+                        zwlr_layer_surface_v1_set_keyboard_interactivity(
+                            g_host.layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+                    }
                 } else if ((jsgl_now_ms() - bench_t0) > 2000.0) {
                     close(tfd);
                     return fallback_or_exit75("no WebGL2 draw calls during 2s probation");

@@ -805,13 +805,17 @@ static JSValueRef c2d_set_transform(JSContextRef ctx, JSObjectRef fn, JSObjectRe
 
 static JSValueRef c2d_transform(JSContextRef ctx, JSObjectRef fn, JSObjectRef this_obj, size_t argc, const JSValueRef argv[], JSValueRef *exc) {
     (void)fn; (void)exc;
+    if (argc < 6) return JSValueMakeUndefined(ctx);
+    double a = jsgl_to_f64(ctx, argv[0], 1), b = jsgl_to_f64(ctx, argv[1], 0);
+    double c0 = jsgl_to_f64(ctx, argv[2], 0), d = jsgl_to_f64(ctx, argv[3], 1);
+    double e = jsgl_to_f64(ctx, argv[4], 0), f = jsgl_to_f64(ctx, argv[5], 0);
+    if (!isfinite(a) || !isfinite(b) || !isfinite(c0) || !isfinite(d) || !isfinite(e) || !isfinite(f))
+        return JSValueMakeUndefined(ctx);
+    if (fabs(a * d - b * c0) <= 1e-12) return JSValueMakeUndefined(ctx);
     JsglCanvas2D *c = c2d_live_mutate(this_obj);
-    if (c && argc >= 6) {
+    if (c) {
         cairo_matrix_t m;
-        cairo_matrix_init(&m,
-            jsgl_to_f64(ctx, argv[0], 1), jsgl_to_f64(ctx, argv[1], 0),
-            jsgl_to_f64(ctx, argv[2], 0), jsgl_to_f64(ctx, argv[3], 1),
-            jsgl_to_f64(ctx, argv[4], 0), jsgl_to_f64(ctx, argv[5], 0));
+        cairo_matrix_init(&m, a, b, c0, d, e, f);
         cairo_transform(c->cr, &m);
     }
     return JSValueMakeUndefined(ctx);
@@ -826,25 +830,36 @@ static JSValueRef c2d_reset_transform(JSContextRef ctx, JSObjectRef fn, JSObject
 
 static JSValueRef c2d_set_line_dash(JSContextRef ctx, JSObjectRef fn, JSObjectRef this_obj, size_t argc, const JSValueRef argv[], JSValueRef *exc) {
     (void)fn; (void)exc;
+    double dashes[32];
+    int count = 0;
+    bool clear_dash = false;
+    if (argc < 1 || !JSValueIsObject(ctx, argv[0])) {
+        clear_dash = true;
+    } else {
+        JSObjectRef arr = (JSObjectRef)argv[0];
+        uint32_t n = jsgl_to_u32(ctx, jsgl_get_prop(ctx, arr, "length"));
+        if (n == 0) {
+            clear_dash = true;
+        } else {
+            if (n > 32) n = 32;
+            double sum = 0.0;
+            for (uint32_t i = 0; i < n; i++) {
+                JSValueRef v = JSObjectGetPropertyAtIndex(ctx, arr, i, NULL);
+                double dv = jsgl_to_f64(ctx, v, -1.0);
+                /* HTML5 spec: ignore entire dash list if any entry is negative or non-finite */
+                if (!isfinite(dv) || dv < 0.0) return JSValueMakeUndefined(ctx);
+                dashes[i] = dv;
+                sum += dv;
+            }
+            /* Cairo enters sticky CAIRO_STATUS_INVALID_DASH if all dashes are 0 */
+            if (sum <= 0.0) return JSValueMakeUndefined(ctx);
+            count = (int)n;
+        }
+    }
     JsglCanvas2D *c = c2d_live_mutate(this_obj);
     if (!c) return JSValueMakeUndefined(ctx);
-    if (argc < 1 || !JSValueIsObject(ctx, argv[0])) {
-        cairo_set_dash(c->cr, NULL, 0, 0.0);
-        return JSValueMakeUndefined(ctx);
-    }
-    JSObjectRef arr = (JSObjectRef)argv[0];
-    uint32_t n = jsgl_to_u32(ctx, jsgl_get_prop(ctx, arr, "length"));
-    if (n == 0) {
-        cairo_set_dash(c->cr, NULL, 0, 0.0);
-        return JSValueMakeUndefined(ctx);
-    }
-    if (n > 32) n = 32;
-    double dashes[32];
-    for (uint32_t i = 0; i < n; i++) {
-        JSValueRef v = JSObjectGetPropertyAtIndex(ctx, arr, i, NULL);
-        dashes[i] = fmax(0.0, jsgl_to_f64(ctx, v, 0.0));
-    }
-    cairo_set_dash(c->cr, dashes, (int)n, 0.0);
+    if (clear_dash) cairo_set_dash(c->cr, NULL, 0, 0.0);
+    else cairo_set_dash(c->cr, dashes, count, 0.0);
     return JSValueMakeUndefined(ctx);
 }
 
@@ -1219,29 +1234,36 @@ static JSObjectRef imagedata_construct(JSContextRef ctx, JSObjectRef ctor, size_
 
 static JSValueRef c2d_create_image_data(JSContextRef ctx, JSObjectRef fn, JSObjectRef this_obj, size_t argc, const JSValueRef argv[], JSValueRef *exc) {
     (void)fn; (void)this_obj;
-    int w = 1, h = 1;
+    int64_t w = 1, h = 1;
     if (argc == 1 && JSValueIsObject(ctx, argv[0])) {
-        w = jsgl_to_i32(ctx, jsgl_get_prop(ctx, (JSObjectRef)argv[0], "width"));
-        h = jsgl_to_i32(ctx, jsgl_get_prop(ctx, (JSObjectRef)argv[0], "height"));
+        w = (int64_t)jsgl_to_i32(ctx, jsgl_get_prop(ctx, (JSObjectRef)argv[0], "width"));
+        h = (int64_t)jsgl_to_i32(ctx, jsgl_get_prop(ctx, (JSObjectRef)argv[0], "height"));
     } else if (argc >= 2) {
-        w = abs(jsgl_to_i32(ctx, argv[0]));
-        h = abs(jsgl_to_i32(ctx, argv[1]));
+        w = (int64_t)jsgl_to_i32(ctx, argv[0]);
+        h = (int64_t)jsgl_to_i32(ctx, argv[1]);
+        if (w < 0) w = -w;
+        if (h < 0) h = -h;
     }
-    JSObjectRef obj = make_image_data_obj(ctx, w, h, NULL, exc);
+    if (w > 4096) w = 4096;
+    if (h > 4096) h = 4096;
+    JSObjectRef obj = make_image_data_obj(ctx, (int)w, (int)h, NULL, exc);
     return obj ? (JSValueRef)obj : JSValueMakeUndefined(ctx);
 }
 
 static JSValueRef c2d_get_image_data(JSContextRef ctx, JSObjectRef fn, JSObjectRef this_obj, size_t argc, const JSValueRef argv[], JSValueRef *exc) {
     (void)fn;
-    JsglCanvas2D *c = JSObjectGetPrivate(this_obj);
-    if (!c || argc < 4) return JSValueMakeUndefined(ctx);
-    int sx = jsgl_to_i32(ctx, argv[0]);
-    int sy = jsgl_to_i32(ctx, argv[1]);
-    int sw = jsgl_to_i32(ctx, argv[2]);
-    int sh = jsgl_to_i32(ctx, argv[3]);
+    if (argc < 4) return JSValueMakeUndefined(ctx);
+    int64_t sx = (int64_t)jsgl_to_i32(ctx, argv[0]);
+    int64_t sy = (int64_t)jsgl_to_i32(ctx, argv[1]);
+    int64_t sw = (int64_t)jsgl_to_i32(ctx, argv[2]);
+    int64_t sh = (int64_t)jsgl_to_i32(ctx, argv[3]);
     if (sw < 0) { sx += sw; sw = -sw; }
     if (sh < 0) { sy += sh; sh = -sh; }
-    JSObjectRef obj = make_image_data_obj(ctx, sw, sh, NULL, exc);
+    if (sw > 4096) sw = 4096;
+    if (sh > 4096) sh = 4096;
+    JsglCanvas2D *c = JSObjectGetPrivate(this_obj);
+    if (!c) return JSValueMakeUndefined(ctx);
+    JSObjectRef obj = make_image_data_obj(ctx, (int)sw, (int)sh, NULL, exc);
     if (!obj) return JSValueMakeUndefined(ctx);
     if (!c2d_wake(c)) return obj;
     cairo_surface_flush(c->surface);
@@ -1250,33 +1272,35 @@ static JSValueRef c2d_get_image_data(JSContextRef ctx, JSObjectRef fn, JSObjectR
     size_t dlen = JSObjectGetTypedArrayByteLength(ctx, (JSObjectRef)dv, NULL);
     int ow = jsgl_to_i32(ctx, jsgl_get_prop(ctx, obj, "width"));
     int oh = jsgl_to_i32(ctx, jsgl_get_prop(ctx, obj, "height"));
-    if (!dst || dlen < (size_t)ow * (size_t)oh * 4u) return obj;
+    if (!dst || ow <= 0 || oh <= 0 || dlen < (size_t)ow * (size_t)oh * 4u) return obj;
     const uint8_t *src = cairo_image_surface_get_data(c->surface);
     int stride = cairo_image_surface_get_stride(c->surface);
     for (int y = 0; y < oh; y++) {
-        int cy = sy + y;
-        if (cy < 0 || cy >= c->height) continue;
+        int64_t cy = sy + (int64_t)y;
+        if (cy < 0 || cy >= (int64_t)c->height) continue;
         const uint8_t *srow = src + (size_t)cy * (size_t)stride;
         uint8_t *drow = dst + (size_t)y * (size_t)ow * 4u;
         for (int x = 0; x < ow; x++) {
-            int cx = sx + x;
-            if (cx < 0 || cx >= c->width) continue;
-            uint8_t b = srow[cx * 4 + 0];
-            uint8_t g = srow[cx * 4 + 1];
-            uint8_t r = srow[cx * 4 + 2];
-            uint8_t a = srow[cx * 4 + 3];
+            int64_t cx = sx + (int64_t)x;
+            if (cx < 0 || cx >= (int64_t)c->width) continue;
+            size_t si = (size_t)cx * 4u;
+            size_t di = (size_t)x * 4u;
+            uint8_t b = srow[si + 0];
+            uint8_t g = srow[si + 1];
+            uint8_t r = srow[si + 2];
+            uint8_t a = srow[si + 3];
             if (a == 0) {
-                drow[x * 4 + 0] = 0; drow[x * 4 + 1] = 0; drow[x * 4 + 2] = 0; drow[x * 4 + 3] = 0;
+                drow[di + 0] = 0; drow[di + 1] = 0; drow[di + 2] = 0; drow[di + 3] = 0;
             } else if (a == 255) {
-                drow[x * 4 + 0] = r; drow[x * 4 + 1] = g; drow[x * 4 + 2] = b; drow[x * 4 + 3] = 255;
+                drow[di + 0] = r; drow[di + 1] = g; drow[di + 2] = b; drow[di + 3] = 255;
             } else {
                 uint32_t ur = ((uint32_t)r * 255u + (uint32_t)(a >> 1)) / (uint32_t)a;
                 uint32_t ug = ((uint32_t)g * 255u + (uint32_t)(a >> 1)) / (uint32_t)a;
                 uint32_t ub = ((uint32_t)b * 255u + (uint32_t)(a >> 1)) / (uint32_t)a;
-                drow[x * 4 + 0] = (uint8_t)(ur > 255u ? 255u : ur);
-                drow[x * 4 + 1] = (uint8_t)(ug > 255u ? 255u : ug);
-                drow[x * 4 + 2] = (uint8_t)(ub > 255u ? 255u : ub);
-                drow[x * 4 + 3] = a;
+                drow[di + 0] = (uint8_t)(ur > 255u ? 255u : ur);
+                drow[di + 1] = (uint8_t)(ug > 255u ? 255u : ug);
+                drow[di + 2] = (uint8_t)(ub > 255u ? 255u : ub);
+                drow[di + 3] = a;
             }
         }
     }
@@ -1285,60 +1309,71 @@ static JSValueRef c2d_get_image_data(JSContextRef ctx, JSObjectRef fn, JSObjectR
 
 static JSValueRef c2d_put_image_data(JSContextRef ctx, JSObjectRef fn, JSObjectRef this_obj, size_t argc, const JSValueRef argv[], JSValueRef *exc) {
     (void)fn; (void)exc;
-    JsglCanvas2D *c = c2d_live_mutate(this_obj);
-    if (!c || argc < 3 || !JSValueIsObject(ctx, argv[0])) return JSValueMakeUndefined(ctx);
+    if (argc < 3 || !JSValueIsObject(ctx, argv[0])) return JSValueMakeUndefined(ctx);
     JSObjectRef img = (JSObjectRef)argv[0];
-    int iw = jsgl_to_i32(ctx, jsgl_get_prop(ctx, img, "width"));
-    int ih = jsgl_to_i32(ctx, jsgl_get_prop(ctx, img, "height"));
+    /* Convert ALL JS arguments before waking Cairo or reading the TypedArray bytes pointer,
+     * so user valueOf()/getters cannot resize the canvas or detach the ArrayBuffer mid-call. */
+    int64_t iw = (int64_t)jsgl_to_i32(ctx, jsgl_get_prop(ctx, img, "width"));
+    int64_t ih = (int64_t)jsgl_to_i32(ctx, jsgl_get_prop(ctx, img, "height"));
     JSValueRef dv = jsgl_get_prop(ctx, img, "data");
-    if (iw <= 0 || ih <= 0 || !dv || !JSValueIsObject(ctx, dv)) return JSValueMakeUndefined(ctx);
+    int64_t dx = (int64_t)jsgl_to_i32(ctx, argv[1]);
+    int64_t dy = (int64_t)jsgl_to_i32(ctx, argv[2]);
+    int64_t dirty_x = 0, dirty_y = 0, dirty_w = iw, dirty_h = ih;
+    if (argc >= 7) {
+        dirty_x = (int64_t)jsgl_to_i32(ctx, argv[3]);
+        dirty_y = (int64_t)jsgl_to_i32(ctx, argv[4]);
+        dirty_w = (int64_t)jsgl_to_i32(ctx, argv[5]);
+        dirty_h = (int64_t)jsgl_to_i32(ctx, argv[6]);
+        if (dirty_w < 0) { dirty_x += dirty_w; dirty_w = -dirty_w; }
+        if (dirty_h < 0) { dirty_y += dirty_h; dirty_h = -dirty_h; }
+    }
+    if (iw <= 0 || ih <= 0 || iw > 8192 || ih > 8192 || !dv || !JSValueIsObject(ctx, dv))
+        return JSValueMakeUndefined(ctx);
+    if (dirty_x < 0) { dirty_w += dirty_x; dirty_x = 0; }
+    if (dirty_y < 0) { dirty_h += dirty_y; dirty_y = 0; }
+    if (dirty_x > iw || dirty_y > ih) return JSValueMakeUndefined(ctx);
+    if (dirty_w > iw - dirty_x) dirty_w = iw - dirty_x;
+    if (dirty_h > ih - dirty_y) dirty_h = ih - dirty_y;
+    if (dirty_w <= 0 || dirty_h <= 0) return JSValueMakeUndefined(ctx);
+
+    /* No JS runs below this point. */
     JSTypedArrayType tt = JSValueGetTypedArrayType(ctx, dv, NULL);
     if (tt == kJSTypedArrayTypeNone) return JSValueMakeUndefined(ctx);
     const uint8_t *src = JSObjectGetTypedArrayBytesPtr(ctx, (JSObjectRef)dv, NULL);
     size_t slen = JSObjectGetTypedArrayByteLength(ctx, (JSObjectRef)dv, NULL);
     if (!src || slen < (size_t)iw * (size_t)ih * 4u) return JSValueMakeUndefined(ctx);
 
-    int dx = jsgl_to_i32(ctx, argv[1]);
-    int dy = jsgl_to_i32(ctx, argv[2]);
-    int dirty_x = 0, dirty_y = 0, dirty_w = iw, dirty_h = ih;
-    if (argc >= 7) {
-        dirty_x = jsgl_to_i32(ctx, argv[3]);
-        dirty_y = jsgl_to_i32(ctx, argv[4]);
-        dirty_w = jsgl_to_i32(ctx, argv[5]);
-        dirty_h = jsgl_to_i32(ctx, argv[6]);
-        if (dirty_w < 0) { dirty_x += dirty_w; dirty_w = -dirty_w; }
-        if (dirty_h < 0) { dirty_y += dirty_h; dirty_h = -dirty_h; }
-    }
-    if (dirty_x < 0) { dirty_w += dirty_x; dirty_x = 0; }
-    if (dirty_y < 0) { dirty_h += dirty_y; dirty_y = 0; }
-    if (dirty_x + dirty_w > iw) dirty_w = iw - dirty_x;
-    if (dirty_y + dirty_h > ih) dirty_h = ih - dirty_y;
-    if (dirty_w <= 0 || dirty_h <= 0) return JSValueMakeUndefined(ctx);
+    JsglCanvas2D *c = c2d_live_mutate(this_obj);
+    if (!c || !c->surface) return JSValueMakeUndefined(ctx);
 
     cairo_surface_flush(c->surface);
     uint8_t *dst = cairo_image_surface_get_data(c->surface);
     int stride = cairo_image_surface_get_stride(c->surface);
-    for (int y = dirty_y; y < dirty_y + dirty_h; y++) {
-        int cy = dy + y;
-        if (cy < 0 || cy >= c->height) continue;
+    int64_t y_end = dirty_y + dirty_h;
+    int64_t x_end = dirty_x + dirty_w;
+    for (int64_t y = dirty_y; y < y_end; y++) {
+        int64_t cy = dy + y;
+        if (cy < 0 || cy >= (int64_t)c->height) continue;
         const uint8_t *srow = src + (size_t)y * (size_t)iw * 4u;
         uint8_t *drow = dst + (size_t)cy * (size_t)stride;
-        for (int x = dirty_x; x < dirty_x + dirty_w; x++) {
-            int cx = dx + x;
-            if (cx < 0 || cx >= c->width) continue;
-            uint8_t r = srow[x * 4 + 0];
-            uint8_t g = srow[x * 4 + 1];
-            uint8_t b = srow[x * 4 + 2];
-            uint8_t a = srow[x * 4 + 3];
+        for (int64_t x = dirty_x; x < x_end; x++) {
+            int64_t cx = dx + x;
+            if (cx < 0 || cx >= (int64_t)c->width) continue;
+            size_t si = (size_t)x * 4u;
+            size_t di = (size_t)cx * 4u;
+            uint8_t r = srow[si + 0];
+            uint8_t g = srow[si + 1];
+            uint8_t b = srow[si + 2];
+            uint8_t a = srow[si + 3];
             if (a == 255) {
-                drow[cx * 4 + 0] = b; drow[cx * 4 + 1] = g; drow[cx * 4 + 2] = r; drow[cx * 4 + 3] = 255;
+                drow[di + 0] = b; drow[di + 1] = g; drow[di + 2] = r; drow[di + 3] = 255;
             } else if (a == 0) {
-                drow[cx * 4 + 0] = 0; drow[cx * 4 + 1] = 0; drow[cx * 4 + 2] = 0; drow[cx * 4 + 3] = 0;
+                drow[di + 0] = 0; drow[di + 1] = 0; drow[di + 2] = 0; drow[di + 3] = 0;
             } else {
-                drow[cx * 4 + 0] = (uint8_t)(((uint32_t)b * (uint32_t)a + 127u) / 255u);
-                drow[cx * 4 + 1] = (uint8_t)(((uint32_t)g * (uint32_t)a + 127u) / 255u);
-                drow[cx * 4 + 2] = (uint8_t)(((uint32_t)r * (uint32_t)a + 127u) / 255u);
-                drow[cx * 4 + 3] = a;
+                drow[di + 0] = (uint8_t)(((uint32_t)b * (uint32_t)a + 127u) / 255u);
+                drow[di + 1] = (uint8_t)(((uint32_t)g * (uint32_t)a + 127u) / 255u);
+                drow[di + 2] = (uint8_t)(((uint32_t)r * (uint32_t)a + 127u) / 255u);
+                drow[di + 3] = a;
             }
         }
     }
@@ -1511,7 +1546,14 @@ bool jsgl_canvas2d_self_test(JSContextRef ctx) {
         "__test_c2d.fillRect(0, 0, 128, 256);"
         "var p = new Path2D('M 0 0 L 10 10 Z');"
         "__test_c2d.fill(p);"
-        "__test_c2d.measureText('HELLO').width > 0;"
+        "__test_c2d.setLineDash([0, 0]);"
+        "__test_c2d.transform(0, 0, 0, 0, 0, 0);"
+        "var id = __test_c2d.createImageData(4, 4);"
+        "id.data[0]=200; id.data[1]=100; id.data[2]=50; id.data[3]=255;"
+        "__test_c2d.putImageData(id, 2, 2, 0, 0, 0x7fffffff, 4);"
+        "var rd = __test_c2d.getImageData(2, 2, 1, 1);"
+        "var id_ok = (rd.data[0]===200 && rd.data[1]===100 && rd.data[2]===50 && rd.data[3]===255);"
+        "id_ok && __test_c2d.measureText('HELLO').width > 0;"
     );
     JSValueRef exc = NULL;
     JSValueRef res = JSEvaluateScript(ctx, code, NULL, NULL, 1, &exc);

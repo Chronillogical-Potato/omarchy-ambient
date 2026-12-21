@@ -1170,8 +1170,11 @@ static bool probe_scan_js_tokens(const char *src, size_t len, bool is_library,
                     if ((rem >= 4 && strncasecmp(t, "img", 3) == 0 && (isspace((unsigned char)t[3]) || t[3] == '>' || t[3] == '/')) ||
                         (rem >= 6 && strncasecmp(t, "video", 5) == 0 && (isspace((unsigned char)t[5]) || t[5] == '>' || t[5] == '/')) ||
                         (rem >= 6 && strncasecmp(t, "audio", 5) == 0 && (isspace((unsigned char)t[5]) || t[5] == '>' || t[5] == '/')) ||
-                        (rem >= 7 && strncasecmp(t, "iframe", 6) == 0 && (isspace((unsigned char)t[6]) || t[6] == '>' || t[6] == '/'))) {
-                        snprintf(reason, rsz, "uses unsupported media/frame tag in HTML string");
+                        (rem >= 7 && strncasecmp(t, "iframe", 6) == 0 && (isspace((unsigned char)t[6]) || t[6] == '>' || t[6] == '/')) ||
+                        (rem >= 6 && strncasecmp(t, "input", 5) == 0 && (isspace((unsigned char)t[5]) || t[5] == '>' || t[5] == '/')) ||
+                        (rem >= 7 && strncasecmp(t, "select", 6) == 0 && (isspace((unsigned char)t[6]) || t[6] == '>' || t[6] == '/')) ||
+                        (rem >= 9 && strncasecmp(t, "textarea", 8) == 0 && (isspace((unsigned char)t[8]) || t[8] == '>' || t[8] == '/'))) {
+                        snprintf(reason, rsz, "uses unsupported media/frame/form tag in HTML string");
                         return false;
                     }
                 }
@@ -1270,7 +1273,10 @@ static bool probe_scan_js_tokens(const char *src, size_t len, bool is_library,
                     if ((elen == 3 && strncasecmp(src + es, "img", 3) == 0) ||
                         (elen == 5 && strncasecmp(src + es, "video", 5) == 0) ||
                         (elen == 5 && strncasecmp(src + es, "audio", 5) == 0) ||
-                        (elen == 6 && strncasecmp(src + es, "iframe", 6) == 0)) {
+                        (elen == 6 && strncasecmp(src + es, "iframe", 6) == 0) ||
+                        (elen == 5 && strncasecmp(src + es, "input", 5) == 0) ||
+                        (elen == 6 && strncasecmp(src + es, "select", 6) == 0) ||
+                        (elen == 8 && strncasecmp(src + es, "textarea", 8) == 0)) {
                         snprintf(reason, rsz, "uses unsupported createElement('%.*s')", (int)elen, src + es);
                         return false;
                     }

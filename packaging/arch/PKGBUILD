@@ -8,9 +8,9 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/avillagran/omarchy-ambient'
 license=('MIT')
 depends=('glibc' 'gcc-libs' 'bash' 'jq' 'socat' 'inotify-tools' 'hyprland' 'wayland' 'libnotify' 'util-linux'
-         'librsvg' 'cairo' 'libxml2' 'libglvnd'
+         'librsvg' 'cairo' 'pango' 'libxml2' 'libglvnd' 'libxkbcommon'
          'qt6-base' 'qt6-declarative' 'omarchy-ttfx-layer>=0.5.2')
-makedepends=('git' 'wayland-protocols' 'pkgconf' 'qt6-shadertools' 'mpv' 'ffmpeg' 'libepoxy' 'libva' 'webkit2gtk-4.1' 'pango' 'libxkbcommon' 'pipewire')
+makedepends=('git' 'wayland-protocols' 'pkgconf' 'qt6-shadertools' 'mpv' 'ffmpeg' 'libepoxy' 'libva' 'webkit2gtk-4.1' 'pipewire')
 checkdepends=('python')
 optdepends=(
   'mpv: native single-decode video and GIF wallpapers (omarchy-ambient-video)'
@@ -25,7 +25,8 @@ optdepends=(
   'libpulse: scenes that react to what is playing'
   'kitty: the Terminal Effects source'
   'ghostty: the Terminal Effects source'
-  'webkit2gtk-4.1: HTML and Three.js scenes (every Omarchy has it, for Aether)'
+  'pipewire: optional RT Web Audio synth for Game Vibes (omarchy-ambient-jsgl)'
+  'webkit2gtk-4.1: HTML, Three.js and Game Vibes scenes (provides both omarchy-ambient-jsgl and omarchy-ambient-web)'
   'omarchy-hyprland-ambient: pausing backgrounds that windows cover, not only fullscreen ones'
 )
 source=("git+$url.git#tag=v$pkgver")

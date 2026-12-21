@@ -75,6 +75,25 @@ if (cd "$ROOT" && "$BIN" --probe "$TMP/bad_inner_img.html" 2>/dev/null); then
   echo "FAIL: --probe accepted innerHTML <img>" >&2; exit 1
 fi
 
+cat >"$TMP/good_json_data.html" <<'EOF'
+<!doctype html><html><head><script type="application/json" id="data">{"ok":true,"n":42}</script></head><body><canvas></canvas><script>const d = JSON.parse(document.getElementById('data').textContent); if (!d.ok) throw new Error('bad');</script></body></html>
+EOF
+(cd "$ROOT" && "$BIN" --probe "$TMP/good_json_data.html") || { echo "FAIL: --probe rejected <script type=application/json>" >&2; exit 1; }
+
+cat >"$TMP/bad_input.html" <<'EOF'
+<!doctype html><html><body><input type="text"><script>console.log(1);</script></body></html>
+EOF
+if (cd "$ROOT" && "$BIN" --probe "$TMP/bad_input.html" 2>/dev/null); then
+  echo "FAIL: --probe accepted static <input>" >&2; exit 1
+fi
+
+cat >"$TMP/bad_dyn_select.html" <<'EOF'
+<!doctype html><html><body><script>const s = document.createElement('select');</script></body></html>
+EOF
+if (cd "$ROOT" && "$BIN" --probe "$TMP/bad_dyn_select.html" 2>/dev/null); then
+  echo "FAIL: --probe accepted dynamic createElement('select')" >&2; exit 1
+fi
+
 cat >"$TMP/bad_jail.html" <<'EOF'
 <!doctype html><html><body><script type="module">import '/_ambient/../../../../etc/passwd';</script></body></html>
 EOF
@@ -82,10 +101,10 @@ if (cd "$ROOT" && "$BIN" --probe "$TMP/bad_jail.html" 2>/dev/null); then
   echo "FAIL: --probe accepted jail escape" >&2; exit 1
 fi
 
-# 3. Launcher web_jsgl routing: Gate A cache, crash-loop breaker, preview/vibes/webkitgtk carve-outs
+# 3. Launcher web_jsgl / web_jsgl_active routing: Gate A cache, crash-loop breaker, URL/SVG/preview/webkitgtk carve-outs
 XDG_CACHE_HOME="$TMP/cache" bash -c '
   set -euo pipefail
-  source <(awk "/^(jsgl_bin|jsgl_gate_stamp|web_jsgl)\(\)/,/^}/" "'"$ROOT"'/bin/omarchy-ambient")
+  source <(awk "/^(jsgl_bin|jsgl_gate_stamp|web_jsgl_active|web_jsgl)\(\)/,/^}/" "'"$ROOT"'/bin/omarchy-ambient")
   root="'"$ROOT"'"
   jsgl_host="'"$BIN"'"
   export OMARCHY_AMBIENT_SOURCE_DIR="'"$ROOT"'/sources/crystal-drift"
@@ -113,19 +132,25 @@ XDG_CACHE_HOME="$TMP/cache" bash -c '
   [[ $got == "'"$BIN"'" ]] || { echo "FAIL: vibes did not route through jsgl, got $got" >&2; exit 1; }
   printf "ok\n" >"$stamp"
 
-  # Fallback stamp blocks jsgl unless explicitly forced via engine=jsgl
-  printf "fallback\n" >"$stamp"
-  if web_jsgl index.html >/dev/null 2>&1; then echo "FAIL: fallback stamp not respected" >&2; exit 1; fi
-  got=$(OMARCHY_AMBIENT_WEB_ENGINE=jsgl web_jsgl index.html)
+  # Fallback stamp blocks both web_jsgl and web_jsgl_active (including named output!)
+  out_stamp=$(OMARCHY_AMBIENT_OUTPUT=eDP-1 jsgl_gate_stamp "'"$BIN"'" index.html)
+  printf "fallback\n" >"$out_stamp"
+  if OMARCHY_AMBIENT_OUTPUT=eDP-1 web_jsgl index.html >/dev/null 2>&1; then echo "FAIL: fallback stamp not respected" >&2; exit 1; fi
+  if OMARCHY_AMBIENT_OUTPUT=eDP-1 web_jsgl_active index.html; then echo "FAIL: web_jsgl_active ignored named-output fallback stamp" >&2; exit 1; fi
+  got=$(OMARCHY_AMBIENT_OUTPUT=eDP-1 OMARCHY_AMBIENT_WEB_ENGINE=jsgl web_jsgl index.html)
   [[ $got == "'"$BIN"'" ]] || { echo "FAIL: forced engine=jsgl ignored, got $got" >&2; exit 1; }
-  printf "ok\n" >"$stamp"
+  printf "ok\n" >"$out_stamp"
+  OMARCHY_AMBIENT_OUTPUT=eDP-1 web_jsgl_active index.html || { echo "FAIL: web_jsgl_active rejected ok stamp" >&2; exit 1; }
 
-  # Previews, posters, engine=webkitgtk, and NVIDIA-only must fail closed
+  # Remote URLs, .svg pages, previews, posters, engine=webkitgtk, and NVIDIA-only must fail closed
+  if OMARCHY_AMBIENT_SETTING_URL="https://example.com" web_jsgl index.html >/dev/null 2>&1; then echo "FAIL: remote url not excluded" >&2; exit 1; fi
+  if OMARCHY_AMBIENT_SETTING_PAGE="scene.svg" web_jsgl >/dev/null 2>&1; then echo "FAIL: svg page not excluded" >&2; exit 1; fi
   if web_jsgl --preview 12 index.html >/dev/null 2>&1; then echo "FAIL: preview not excluded" >&2; exit 1; fi
   if web_jsgl --poster /tmp/x.png index.html >/dev/null 2>&1; then echo "FAIL: poster not excluded" >&2; exit 1; fi
   if OMARCHY_AMBIENT_WEB_ENGINE=webkitgtk web_jsgl index.html >/dev/null 2>&1; then echo "FAIL: webkitgtk override ignored" >&2; exit 1; fi
   drm_nvidia_only() { return 0; }
   if web_jsgl index.html >/dev/null 2>&1; then echo "FAIL: nvidia-only not excluded" >&2; exit 1; fi
+  if web_jsgl_active index.html; then echo "FAIL: web_jsgl_active did not exclude nvidia-only" >&2; exit 1; fi
 '
 
 echo "jsgl-test.sh: PASS"

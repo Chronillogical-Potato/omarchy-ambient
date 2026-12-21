@@ -706,17 +706,25 @@ Item {
     root.posterAsked = false
     root.currentResolved = false
     root.openedAt = Date.now()
-    // Seed active choice/tab synchronously from memory or cached current-state.tsv
-    // so frame 0 opens directly on the active background/screensaver instead of index 0.
-    if (root.backgroundsMode && (!root.activeBgChoice || !root.activeSsChoice)) {
-      currentStateFile.reload()
-      var csLines = String(currentStateFile.text() || "").replace(/\r/g, "").split("\n")
-      var cBg = (csLines[0] || "").split("\t")
-      var cSs = (csLines[1] || "").split("\t")
-      if (!root.activeBgChoice && (cBg[0] || "").trim()) root.activeBgChoice = cBg[0].trim()
-      if (!root.activeBgTab && (cBg[1] || "").trim()) root.activeBgTab = cBg[1].trim()
-      if (!root.activeSsChoice && (cSs[0] || "").trim()) root.activeSsChoice = cSs[0].trim()
-      if (!root.activeSsTab && (cSs[1] || "").trim()) root.activeSsTab = cSs[1].trim()
+    // Seed active choice/tab synchronously from fresh in-memory cache first,
+    // falling back to cached current-state.tsv only on cold shell starts so
+    // frame 0 opens directly on the active background/screensaver without
+    // flashing a stale pre-apply file value.
+    if (root.backgroundsMode) {
+      if (!root.activeBgChoice && root.cachedChoice) root.activeBgChoice = root.cachedChoice
+      if (!root.activeBgTab && root.cachedTab) root.activeBgTab = root.cachedTab
+      if (!root.activeSsChoice && root.cachedSsChoice) root.activeSsChoice = root.cachedSsChoice
+      if (!root.activeSsTab && root.cachedSsTab) root.activeSsTab = root.cachedSsTab
+      if (!root.activeBgChoice || !root.activeSsChoice) {
+        currentStateFile.reload()
+        var csLines = String(currentStateFile.text() || "").replace(/\r/g, "").split("\n")
+        var cBg = (csLines[0] || "").split("\t")
+        var cSs = (csLines[1] || "").split("\t")
+        if (!root.activeBgChoice && (cBg[0] || "").trim()) root.activeBgChoice = cBg[0].trim()
+        if (!root.activeBgTab && (cBg[1] || "").trim()) root.activeBgTab = cBg[1].trim()
+        if (!root.activeSsChoice && (cSs[0] || "").trim()) root.activeSsChoice = cSs[0].trim()
+        if (!root.activeSsTab && (cSs[1] || "").trim()) root.activeSsTab = cSs[1].trim()
+      }
     }
     root.originalPath = root.pickingScreensaver
       ? (root.activeSsChoice || root.cachedSsChoice)

@@ -114,7 +114,7 @@ static void collect_text_rec(JSContextRef ctx, JSObjectRef el, bool skip_buttons
     if (!el || depth > 32 || el_is_hidden(ctx, el)) return;
     char *tag = jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, el, "tagName"));
     bool skip = (tag && (strcmp(tag, "SVG") == 0 || strcmp(tag, "PATH") == 0 || strcmp(tag, "SCRIPT") == 0 || strcmp(tag, "STYLE") == 0 ||
-                         (skip_buttons && strcmp(tag, "BUTTON") == 0)));
+                         strcmp(tag, "TEMPLATE") == 0 || (skip_buttons && strcmp(tag, "BUTTON") == 0)));
     free(tag);
     if (skip) return;
 
@@ -198,7 +198,7 @@ static void hash_dom_rec(JSContextRef ctx, JSObjectRef el, uint64_t *h, int dept
     if (!el || depth > 12) return;
     char *tag = jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, el, "tagName"));
     if (tag && (strcmp(tag, "CANVAS") == 0 || strcmp(tag, "SVG") == 0 || strcmp(tag, "PATH") == 0 ||
-                strcmp(tag, "SCRIPT") == 0 || strcmp(tag, "STYLE") == 0)) {
+                strcmp(tag, "SCRIPT") == 0 || strcmp(tag, "STYLE") == 0 || strcmp(tag, "TEMPLATE") == 0)) {
         free(tag);
         return;
     }
@@ -373,6 +373,7 @@ static void hud_clear_hits(JSContextRef ctx) {
 static void collect_buttons_rec(JSContextRef ctx, JSObjectRef el, JSObjectRef *out, int *cnt, int max_n, int depth) {
     if (!el || depth > 32 || el_is_hidden(ctx, el) || *cnt >= max_n) return;
     char *tag = jsgl_val_to_cstr(ctx, jsgl_get_prop(ctx, el, "tagName"));
+    if (tag && strcmp(tag, "TEMPLATE") == 0) { free(tag); return; }
     bool is_btn = (tag && strcmp(tag, "BUTTON") == 0);
     free(tag);
     if (is_btn && !jsgl_to_bool(ctx, jsgl_get_prop(ctx, el, "disabled"))) {

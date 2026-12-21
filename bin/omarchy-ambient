@@ -596,12 +596,13 @@ jsgl_gate_stamp() {
   done
   local sdir=${OMARCHY_AMBIENT_SOURCE_DIR:-$PWD}
   local out=${OMARCHY_AMBIENT_OUTPUT:-default}
-  local html_file="$sdir/${choice:-index.html}"
+  local page=${choice:-${OMARCHY_AMBIENT_SETTING_PAGE:-index.html}}
+  local html_file="$sdir/$page"
   [[ -d $html_file ]] && html_file="$html_file/index.html"
   local bstat hstat key_raw key stamp_dir
   bstat=$(stat -c '%Y:%s' "$bin" 2>/dev/null || echo "0:0")
   hstat=$(stat -c '%Y:%s' "$html_file" 2>/dev/null || echo "0:0")
-  key_raw="$bstat|$hstat|$sdir|$choice|$out"
+  key_raw="$bstat|$hstat|$sdir|$page|$out"
   key=$(printf '%s' "$key_raw" | cksum | awk '{print $1"-"$2}')
   stamp_dir="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient/jsgl-gate"
   mkdir -p "$stamp_dir" 2>/dev/null || true
@@ -609,11 +610,18 @@ jsgl_gate_stamp() {
 }
 
 # Read-only check used by restart() so a host where jsgl was never eligible
-# (NVIDIA-only default, missing binary, or Gate A fallback) does not consume a
-# restart attempt before disabling systemd web_scope.
+# (NVIDIA-only default, remote URL, SVG page, missing binary, or Gate A fallback)
+# does not consume a restart attempt before disabling systemd web_scope.
 web_jsgl_active() {
   local engine=${OMARCHY_AMBIENT_SETTING_ENGINE:-} pref=${OMARCHY_AMBIENT_WEB_ENGINE:-auto} bin
   [[ ${engine,,} != webkitgtk && ${engine,,} != wpe && $pref != webkitgtk && $pref != wpe ]] || return 1
+  [[ -z ${OMARCHY_AMBIENT_SETTING_URL:-} ]] || return 1
+  local choice="" a page
+  for a in "$@"; do
+    [[ $a != -* ]] && choice=$a
+  done
+  page=${choice:-${OMARCHY_AMBIENT_SETTING_PAGE:-index.html}}
+  [[ ${page,,} != *.svg ]] || return 1
   local forced=false
   [[ ${engine,,} == jsgl || $pref == jsgl ]] && forced=true
   if ! $forced && [[ -z ${OMARCHY_AMBIENT_JSGL_BIN+x} ]] && declare -F drm_nvidia_only >/dev/null 2>&1 && drm_nvidia_only; then
@@ -635,12 +643,19 @@ web_jsgl_active() {
 # web_jsgl [host arguments]: prints omarchy-ambient-jsgl when Gate A (--probe)
 # and the crash-loop breaker approve running this HTML scene natively without
 # WebKit (wallpapers and Game Vibes). Fails closed (returns 1) on previews,
-# posters, NVIDIA-only hosts, or any probe/crash failure — unless engine=jsgl /
-# OMARCHY_AMBIENT_WEB_ENGINE=jsgl forces opt-in.
+# posters, remote URLs, SVGs, NVIDIA-only hosts, or any probe/crash failure —
+# unless engine=jsgl / OMARCHY_AMBIENT_WEB_ENGINE=jsgl forces opt-in.
 web_jsgl() {
   local engine=${OMARCHY_AMBIENT_SETTING_ENGINE:-} pref=${OMARCHY_AMBIENT_WEB_ENGINE:-auto} bin
   [[ ${engine,,} != webkitgtk && ${engine,,} != wpe && $pref != webkitgtk && $pref != wpe ]] || return 1
   [[ " $* " != *" --preview "* && " $* " != *" --poster "* ]] || return 1
+  [[ -z ${OMARCHY_AMBIENT_SETTING_URL:-} ]] || return 1
+  local choice="" a page
+  for a in "$@"; do
+    [[ $a != -* ]] && choice=$a
+  done
+  page=${choice:-${OMARCHY_AMBIENT_SETTING_PAGE:-index.html}}
+  [[ ${page,,} != *.svg ]] || return 1
   local forced=false
   [[ ${engine,,} == jsgl || $pref == jsgl ]] && forced=true
   # Keep NVIDIA-only hosts on WebKitGTK unless explicitly opted in.
@@ -650,11 +665,8 @@ web_jsgl() {
   bin=$(jsgl_bin) || return 1
   "$bin" --check >/dev/null 2>&1 || return 1
 
-  # Gate A cache + crash-loop breaker keyed on (binary stat, html stat, source_dir, choice, output)
-  local choice="" a stamp prev=""
-  for a in "$@"; do
-    [[ $a != -* ]] && choice=$a
-  done
+  # Gate A cache + crash-loop breaker keyed on (binary stat, html stat, source_dir, page, output)
+  local stamp prev=""
   stamp=$(jsgl_gate_stamp "$bin" "$@")
   if [[ -r $stamp ]]; then
     IFS= read -r prev <"$stamp" || true
@@ -1913,7 +1925,7 @@ restart() {
     # web/host.py when omarchy-ambient-wpe may have drawn it, then outside a
     # scope of its own.
     if [[ ${scene_kind:-} == web ]]; then
-      if [[ ${OMARCHY_AMBIENT_WEB_ENGINE:-} != webkitgtk ]] && { web_jsgl_active || web_wpe >/dev/null 2>&1; }; then
+      if [[ ${OMARCHY_AMBIENT_WEB_ENGINE:-} != webkitgtk ]] && { OMARCHY_AMBIENT_OUTPUT=${output#\*} web_jsgl_active ${choice:+"$choice"} || web_wpe >/dev/null 2>&1; }; then
         export OMARCHY_AMBIENT_WEB_ENGINE=webkitgtk
       else
         export OMARCHY_AMBIENT_NO_WEB_SCOPE=1
