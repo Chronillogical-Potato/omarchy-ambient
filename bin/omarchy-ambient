@@ -581,7 +581,7 @@ jsgl_bin() {
   fi
   local candidate
   for candidate in ${OMARCHY_AMBIENT_LIB:+"$OMARCHY_AMBIENT_LIB/web/omarchy-ambient-jsgl" "$OMARCHY_AMBIENT_LIB/omarchy-ambient-jsgl"} \
-    "$jsgl_host" "$HOME/.local/lib/omarchy-ambient/web/omarchy-ambient-jsgl" /usr/lib/omarchy-ambient/web/omarchy-ambient-jsgl \
+    "$jsgl_host" "${HOME:-/nonexistent}/.local/lib/omarchy-ambient/web/omarchy-ambient-jsgl" /usr/lib/omarchy-ambient/web/omarchy-ambient-jsgl \
     /usr/local/lib/omarchy-ambient/web/omarchy-ambient-jsgl "$root/build/omarchy-ambient-jsgl"; do
     [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
   done
@@ -604,7 +604,7 @@ jsgl_gate_stamp() {
   hstat=$(stat -c '%Y:%s' "$html_file" 2>/dev/null || echo "0:0")
   key_raw="$bstat|$hstat|$sdir|$page|$out"
   key=$(printf '%s' "$key_raw" | cksum | awk '{print $1"-"$2}')
-  stamp_dir="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient/jsgl-gate"
+  stamp_dir="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/omarchy-ambient/jsgl-gate"
   mkdir -p "$stamp_dir" 2>/dev/null || true
   printf '%s/%s.stamp\n' "$stamp_dir" "$key"
 }
