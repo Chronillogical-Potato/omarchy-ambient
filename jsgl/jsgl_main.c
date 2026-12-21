@@ -26,10 +26,15 @@
 #include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 #include <dirent.h>
+#ifdef __linux__
+#include <linux/sched.h>
+#include <linux/sched/types.h>
+#endif
 
 extern char **environ;
 
@@ -101,7 +106,8 @@ typedef struct {
     double scale;
     double eff_scale;
     bool configured;
-    bool frame_pending;
+    int unacked_frames;
+    uint32_t pcore_uclamp;
     bool screensaver;
     bool vibes_mode;
     bool deferred_kb_on_demand;
@@ -938,6 +944,50 @@ static bool detect_on_battery(void) {
     return has_ac && !ac_online;
 }
 
+/* On heterogeneous big.LITTLE CPUs (Apple Silicon, Intel hybrid), periodic
+ * sleeping at 60 FPS keeps Linux EAS util_avg below the E-core threshold,
+ * parking interactive 3D games on 2x slower E-cores. Setting uclamp_min just
+ * above the E-core capacity lets EAS schedule Game Vibes on P-cores while on AC
+ * and automatically fall back to E-cores on battery or wallpapers. */
+static uint32_t detect_pcore_uclamp(void) {
+    DIR *d = opendir("/sys/devices/system/cpu");
+    if (!d) return 0;
+    uint32_t min_cap = UINT32_MAX, max_cap = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "cpu", 3) != 0 || !isdigit((unsigned char)de->d_name[3])) continue;
+        char p[320];
+        snprintf(p, sizeof(p), "/sys/devices/system/cpu/%s/cpu_capacity", de->d_name);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        unsigned long cap = 0;
+        if (fscanf(f, "%lu", &cap) == 1 && cap > 0 && cap <= 1024) {
+            if ((uint32_t)cap < min_cap) min_cap = (uint32_t)cap;
+            if ((uint32_t)cap > max_cap) max_cap = (uint32_t)cap;
+        }
+        fclose(f);
+    }
+    closedir(d);
+    if (min_cap == UINT32_MAX || max_cap <= min_cap) return 0;
+    uint32_t target = min_cap + 64u;
+    if (target > max_cap) target = max_cap;
+    return target;
+}
+
+static void apply_pcore_uclamp(bool want_pcore) {
+#if defined(__linux__) && defined(SYS_sched_setattr) && defined(SCHED_FLAG_UTIL_CLAMP_MIN)
+    if (g_host.pcore_uclamp == 0) return;
+    struct sched_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.size = sizeof(attr);
+    attr.sched_flags = SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN;
+    attr.sched_util_min = want_pcore ? g_host.pcore_uclamp : 0u;
+    (void)syscall(SYS_sched_setattr, 0, &attr, 0u);
+#else
+    (void)want_pcore;
+#endif
+}
+
 static void add_theme_watches(int fd) {
     if (fd < 0) return;
     const char *home = getenv("HOME");
@@ -1384,7 +1434,7 @@ static void on_frame_done(void *d, struct wl_callback *cb, uint32_t time) {
     (void)d; (void)time;
     wl_callback_destroy(cb);
     g_host.frame_cb = NULL;
-    g_host.frame_pending = false;
+    g_host.unacked_frames = 0;
 }
 static const struct wl_callback_listener g_frame_listener = { .done = on_frame_done };
 
@@ -1812,6 +1862,8 @@ int main(int argc, char **argv) {
     }
 
     g_host.on_battery = detect_on_battery();
+    g_host.pcore_uclamp = detect_pcore_uclamp();
+    apply_pcore_uclamp((g_host.vibes_mode || g_host.screensaver) && !g_host.on_battery);
     g_host.effective_fps = g_host.target_fps;
     if (g_host.on_battery && strncmp(g_host.battery_mode, "20", 2) == 0 && g_host.effective_fps > 20)
         g_host.effective_fps = 20;
@@ -1927,11 +1979,11 @@ int main(int argc, char **argv) {
             want_frame = true;
         }
 
-        /* Render as soon as BOTH a timer tick is due AND the compositor has returned
-         * wl_surface.frame. Preserving want_frame across frame_pending prevents
-         * timerfd/vblank beat aliasing (60->30 FPS halving on 60/120 Hz displays)
-         * while still pausing completely when occluded or DPMS-off. */
-        if (want_frame && (!use_frame_cb || !g_host.probation_passed || !g_host.frame_pending)) {
+        /* Allow 2-deep swapchain pipelining (unacked_frames < 2) so CPU and GPU
+         * overlap in parallel instead of serializing 1-deep (which halves 60->30 FPS
+         * whenever CPU+GPU > 16.67ms), while still pausing completely at 0% CPU/GPU
+         * when occluded or DPMS-off once 2 frames go unacknowledged by the compositor. */
+        if (want_frame && (!use_frame_cb || !g_host.probation_passed || g_host.unacked_frames < 2)) {
             want_frame = false;
 
             double f0 = jsgl_now_ms();
@@ -1943,6 +1995,7 @@ int main(int argc, char **argv) {
                 bool bat = detect_on_battery();
                 if (bat != g_host.on_battery) {
                     g_host.on_battery = bat;
+                    apply_pcore_uclamp((g_host.vibes_mode || g_host.screensaver) && !bat);
                     int want_fps = g_host.target_fps;
                     if (bat && strncmp(g_host.battery_mode, "20", 2) == 0 && want_fps > 20) want_fps = 20;
                     update_timer_fps(tfd, want_fps);
@@ -2009,10 +2062,12 @@ int main(int argc, char **argv) {
             }
 
             if (g_host.probation_passed) {
-                if (use_frame_cb && !g_host.frame_pending) {
-                    g_host.frame_cb = wl_surface_frame(g_host.surface);
-                    wl_callback_add_listener(g_host.frame_cb, &g_frame_listener, NULL);
-                    g_host.frame_pending = true;
+                if (use_frame_cb) {
+                    if (!g_host.frame_cb) {
+                        g_host.frame_cb = wl_surface_frame(g_host.surface);
+                        wl_callback_add_listener(g_host.frame_cb, &g_frame_listener, NULL);
+                    }
+                    g_host.unacked_frames++;
                 }
                 eglSwapBuffers(g_host.egl_dpy, g_host.egl_surf);
             }
