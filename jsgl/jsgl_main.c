@@ -39,7 +39,9 @@
 extern char **environ;
 
 static volatile sig_atomic_t g_quit = 0;
+static volatile sig_atomic_t g_resumed = 0;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
+static void on_sigcont(int sig) { (void)sig; g_resumed = 1; }
 
 double jsgl_now_ms(void) {
     struct timespec ts;
@@ -1856,6 +1858,7 @@ int main(int argc, char **argv) {
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
+    signal(SIGCONT, on_sigcont);
 
     /* Transient Wayland/EGL environment failures must NOT permanently poison the scene stamp */
     if (!init_wayland_and_egl()) return fallback_or_exit75_ex("wayland/egl init failed", false);
@@ -1918,8 +1921,30 @@ int main(int argc, char **argv) {
     bool want_frame = false;
     double last_worker_ms = 0.0;
     bool worker_idle_trim_pending = false;
+    double last_loop_ms = bench_t0;
 
     while (!g_quit) {
+        double loop_now = jsgl_now_ms();
+        if (g_resumed || (loop_now - last_loop_ms) > 1000.0) {
+            g_resumed = 0;
+            double gap = loop_now - last_loop_ms;
+            if (gap > 200.0) {
+                /* Shift monotonic references past the SIGSTOP pause so games do not
+                 * experience a 30-minute performance.now() jump, Gate B probation does
+                 * not time out if stopped while loading, and post-pause GC/trim is
+                 * deferred instead of stalling the first resume frame. */
+                g_host.t0_ms += gap;
+                bench_t0 += gap;
+                if (last_worker_ms > 0.0) last_worker_ms = loop_now;
+                if (g_host.last_trim_ms > 0.0) g_host.last_trim_ms = loop_now;
+                last_bat_check = loop_now - 9500.0;
+            }
+            if (g_host.probation_passed) {
+                g_host.unacked_frames = 0;
+                want_frame = true;
+            }
+        }
+        last_loop_ms = loop_now;
         while (wl_display_prepare_read(g_host.display) != 0) {
             if (wl_display_dispatch_pending(g_host.display) < 0) { g_quit = 1; break; }
         }

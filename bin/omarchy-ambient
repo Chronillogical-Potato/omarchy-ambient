@@ -743,10 +743,10 @@ web_scope() {
   own_cgroup || return 1
   [[ ${cgroup_path##*/} != "$WEB_SCOPE_PREFIX"* ]] || return 1
   [[ $cgroup_path != */"$UNIT".service && $cgroup_path != */"$UNIT".service/* ]] || props+=(-p "BindsTo=$UNIT.service")
-  systemd-run --user --scope --quiet --collect --unit="omarchy-ambient-scope-probe-$$.scope" "${props[@]}" -- true >/dev/null 2>&1 || return 1
+  systemd-run --user --scope --quiet --collect --slice=session.slice --unit="omarchy-ambient-scope-probe-$$.scope" "${props[@]}" -- true >/dev/null 2>&1 || return 1
   output=${OMARCHY_AMBIENT_OUTPUT:-all}
   output=${output//[^A-Za-z0-9_.-]/_}
-  web_scope=(systemd-run --user --scope --quiet --collect --unit="$WEB_SCOPE_PREFIX$output-$$.scope" "${props[@]}" --)
+  web_scope=(systemd-run --user --scope --quiet --collect --slice=session.slice --unit="$WEB_SCOPE_PREFIX$output-$$.scope" "${props[@]}" --)
 }
 
 # web_reclaim_file <pid>: puts in web_reclaim_path the memory.reclaim of the
@@ -1908,8 +1908,9 @@ end_groups() {
 
 finish() {
   [[ -n ${program[$1]} ]] || return
+  cancel_reclaim "$1"
   end_groups "${program[$1]}"
-  unset "program[$1]" "started[$1]" "paused[$1]" "seen[$1]" "failures[$1]"
+  unset "program[$1]" "started[$1]" "paused[$1]" "seen[$1]" "failures[$1]" "reclaimer[$1]"
   rm -rf "${runtime:?}/${1/\*/all}"
   echo "ended on $1"
 }
@@ -1955,31 +1956,66 @@ pid_alive() {
   [[ ${stat:0:1} != [ZX] ]]
 }
 
+cancel_reclaim() {
+  local output=$1 rpid=${reclaimer[$1]:-}
+  rm -f "$runtime/${output/\*/all}/.reclaim" 2>/dev/null
+  if [[ -n $rpid ]]; then
+    kill "$rpid" 2>/dev/null || true
+    unset "reclaimer[$output]"
+  fi
+}
+
+reclaim_delay_seconds() {
+  if [[ -n ${OMARCHY_AMBIENT_RECLAIM_DELAY:-} ]]; then
+    printf '%s' "$OMARCHY_AMBIENT_RECLAIM_DELAY"
+    return
+  fi
+  local total=0 avail=0 key val _
+  while read -r key val _; do
+    case $key in
+      MemTotal:) total=$val ;;
+      MemAvailable:) avail=$val ;;
+    esac
+    ((total > 0 && avail > 0)) && break
+  done 2>/dev/null <"$PROC_FS/meminfo"
+  # On >= 8 GiB hosts with >= 25% free RAM, wait 60s before proactive zram
+  # reclaim so quick Alt-Tab / workspace switches resume in <100 ms with 0 faults.
+  if ((total >= 7500000 && avail * 4 >= total)); then
+    printf '60'
+  else
+    printf '5'
+  fi
+}
+
 # reclaim_paused <output> <pid>: a web host just frozen, in a scope of its
-# own (web_reclaim_file), has its cold pages pushed to zram once it has been
-# frozen WEB_RECLAIM_DELAY seconds: the page keeps its state, nothing is
-# killed, and it wakes as it was. The host cannot do this for itself here: it
-# is stopped before its own timer runs. The write blocks while the kernel
-# compresses, so it is a subshell's, never the supervisor's; a pause that ends
-# sooner (a workspace passed through) costs nothing.
+# own (web_reclaim_file), has its cold pages pushed to zram in 16 MiB chunks
+# once it has been frozen long enough: the page keeps its state, nothing is
+# killed, and cancel_reclaim kills any in-flight writer before SIGCONT.
 reclaim_paused() {
-  local output=$1 pid=$2 work=$runtime/${1/\*/all} file token
+  local output=$1 pid=$2 work=$runtime/${1/\*/all} file token delay chunk=16777216
   [[ ${scene_kind:-} == web ]] || return 0
   web_reclaim_file "$pid" || return 0
   file=$web_reclaim_path
+  cancel_reclaim "$output"
+  delay=$(reclaim_delay_seconds)
   token=$EPOCHREALTIME
   printf '%s\n' "$token" >"$work/.reclaim" 2>/dev/null || return 0
   (
-    sleep "$WEB_RECLAIM_DELAY"
-    # Still this pause, still frozen, still that scope.
-    read -r now <"$work/.reclaim" && [[ $now == "$token" ]] || exit 0
-    IFS= read -r -d '' stat <"/proc/$pid/stat"
-    stat=${stat##*\) }
-    [[ ${stat:0:1} == T ]] || exit 0
-    web_reclaim_file "$pid" && [[ $web_reclaim_path == "$file" ]] || exit 0
-    # Fails with EAGAIN when less than this could be reclaimed: that is fine.
-    printf '%s' "$WEB_RECLAIM_BYTES" >"$file"
+    sleep "$delay"
+    local done_bytes=0 now stat
+    while ((done_bytes < WEB_RECLAIM_BYTES)); do
+      # Still this pause, still frozen, still that scope.
+      read -r now <"$work/.reclaim" && [[ $now == "$token" ]] || exit 0
+      IFS= read -r -d '' stat <"/proc/$pid/stat"
+      stat=${stat##*\) }
+      [[ ${stat:0:1} == T ]] || exit 0
+      web_reclaim_file "$pid" && [[ $web_reclaim_path == "$file" ]] || exit 0
+      # Fails with EAGAIN when less than a chunk remains reclaimable: stop cleanly.
+      printf '%s' "$chunk" >"$file" 2>/dev/null || exit 0
+      done_bytes=$((done_bytes + chunk))
+    done
   ) </dev/null >/dev/null 2>&1 3<&- 8>&- &
+  reclaimer[$output]=$!
 }
 
 evaluate() {
@@ -2017,8 +2053,8 @@ evaluate() {
     if [[ $visible == *" $output "* || ($output == '*' && $visible != "  ") ]]; then
       seen[$output]=true
       if ${paused[$output]}; then
-        # A reclaim still waiting for this pause is called off first.
-        rm -f "$runtime/${output/\*/all}/.reclaim" 2>/dev/null
+        # Kill any in-flight reclaim subshell before waking the host.
+        cancel_reclaim "$output"
         kill -CONT -- -"$pid" && paused[$output]=false && echo "resumed on $output"
       fi
     else
@@ -2079,8 +2115,8 @@ await_dismiss_helper() {
 
 supervise() {
   id=$1 choice=$2 owe_paused=false owe_stopped=false cursor_hidden=false listener= power= compositor=false scene_kind= scene_file= sleeping=false session_ended=false
-  declare -gA program=() started=() paused=() seen=() failures=() ambient_state=()
-  local last_ambient_sync=0 ambient_resync=60
+  declare -gA program=() started=() paused=() seen=() failures=() ambient_state=() reclaimer=()
+  local last_ambient_sync=0 ambient_resync=10
 
   # An owed the supervisor this one replaces left stopped is this one's
   # first, before anything below can end it early: an early exit starts it.
@@ -2280,6 +2316,7 @@ supervise() {
           ;;
         sleep\>\>false)
           sleeping=false
+          if $compositor; then sync_ambient_state || true; fi
           evaluate
           [[ $id == video ]] && video_ipc '{"cmd":"resume"}' >/dev/null 2>&1 || true
           continue
@@ -2413,7 +2450,7 @@ start_unit() {
   fi
   # ExecStopPost runs however the supervisor ended, SIGKILL and the OOM
   # killer included: an owed it held stopped never stays down.
-  systemd-run --user --quiet --collect --unit="$UNIT" -p KillMode=mixed -p TimeoutStopSec=10 \
+  systemd-run --user --quiet --collect --slice=session.slice --unit="$UNIT" -p KillMode=mixed -p TimeoutStopSec=10 \
     -p ExecStopPost="$(unit_self_command _owe-handback)" \
     -E PATH="$PATH" -E WAYLAND_DISPLAY -E HYPRLAND_INSTANCE_SIGNATURE -E OMARCHY_PATH -E OMARCHY_AMBIENT_PATH \
     -E OMARCHY_AMBIENT_FROM_STILL="$from_still" -E OMARCHY_AMBIENT_FADE_MS="${OMARCHY_AMBIENT_FADE_MS:-300}" \

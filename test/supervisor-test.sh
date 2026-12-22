@@ -515,8 +515,8 @@ exec "$@"'
   env "${web_env[@]}" "$AMBIENT" web mychoice </dev/null
   host_pid=$(cut -d' ' -f1 "$host_calls")
   assert_eq "a background's host is probed for, then run in omarchy-ambient-web-<output>-<pid>.scope" "$(cat "$scope_calls")" \
-    "--user --scope --quiet --collect --unit=omarchy-ambient-scope-probe-$host_pid.scope $scope_props -- true
---user --scope --quiet --collect --unit=omarchy-ambient-web-eDP-1-$host_pid.scope $scope_props -- env LD_PRELOAD=$ROOT/build/omarchy-ambient-layer.so $scratch/stubs/fake-web mychoice"
+    "--user --scope --quiet --collect --slice=session.slice --unit=omarchy-ambient-scope-probe-$host_pid.scope $scope_props -- true
+--user --scope --quiet --collect --slice=session.slice --unit=omarchy-ambient-web-eDP-1-$host_pid.scope $scope_props -- env LD_PRELOAD=$ROOT/build/omarchy-ambient-layer.so $scratch/stubs/fake-web mychoice"
   assert_eq "the host keeps the pid the scope is named for, the layer library and its arguments" "$(ran "$host_calls")" "$(web_host_line " mychoice")"
   reset_calls
   env "${web_env[@]}" OMARCHY_AMBIENT_OUTPUT= "$AMBIENT" web </dev/null
@@ -587,7 +587,7 @@ exec "$@"'
   workspaces '[{"id":1,"hasfullscreen":true}]'
   echo "fullscreen>>1" >&9
   assert "frozen and left frozen" eventually bash -c "[[ \$(grep -cx 'paused on eDP-1' '$scratch/log') == 2 ]]"
-  assert "256 MiB are asked back from its own scope" eventually bash -c "[[ \$(cat '$reclaim') == 268435456 ]]"
+  assert "16 MiB reclaim chunks are asked back from its own scope" eventually bash -c "[[ \$(cat '$reclaim') == 16777216 ]]"
   assert_eq "while it stays frozen" "$(state_of eDP-1)" "T"
   workspaces '[{"id":1,"hasfullscreen":false}]'
   end_scene
