@@ -1710,18 +1710,51 @@ static int run_self_test(void) {
 }
 
 static char *find_ambient_web_dir(const char *argv0) {
-    const char *env = getenv("OMARCHY_AMBIENT_WEB_LIB");
-    if (env && access(env, R_OK) == 0) return strdup(env);
-    struct stat st;
-    if (stat("web/lib/three/three.module.js", &st) == 0) return realpath("web", NULL);
-    const char *home = getenv("HOME");
-    if (home) {
-        char p[PATH_MAX];
-        snprintf(p, sizeof(p), "%s/.local/lib/omarchy-ambient/web", home);
-        if (stat(p, &st) == 0) return realpath(p, NULL);
-    }
     (void)argv0;
-    if (stat("/usr/lib/omarchy-ambient/web", &st) == 0) return realpath("/usr/lib/omarchy-ambient/web", NULL);
+    const char *env = getenv("OMARCHY_AMBIENT_WEB_LIB");
+    if (env && env[0] && access(env, R_OK) == 0) {
+        char *r = realpath(env, NULL);
+        if (r) return r;
+    }
+    struct stat st;
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0 && (size_t)n < sizeof(exe) - 1) {
+        exe[n] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash && slash != exe) {
+            *slash = '\0';
+            static const char *const rels[] = {"", "/../web", "/../lib/omarchy-ambient/web"};
+            for (size_t i = 0; i < sizeof(rels) / sizeof(rels[0]); i++) {
+                char dir[PATH_MAX], probe[PATH_MAX];
+                if (snprintf(dir, sizeof(dir), "%s%s", exe, rels[i]) >= (int)sizeof(dir)) continue;
+                if (snprintf(probe, sizeof(probe), "%s/lib/three/three.module.js", dir) >= (int)sizeof(probe)) continue;
+                if (stat(probe, &st) == 0 && S_ISREG(st.st_mode)) {
+                    char *r = realpath(dir, NULL);
+                    if (r) return r;
+                }
+            }
+        }
+    }
+    static const char *const sys_dirs[] = {"/usr/lib/omarchy-ambient/web", "/usr/local/lib/omarchy-ambient/web"};
+    for (size_t i = 0; i < sizeof(sys_dirs) / sizeof(sys_dirs[0]); i++) {
+        char probe[PATH_MAX];
+        if (snprintf(probe, sizeof(probe), "%s/lib/three/three.module.js", sys_dirs[i]) >= (int)sizeof(probe)) continue;
+        if (stat(probe, &st) == 0 && S_ISREG(st.st_mode)) {
+            char *r = realpath(sys_dirs[i], NULL);
+            if (r) return r;
+        }
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char dir[PATH_MAX], probe[PATH_MAX];
+        if (snprintf(dir, sizeof(dir), "%s/.local/lib/omarchy-ambient/web", home) < (int)sizeof(dir) &&
+            snprintf(probe, sizeof(probe), "%s/lib/three/three.module.js", dir) < (int)sizeof(probe) &&
+            stat(probe, &st) == 0 && S_ISREG(st.st_mode)) {
+            char *r = realpath(dir, NULL);
+            if (r) return r;
+        }
+    }
     return NULL;
 }
 

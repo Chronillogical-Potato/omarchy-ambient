@@ -650,16 +650,20 @@ static char *format_user_stylesheet(gboolean preview, int skew) {
 
 /* Locate web/ directory containing runtime.js, svg-stage.html, and lib/three/. */
 static char *resolve_web_assets_dir(const char *argv0) {
+    (void)argv0;
     const char *override = env_nonempty("OMARCHY_AMBIENT_WEB_ASSETS_DIR");
     if (override) {
         char *real = realpath(override, NULL);
-        if (real)
-            return real;
+        if (real) {
+            char *out = g_strdup(real);
+            free(real);
+            return out;
+        }
     }
 
     char exe_buf[PATH_MAX];
     ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
-    if (n > 0) {
+    if (n > 0 && (size_t)n < sizeof(exe_buf) - 1) {
         exe_buf[n] = '\0';
         char *exe_dir = g_path_get_dirname(exe_buf);
         const char *rel_candidates[] = {
@@ -673,11 +677,14 @@ static char *resolve_web_assets_dir(const char *argv0) {
             char *check_js = g_build_filename(cand, "runtime.js", NULL);
             if (g_file_test(check_js, G_FILE_TEST_IS_REGULAR)) {
                 char *real = realpath(cand, NULL);
-                g_free(check_js);
-                g_free(cand);
-                g_free(exe_dir);
-                if (real)
-                    return real;
+                if (real) {
+                    char *out = g_strdup(real);
+                    free(real);
+                    g_free(check_js);
+                    g_free(cand);
+                    g_free(exe_dir);
+                    return out;
+                }
             }
             g_free(check_js);
             g_free(cand);
@@ -685,26 +692,9 @@ static char *resolve_web_assets_dir(const char *argv0) {
         g_free(exe_dir);
     }
 
-    if (argv0 && *argv0) {
-        char *arg_dir = g_path_get_dirname(argv0);
-        char *cand = g_build_filename(arg_dir, "../web", NULL);
-        char *real = realpath(cand, NULL);
-        g_free(cand);
-        g_free(arg_dir);
-        if (real) {
-            char *check_js = g_build_filename(real, "runtime.js", NULL);
-            gboolean ok = g_file_test(check_js, G_FILE_TEST_IS_REGULAR);
-            g_free(check_js);
-            if (ok)
-                return real;
-            free(real);
-        }
-    }
-
     const char *fallbacks[] = {
-        "web",
-        "/usr/local/lib/omarchy-ambient/web",
         "/usr/lib/omarchy-ambient/web",
+        "/usr/local/lib/omarchy-ambient/web",
         NULL
     };
     for (int i = 0; fallbacks[i]; i++) {
@@ -713,12 +703,15 @@ static char *resolve_web_assets_dir(const char *argv0) {
             char *check_js = g_build_filename(real, "runtime.js", NULL);
             gboolean ok = g_file_test(check_js, G_FILE_TEST_IS_REGULAR);
             g_free(check_js);
-            if (ok)
-                return real;
+            if (ok) {
+                char *out = g_strdup(real);
+                free(real);
+                return out;
+            }
             free(real);
         }
     }
-    return g_strdup(".");
+    return g_strdup("/usr/lib/omarchy-ambient/web");
 }
 
 static gboolean path_is_within_root(const char *target_real, const char *root_real) {

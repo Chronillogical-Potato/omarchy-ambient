@@ -2,7 +2,7 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 # The selector plugin loads from a directory named after it: the shell caches
 # QML by path, so a new release must not reuse the old one.
-VERSION ?= 0.9.4
+VERSION ?= 0.9.5
 
 BUILD := build
 VENDOR := vendor/gtk4-layer-shell
@@ -131,9 +131,15 @@ PLUGIN_DIR = $(DESTDIR)$(PREFIX)/share/omarchy-ambient/plugin
 # installs without Qt's shader tools; with them, it is rebuilt when it changes.
 # Every GLSL variant from ES 100 (Intel crocus) up, plus HLSL and MSL.
 SHADER_DIR := $(SELECTOR)/live-preview/shaders
-MORPH_QSB := $(SHADER_DIR)/morphcard.frag.qsb
+MORPH_QSB_PREBUILT := $(SHADER_DIR)/morphcard.frag.qsb
+MORPH_QSB_BUILT := $(BUILD)/morphcard.frag.qsb
 QSB_TARGETS := --glsl "100 es,120,150,300 es" --hlsl 50 --msl 12
 HAVE_QSB := $(shell [ -x $(QT_LIBEXEC)/bin/qsb ] && echo yes)
+ifeq ($(HAVE_QSB),yes)
+MORPH_QSB := $(MORPH_QSB_BUILT)
+else
+MORPH_QSB := $(MORPH_QSB_PREBUILT)
+endif
 
 all: $(LAYER) $(DISMISS) $(SVG) $(GL) $(SELECTOR_BIN) web jsgl video vdirect wpe native shaders
 
@@ -253,16 +259,16 @@ $(NATIVE): $(NATIVE_SRC)/cellpreview.cpp $(NATIVE_SRC)/cells.vert $(NATIVE_SRC)/
 	cd $(BUILD)/native-src && for stage in vert frag; do $(QT_LIBEXEC)/bin/qsb --glsl "100 es,120,150" -o cells.$$stage.qsb cells.$$stage || exit 1; done
 	cd $(BUILD)/native-src && $(QT_LIBEXEC)/rcc -name ambientcells cells.qrc -o qrc_cells.cpp
 	$(QT_LIBEXEC)/moc $(shell pkg-config --cflags $(QT_MODULES) 2>/dev/null) $(BUILD)/native-src/cellpreview.cpp -o $(BUILD)/native-src/cellpreview.moc
-	$(CXX) $(CXXFLAGS) -O2 -std=c++17 -fPIC -shared -I$(BUILD)/native-src $(BUILD)/native-src/cellpreview.cpp $(BUILD)/native-src/qrc_cells.cpp -o $@ $(LDFLAGS) $(shell pkg-config --cflags --libs $(QT_MODULES) 2>/dev/null)
+	$(CXX) $(CXXFLAGS) -std=c++17 -fPIC -shared -I$(BUILD)/native-src $(BUILD)/native-src/cellpreview.cpp $(BUILD)/native-src/qrc_cells.cpp -o $@ $(LDFLAGS) $(shell pkg-config --cflags --libs $(QT_MODULES) 2>/dev/null)
 
 ifeq ($(HAVE_QSB),yes)
-shaders: $(MORPH_QSB)
+shaders: $(MORPH_QSB_BUILT)
 
-$(MORPH_QSB): $(SHADER_DIR)/morphcard.frag
+$(MORPH_QSB_BUILT): $(SHADER_DIR)/morphcard.frag | $(BUILD)
 	$(QT_LIBEXEC)/bin/qsb $(QSB_TARGETS) -o $@ $<
 else
 shaders:
-	@echo "No Qt shader tools: installing the prebuilt $(MORPH_QSB)" >&2
+	@echo "No Qt shader tools: installing the prebuilt $(MORPH_QSB_PREBUILT)" >&2
 endif
 
 install: install-core install-selector
@@ -291,8 +297,18 @@ install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) web jsgl video vdirect wpe
 	if [ -f $(GST_SHIM) ]; then \
 		install -Dm755 $(GST_SHIM) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/gst/libgstambientautoaudio.so; \
 	fi
-	mkdir -p $(DESTDIR)$(PREFIX)/share/omarchy-ambient
-	cp -r sources $(DESTDIR)$(PREFIX)/share/omarchy-ambient/
+	install -dm755 $(DESTDIR)$(PREFIX)/share/omarchy-ambient/sources
+	@for d in sources/*/; do \
+		[ -d "$$d" ] || continue; \
+		name=$$(basename "$$d"); \
+		install -dm755 "$(DESTDIR)$(PREFIX)/share/omarchy-ambient/sources/$$name" || exit 1; \
+		for f in run pick prepare effects; do \
+			if [ -f "$$d$$f" ]; then install -Dm755 "$$d$$f" "$(DESTDIR)$(PREFIX)/share/omarchy-ambient/sources/$$name/$$f" || exit 1; fi; \
+		done; \
+		for f in source.conf index.html scene.js scene.svg poster.jpg; do \
+			if [ -f "$$d$$f" ]; then install -Dm644 "$$d$$f" "$(DESTDIR)$(PREFIX)/share/omarchy-ambient/sources/$$name/$$f" || exit 1; fi; \
+		done; \
+	done
 	# The native HTML scene host, the runtime it puts in front of scenes,
 	# and the Three.js they import (remove legacy Python host files if present).
 	rm -rf $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/host.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/scene_host.py $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/web/__pycache__
@@ -314,8 +330,9 @@ install-selector: $(SELECTOR_BIN) native shaders | $(BUILD)
 	install -Dm644 $(SELECTOR)/catalog.json $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/catalog.json
 	# The renderer runs the previews under this name.
 	ln -sfn $(PREFIX)/bin/omarchy-ttfx-layer $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/selector/ttfx-ambient-preview
-	mkdir -p $(DESTDIR)$(PREFIX)/share/omarchy-ambient/posters
+	install -dm755 $(DESTDIR)$(PREFIX)/share/omarchy-ambient/posters
 	install -m644 $(SELECTOR)/posters/* $(DESTDIR)$(PREFIX)/share/omarchy-ambient/posters/
+	install -Dm644 $(SELECTOR)/ambient-background-selector.lua $(DESTDIR)$(PREFIX)/share/omarchy-ambient/hypr/ambient-background-selector.lua
 	printf '%s\n' '#!/bin/bash' \
 		'# The background selector of omarchy-ambient, with the files this package installed.' \
 		'export OMARCHY_AMBIENT_BIN=$(PREFIX)/bin/omarchy-ambient' \
@@ -331,21 +348,22 @@ install-selector: $(SELECTOR_BIN) native shaders | $(BUILD)
 		'exec $(PREFIX)/lib/omarchy-ambient/selector/omarchy-ambient-selector "$$@"' >$(BUILD)/omarchy-ambient-select
 	install -Dm755 $(BUILD)/omarchy-ambient-select $(DESTDIR)$(PREFIX)/bin/omarchy-ambient-select
 	ln -sfn omarchy-ambient-select $(DESTDIR)$(PREFIX)/bin/omarchy-ambient-background-select
-	rm -rf $(PLUGIN_DIR) && mkdir -p $(PLUGIN_DIR)/v$(VERSION)/bin
+	rm -rf $(PLUGIN_DIR) && install -dm755 $(PLUGIN_DIR)/v$(VERSION)/bin
 	# Every QML file and script: Service, BackgroundSwitcher, MorphCard,
 	# SelectorModel and PreviewGrid.
 	install -m644 $(SELECTOR)/live-preview/*.qml $(SELECTOR)/live-preview/*.js $(PLUGIN_DIR)/v$(VERSION)/
 	install -Dm644 $(MORPH_QSB) $(PLUGIN_DIR)/v$(VERSION)/shaders/morphcard.frag.qsb
 	install -m755 $(SELECTOR)/live-preview/bin/list.sh $(PLUGIN_DIR)/v$(VERSION)/bin/list.sh
-	printf '%s\n' '#!/bin/bash' 'exec $(PREFIX)/bin/omarchy-ambient-select "$$@"' >$(PLUGIN_DIR)/v$(VERSION)/bin/select
-	chmod 755 $(PLUGIN_DIR)/v$(VERSION)/bin/select
+	printf '%s\n' '#!/bin/bash' 'exec $(PREFIX)/bin/omarchy-ambient-select "$$@"' >$(BUILD)/plugin-select
+	install -Dm755 $(BUILD)/plugin-select $(PLUGIN_DIR)/v$(VERSION)/bin/select
 	ln -sfn $(PREFIX)/lib/omarchy-ambient/selector/ttfx-ambient-preview $(PLUGIN_DIR)/v$(VERSION)/bin/preview-daemon
 	if [ -f $(NATIVE) ]; then \
 		install -Dm755 $(NATIVE) $(PLUGIN_DIR)/v$(VERSION)/native/AmbientCells/libambientcells.so; \
 		install -m644 $(NATIVE_SRC)/qmldir $(PLUGIN_DIR)/v$(VERSION)/native/AmbientCells/qmldir; \
 	fi
 	jq --arg v $(VERSION) '.version = $$v | .entryPoints.service = "v\($$v)/Service.qml"' \
-		$(SELECTOR)/live-preview/manifest.json >$(PLUGIN_DIR)/manifest.json
+		$(SELECTOR)/live-preview/manifest.json >$(BUILD)/plugin-manifest.json
+	install -Dm644 $(BUILD)/plugin-manifest.json $(PLUGIN_DIR)/manifest.json
 
 uninstall:
 	rm -rf $(DESTDIR)$(PREFIX)/bin/omarchy-ambient $(DESTDIR)$(PREFIX)/bin/omarchy-ambient-select $(DESTDIR)$(PREFIX)/bin/omarchy-ambient-background-select $(DESTDIR)$(PREFIX)/lib/omarchy-ambient $(DESTDIR)$(PREFIX)/share/omarchy-ambient

@@ -4390,7 +4390,7 @@ static char *resolve_web_assets_dir(void) {
         }
         g_free(dir);
     }
-    static const char *const fallbacks[] = {"web", "/usr/local/lib/omarchy-ambient/web", "/usr/lib/omarchy-ambient/web"};
+    static const char *const fallbacks[] = {"/usr/lib/omarchy-ambient/web", "/usr/local/lib/omarchy-ambient/web"};
     for (size_t i = 0; i < G_N_ELEMENTS(fallbacks); i++) {
         char *js = g_build_filename(fallbacks[i], "runtime.js", NULL);
         gboolean ok = is_regular_file(js);
@@ -4398,7 +4398,7 @@ static char *resolve_web_assets_dir(void) {
         if (ok)
             return resolve_path(fallbacks[i]);
     }
-    return resolve_path(".");
+    return g_strdup("/usr/lib/omarchy-ambient/web");
 }
 
 static void init_paths(void) {

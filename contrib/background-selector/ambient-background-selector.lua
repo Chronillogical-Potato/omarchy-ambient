@@ -1,6 +1,6 @@
 -- Open the Ambient Background and Theme selectors (direct Quickshell IPC with CLI fallback).
-local bg_cmd = 'omarchy-shell -q avillagran.ambient-selector toggleBackgrounds || "$HOME/.local/bin/omarchy-ambient-select" backgrounds || omarchy-ambient-select backgrounds'
-local theme_cmd = 'omarchy-shell -q avillagran.ambient-selector toggleThemes || "$HOME/.local/bin/omarchy-ambient-select" themes || omarchy-ambient-select themes'
+local bg_cmd = 'omarchy-shell avillagran.ambient-selector toggleBackgrounds >/dev/null 2>&1 || "$HOME/.local/bin/omarchy-ambient-select" backgrounds || omarchy-ambient-select backgrounds'
+local theme_cmd = 'omarchy-shell avillagran.ambient-selector toggleThemes >/dev/null 2>&1 || "$HOME/.local/bin/omarchy-ambient-select" themes || omarchy-ambient-select themes'
 
 hl.unbind("SUPER + CTRL + SPACE")
 o.bind("SUPER + CTRL + SPACE", "Background selector", bg_cmd)

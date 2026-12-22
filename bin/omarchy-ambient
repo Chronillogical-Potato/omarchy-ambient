@@ -604,7 +604,8 @@ jsgl_gate_stamp() {
   hstat=$(stat -c '%Y:%s' "$html_file" 2>/dev/null || echo "0:0")
   key_raw="$bstat|$hstat|$sdir|$page|$out"
   key=$(printf '%s' "$key_raw" | cksum | awk '{print $1"-"$2}')
-  stamp_dir="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/omarchy-ambient/jsgl-gate"
+  [[ -n ${XDG_CACHE_HOME:-} || -n ${HOME:-} ]] || return 1
+  stamp_dir="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient/jsgl-gate"
   mkdir -p "$stamp_dir" 2>/dev/null || true
   printf '%s/%s.stamp\n' "$stamp_dir" "$key"
 }
@@ -629,9 +630,9 @@ web_jsgl_active() {
   fi
   bin=$(jsgl_bin) || return 1
   "$bin" --check >/dev/null 2>&1 || return 1
-  local stamp prev=""
-  stamp=$(jsgl_gate_stamp "$bin" "$@")
-  if [[ -r $stamp ]]; then
+  local stamp="" prev=""
+  stamp=$(jsgl_gate_stamp "$bin" "$@") || stamp=""
+  if [[ -n $stamp && -r $stamp ]]; then
     IFS= read -r prev <"$stamp" || true
   fi
   if ! $forced && [[ $prev == fallback ]]; then
@@ -666,9 +667,12 @@ web_jsgl() {
   "$bin" --check >/dev/null 2>&1 || return 1
 
   # Gate A cache + crash-loop breaker keyed on (binary stat, html stat, source_dir, page, output)
-  local stamp prev=""
-  stamp=$(jsgl_gate_stamp "$bin" "$@")
-  if [[ -r $stamp ]]; then
+  local stamp="" prev=""
+  if ! stamp=$(jsgl_gate_stamp "$bin" "$@"); then
+    $forced || return 1
+    stamp=""
+  fi
+  if [[ -n $stamp && -r $stamp ]]; then
     IFS= read -r prev <"$stamp" || true
   fi
   if ! $forced && [[ $prev == fallback || $prev == trying ]]; then
@@ -676,11 +680,11 @@ web_jsgl() {
   fi
   if ! $forced && [[ $prev != ok ]]; then
     if ! "$bin" --probe ${choice:+"$choice"} >/dev/null 2>&1; then
-      printf 'fallback\n' >"$stamp" 2>/dev/null || true
+      [[ -n $stamp ]] && printf 'fallback\n' >"$stamp" 2>/dev/null || true
       return 1
     fi
   fi
-  printf 'trying\n' >"$stamp" 2>/dev/null || true
+  [[ -n $stamp ]] && printf 'trying\n' >"$stamp" 2>/dev/null || true
   echo "$bin"
 }
 
@@ -786,7 +790,8 @@ video_bin() {
   fi
   local candidate
   for candidate in "$video_host" "$root/lib/omarchy-ambient/video/omarchy-ambient-video" "$root/build/omarchy-ambient-video" "$HOME/.local/lib/omarchy-ambient/video/omarchy-ambient-video" /usr/lib/omarchy-ambient/video/omarchy-ambient-video; do
-    [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
+    # One that lacks a shared library (e.g. libmpv/libav/libepoxy) dies in the loader.
+    [[ -n $candidate && -x $candidate ]] && "$candidate" --help >/dev/null 2>&1 && echo "$candidate" && return 0
   done
   return 1
 }
@@ -2071,8 +2076,10 @@ evaluate() {
 }
 
 cursor() {
-  hyprctl eval "hl.config({ cursor = { invisible = $1 } })" &>/dev/null ||
-    hyprctl keyword cursor:invisible "$1" &>/dev/null
+  local v=false
+  [[ ${1:-} == true ]] && v=true
+  hyprctl eval "hl.config({ cursor = { invisible = $v } })" &>/dev/null ||
+    hyprctl keyword cursor:invisible "$v" &>/dev/null
 }
 
 cleanup() {
@@ -3063,7 +3070,7 @@ owe_after_unit_stop() {
 BG_LINK_SIG=$RUN_DIR/bg-link-sig
 
 on_background_change() {
-  local cur=$STATE_DIR/current/background lock=${XDG_RUNTIME_DIR:-/tmp}/omarchy-theme-set.lock
+  local cur=$STATE_DIR/current/background lock=${XDG_RUNTIME_DIR:-/run/user/$UID}/omarchy-theme-set.lock
   local target sig last_sig= handled_sig= rounds=0
   [[ -f $OWE_TAKEOVER_MARKER ]] || return 0
   [[ -f $BG_LINK_SIG ]] && read -r last_sig 2>/dev/null <"$BG_LINK_SIG"
@@ -3072,8 +3079,7 @@ on_background_change() {
     # background swap) to finish before reading the symlink, then release the
     # shared lock before invoking handle_background_link (which may call
     # omarchy-theme-bg-set).
-    if [[ -e $lock ]]; then
-      exec 7<"$lock"
+    if [[ -f $lock && ! -L $lock ]] && { exec 7<"$lock"; } 2>/dev/null; then
       flock -s -w 5 7 2>/dev/null || true
     fi
     if [[ ! -e $cur ]]; then
@@ -3410,7 +3416,7 @@ menu_rows() {
     supports "$id" "$dir" background && scenes=yes
   done < <(source_ids)
   if menu_has "$style.theme"; then
-    jq -cn --arg id "$style.theme" --arg act "omarchy-shell -q avillagran.ambient-selector toggleThemes || $select themes" \
+    jq -cn --arg id "$style.theme" --arg act "$select themes" \
       '{($id): {icon: "󰸌", label: "Theme", aliases: ["theme", "themes"], action: $act}}' |
       sed 's/^{\(.*\)}$/  \1,/'
   fi
@@ -3574,6 +3580,9 @@ omarchy_install() {
 
   owe_takeover
   [[ -f $OWE_TAKEOVER_MARKER ]] && echo "owe: replaced by omarchy-ambient; remove brings it back"
+  if [[ -f $selector_dir/manifest.json ]]; then
+    ( selector_enable ) || true
+  fi
   return 0
 }
 
@@ -3641,7 +3650,7 @@ exec_web_host() {
   local web_run=() web_preload=${LD_PRELOAD:-} jsgl_exec wpe_exec host_exec gate_stamp=""
   if jsgl_exec=$(web_jsgl "$@"); then
     web_run=("$jsgl_exec")
-    gate_stamp=$(jsgl_gate_stamp "$jsgl_exec" "$@")
+    gate_stamp=$(jsgl_gate_stamp "$jsgl_exec" "$@") || gate_stamp=""
     if host_exec=$(web_bin) && [[ -r $layer_lib ]]; then
       export OMARCHY_AMBIENT_JSGL_FALLBACK="$host_exec"
       export OMARCHY_AMBIENT_JSGL_FALLBACK_PRELOAD="$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}"
@@ -3706,16 +3715,21 @@ plugin() {
 
 selector_enable() {
   local _
+  export OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy}
   [[ -f $selector_dir/manifest.json ]] || fail "The selector is not installed with this omarchy-ambient"
   if [[ -e $SELECTOR_LINK && ! -L $SELECTOR_LINK ]]; then
     # A copy installed by hand, by install.sh say, stays in charge.
-    :
+    if [[ $root == /usr && -e ${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-ambient/selector/copied-ambient ]]; then
+      echo "omarchy-ambient: a user install from install.sh at $SELECTOR_LINK shadows the system package; run install.sh --uninstall to switch cleanly" >&2
+    fi
   elif [[ $(readlink "$SELECTOR_LINK") != "$selector_dir" ]]; then
     mkdir -p "${SELECTOR_LINK%/*}"
     ln -sfn "$selector_dir" "$SELECTOR_LINK"
   fi
   # Without a running shell the selector enables itself the first time it opens.
+  # Probe without -q first: `omarchy-shell -q` exits 0 even when the shell is down.
   plugins || return 0
+  omarchy-shell shell ping >/dev/null 2>&1 || return 0
   omarchy-shell -q shell rescanPlugins >/dev/null 2>&1 || return 0
   # The shell knows the plugin once the rescan finishes, which takes a moment.
   for _ in {1..20}; do

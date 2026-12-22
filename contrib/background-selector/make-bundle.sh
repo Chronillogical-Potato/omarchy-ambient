@@ -92,7 +92,9 @@ cp "$here/ambient-background-selector.lua" "$b/hypr/"
 mkdir -p "$b/plugin/v$version/bin"
 # Service, BackgroundSwitcher, MorphCard, SelectorModel, PreviewGrid and the card shader.
 cp "$here"/live-preview/*.qml "$here"/live-preview/*.js "$here/live-preview/manifest.json" "$b/plugin/v$version/"
-install -Dm644 "$here/live-preview/shaders/morphcard.frag.qsb" "$b/plugin/v$version/shaders/morphcard.frag.qsb"
+morph_qsb=$here/live-preview/shaders/morphcard.frag.qsb
+[[ -f $root/build/morphcard.frag.qsb ]] && morph_qsb=$root/build/morphcard.frag.qsb
+install -Dm644 "$morph_qsb" "$b/plugin/v$version/shaders/morphcard.frag.qsb"
 cp "$here/live-preview/bin/list.sh" "$b/plugin/v$version/bin/"
 printf '%s\n' '#!/bin/bash' 'exec "$HOME/.local/bin/omarchy-ambient-select" "$@"' >"$b/plugin/v$version/bin/select"
 printf '%s\n' '#!/bin/bash' 'exec "${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-ambient/selector/ttfx-ambient-preview" "$@"' >"$b/plugin/v$version/bin/preview-daemon"

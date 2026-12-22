@@ -3,11 +3,14 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
-mkdir -p "$tmpdir/bin"
+mkdir -p "$tmpdir/bin" "$tmpdir/stubbin"
 export OMARCHY_AMBIENT_DATA="$tmpdir/data"
 export OMARCHY_AMBIENT_SETTING_BINARY="$tmpdir/bin/renderer"
-# Only the stub counts: a real renderer in ~/.local/bin must not be found.
-export PATH=/usr/bin:/bin
+# Shadow any real /usr/bin/omarchy-ttfx-layer (e.g. inside a makepkg chroot)
+# with an incapable stub so PATH fallback cannot pass the capability probe.
+printf '#!/bin/bash\necho "omarchy-ttfx-layer 1"\n' >"$tmpdir/stubbin/omarchy-ttfx-layer"
+chmod +x "$tmpdir/stubbin/omarchy-ttfx-layer"
+export PATH="$tmpdir/stubbin:/usr/bin:/bin"
 # Old renderer accepts unknown flags and returns its unchanged probe marker.
 printf '#!/bin/bash\n[[ $* == *--probe* ]] || { echo unexpected-startup >&2; exit 99; }\necho "omarchy-ttfx-layer 1"\n' >"$OMARCHY_AMBIENT_SETTING_BINARY"
 chmod +x "$OMARCHY_AMBIENT_SETTING_BINARY"

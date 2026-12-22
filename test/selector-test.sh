@@ -48,11 +48,17 @@ assert "a copy installed by hand stays" test ! -L "$link"
 assert "disable leaves a copy installed by hand" test -f "$link/manifest.json"
 rm -rf "$link"
 
-# Without a shell to ask, enable still links the plugin and succeeds.
+# Without a shell to ask, enable still links the plugin and succeeds — even
+# when omarchy-shell -q exits 0 (matching the real /usr/bin/omarchy-shell -q).
 rm -f "$scratch/stubs/omarchy-plugin-enable"
-stub omarchy-shell 'exit 1'
+stub omarchy-shell '[[ ${1:-} == -q ]] && exit 0; exit 1'
 assert "enable works without a running shell" "$ambient" selector enable
 assert "and leaves the link in place" test -L "$link"
+
+# Even when plugin enable fails, omarchy-ambient install must not exit 1.
+stub omarchy-plugin-enable 'exit 1'
+stub omarchy-shell '[[ ${1:-} == -q ]] && exit 0; exit 1'
+assert "selector enable returns 0 when shell ping fails" "$ambient" selector enable
 
 mkdir -p "$XDG_CONFIG_HOME/omarchy/ambient"
 printf 'source=screensaver\nchoice=fx:matrix\n' >"$XDG_CONFIG_HOME/omarchy/ambient/screensaver.conf"

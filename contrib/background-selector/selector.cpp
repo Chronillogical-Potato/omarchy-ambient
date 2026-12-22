@@ -1171,10 +1171,6 @@ void run_cmd(
     spawn_and_wait(args, true, false, false, extra_env);
 }
 
-bool succeeds_cmd(const std::vector<std::string>& args) {
-    return spawn_and_wait(args, false, false, true) == 0;
-}
-
 std::string capture_cmd(const std::vector<std::string>& args) {
     if (args.empty()) return "";
     int pipefd[2];
@@ -3879,14 +3875,18 @@ bool energy_saver_enabled(const SelectorEnv& env) {
 }
 
 void open_carousel(const SelectorEnv& env, const std::string& method = "toggle", const std::string& arg = "") {
-    std::vector<std::string> cmd = {"omarchy-shell", "-q", PLUGIN_ID, method};
+    // Probe without `-q` (and capture stdout so version isn't printed):
+    // `omarchy-shell -q` exits 0 even on "Target not found.", which would
+    // make auto-enable unreachable on fresh package installs.
+    bool loaded = !trim(capture_cmd({"omarchy-shell", PLUGIN_ID, "version"})).empty();
+    if (!loaded) {
+        run_cmd({env.ambient, "selector", "enable"});
+    }
+    std::vector<std::string> cmd = {"omarchy-shell", PLUGIN_ID, method};
     if (!arg.empty() || method == "openBackgrounds" || method == "openScreensaver") {
         cmd.push_back(arg);
     }
-    if (!succeeds_cmd(cmd)) {
-        run_cmd({env.ambient, "selector", "enable"});
-        run_cmd(cmd);
-    }
+    run_cmd(cmd);
 }
 
 std::string active_category(SelectorEnv& env) {

@@ -13,8 +13,9 @@ if [[ $choice == --list ]]; then
   choice=
 fi
 
-vibes_home=${HOME:-/tmp}/Games/vibes
-arcade_home=${XDG_DATA_HOME:-${HOME:-/tmp}/.local/share}/omarchy-arcade-screensavers/games
+vibes_home=${HOME:+$HOME/Games/vibes}
+arcade_home=${XDG_DATA_HOME:-${HOME:+$HOME/.local/share}}
+[[ -n $arcade_home ]] && arcade_home=$arcade_home/omarchy-arcade-screensavers/games
 shipped_vibes=${OMARCHY_PATH:-/usr/share/omarchy}/default/games/vibes
 
 declare -A seen_slug=()
@@ -82,8 +83,8 @@ if [[ -n ${OMARCHY_AMBIENT_VIBES_DIRS:-} ]]; then
   done
 else
   # Prefer installed arcade / user Game Vibes games over shipped defaults.
-  scan_root "$arcade_home"
-  scan_root "$vibes_home"
+  [[ -n $arcade_home ]] && scan_root "$arcade_home"
+  [[ -n $vibes_home ]] && scan_root "$vibes_home"
   scan_root "$shipped_vibes"
 fi
 
@@ -95,7 +96,7 @@ if $list_only; then
 fi
 
 ((${#all_slugs[@]} > 0)) || {
-  echo "vibes: no games found in $vibes_home or $shipped_vibes" >&2
+  echo "vibes: no games found in ${vibes_home:-$shipped_vibes} or $shipped_vibes" >&2
   exit 1
 }
 
@@ -108,9 +109,12 @@ if [[ -n $choice && $choice != random ]]; then
     fi
   done
   # Also allow selecting a multi-game pack root explicitly (e.g. arcade-screensavers).
-  if ((picked < 0)) && [[ -f $vibes_home/$choice/index.html ]]; then
+  if ((picked < 0)) && [[ -n $vibes_home && $choice =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && -f $vibes_home/$choice/index.html ]]; then
+    before_n=${#all_slugs[@]}
     register_game "$vibes_home/$choice" "$choice"
-    picked=$((${#all_slugs[@]} - 1))
+    if ((${#all_slugs[@]} > before_n)); then
+      picked=$((${#all_slugs[@]} - 1))
+    fi
   fi
   if ((picked < 0)); then
     echo "vibes: unknown game '$choice'" >&2
