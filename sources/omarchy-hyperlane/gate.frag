@@ -19,9 +19,9 @@ void MAIN()
     float hot = ahead - shot;
     float gateHit = exp(-hot * hot * 0.00005) * smoothstep(0.0, 260.0, shot);
     float gateBeat = exp(-hot * hot * 0.000012) * smoothstep(0.0, 140.0, ahead);
-    col += hue * gateHit * 0.95 + hue * (flash * 0.2 + kick * (0.25 + bevel * 0.9) * gateBeat);
+    col += hue * gateHit * 0.55 + hue * (flash * 0.15 + kick * (0.15 + bevel * 0.50) * gateBeat);
     // Going by the lens it fills the picture for a moment: not a flash of light.
-    col *= mix(0.45, 1.0, smoothstep(10.0, 220.0, ahead));
+    col *= mix(0.65, 1.0, smoothstep(10.0, 220.0, ahead));
     vec3 paper = hue * (0.6 + 0.45 * facing) + vec3(run * front * 0.25);
     col = mix(col, paper, light);
     // Drawn in out of the glare rather than popping into view.

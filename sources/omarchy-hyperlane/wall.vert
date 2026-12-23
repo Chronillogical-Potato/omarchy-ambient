@@ -76,8 +76,9 @@ void MAIN()
     float loud = heard(abs(lane - 10.0) / 10.0) * (0.75 + 0.25 * sin(id * 0.9 - time * 5.0));
     tall += loud * (8.0 + 24.0 * r) * mix(1.0, 0.6, lit);
     float ringWave = 0.45 + 0.55 * exp(-(ahead - shot * 0.65) * (ahead - shot * 0.65) * 0.00001225);
-    edge = lit * (0.85 + wave * 0.45) + hot * 0.95 + step(0.985, r) * 0.9 * (0.5 + 0.5 * sin(time * 6.0 + key)) + flash * 0.08
-         + loud * loud * (0.35 + 0.5 * r) * (1.0 - lit) + lit * kick * 0.45 * ringWave;
+    edge = lit * (0.85 + wave * 0.45) + hot * 0.55 + step(0.985, r) * 0.9 * (0.5 + 0.5 * sin(time * 6.0 + key)) + flash * 0.08
+         + loud * loud * (0.35 + 0.5 * r) * (1.0 - lit) + lit * kick * 0.25 * ringWave;
+    edge = min(edge, 1.6);
 
     const float HALF = 105.0;
     vec3 v = vec3((lane - 10.0) * 10.0 + VERTEX.x * 0.092, -HALF + (VERTEX.y * 0.01 + 0.5) * tall, VERTEX.z * 0.01 * pitch * 0.92);

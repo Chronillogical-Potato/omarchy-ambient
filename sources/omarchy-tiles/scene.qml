@@ -14,7 +14,11 @@ Item {
     // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
     // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
     readonly property real loop: 2000 * Math.PI
+    // An upright screen steps back until the desktop fits across it.
+    readonly property real back: Math.max(1, Math.min(2.6, 1.45 * height / Math.max(1, width)))
     property real pulse: 0
+    // What sets it off; the pulse follows over a few frames, so nothing jumps.
+    property real struck: 0
     property real spin: 0
     property real sinceMove: 0
     property int moves: 0
@@ -54,7 +58,7 @@ Item {
         keys = list;
         caption = text;
         keysAge = 0;
-        pulse = 1;
+        struck = 1;
         sinceMove = 0;
     }
 
@@ -155,7 +159,8 @@ Item {
             }
             scene.keysAge += dt;
             scene.sinceMove += dt;
-            scene.pulse *= Math.exp(-dt * 1.8);
+            scene.struck *= Math.exp(-dt * 1.8);
+            scene.pulse += (scene.struck - scene.pulse) * (1 - Math.exp(-dt * (scene.struck > scene.pulse ? 14 : 60)));
             if (scene.sinceMove > 2.7) scene.play();
             for (let p = 0; p < 6; ++p) panes.objectAt(p)?.step(dt);
             // Focus follows the pointer, as it does on the desktop.
@@ -196,7 +201,7 @@ Item {
             eulerRotation.y: Math.sin(scene.time * 0.21) * 15 + pilot.steerX * -13 + pilot.orbitX
             eulerRotation.x: Math.sin(scene.time * 0.16 + 1) * 4 - 2 + pilot.steerY * 9 + pilot.orbitY
             PerspectiveCamera {
-                z: 388 - pilot.boost * 110 + Math.sin(scene.time * 0.29) * 14
+                z: (388 - pilot.boost * 110 + Math.sin(scene.time * 0.29) * 14) * scene.back
                 eulerRotation.z: Math.sin(scene.time * 0.23) * 2 + pilot.steerX * -1.5
                 fieldOfView: 46
                 clipNear: 5
@@ -210,7 +215,7 @@ Item {
         Node {
             z: -255
             y: 22
-            eulerRotation.y: scene.time * (279 * 360 / scene.loop) + scene.pulse * 20
+            eulerRotation.y: Math.sin(scene.time * 0.30) * 32 + scene.pulse * 8
             eulerRotation.x: Math.sin(scene.time * 0.4) * 14
             scale: Qt.vector3d(26, 26, 26).times(1 + scene.thump * 0.08)
             Model {

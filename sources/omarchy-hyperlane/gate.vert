@@ -36,9 +36,8 @@ void MAIN()
     float k = floor(way / APART) + float(INSTANCE_INDEX);
     ahead = k * APART - way + 20.0;
     float id = mod(k, lap / APART);
-    float a = floor(hash(id) * 4.0) * TAU / 4.0;
-    // Gates swing like a lock being picked, and stand square as they pass.
-    a += sin(time * 0.9 + id * 1.7) * 1.2 * smoothstep(60.0, 900.0, ahead);
+    // Gates rock in the distance, and stand upright as they pass.
+    float a = sin(time * 0.9 + id * 1.7) * 0.6 * smoothstep(60.0, 900.0, ahead);
     float s = sin(a), c = cos(a);
     float size = 13.2 * (1.0 + open * 0.35);
     vec3 v = VERTEX * size;

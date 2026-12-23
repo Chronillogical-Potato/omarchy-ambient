@@ -19,7 +19,7 @@ Item {
     readonly property real loop: 2000 * Math.PI
     property real load: 0
     readonly property real wide: Math.max(12, 13.2 * width / Math.max(1, height))
-    readonly property vector3d stand: Qt.vector3d(4.6, Garden.ground(4.6, -9), -9)
+    readonly property vector3d stand: Qt.vector3d(3.8, Math.max(Garden.ground(3.8 - 5.8, -9), Garden.ground(3.8 + 5.8, -9)), -9)
 
     // Where the pointer is in the water, halfway into the tank. Worked out once
     // per frame: as a binding it would follow every step of the camera's move.
@@ -32,7 +32,7 @@ Item {
         shoal.finger = finger = at.plus(dir.times(Math.min(45, (at.z - 0.5) / Math.max(0.1, -dir.z))));
     }
     readonly property var stones: [
-        [-3.4, -5.5, 2.5, 1.9, 0], [-6.2, -3.4, 1.6, 1.2, 1], [10.6, -6.2, 2.7, 2.3, 2], [13.6, -4.0, 1.7, 1.2, 3],
+        [-3.4, -5.5, 2.5, 1.9, 0], [-6.2, -3.4, 1.6, 1.2, 1], [12.0, -6.0, 2.7, 2.3, 2], [14.2, -4.0, 1.7, 1.2, 3],
         [-1.6, -8.6, 1.5, 1.3, 4], [8.2, -3.6, 1.3, 0.9, 5], [-15.6, -2.4, 2.1, 1.5, 6], [18.0, -7.0, 2.4, 2.6, 7], [0.9, -5.2, 0.75, 0.5, 8]
     ]
     readonly property var tree: Garden.tree([0.6, 1, 1.5][view.quality])
@@ -218,8 +218,8 @@ Item {
             materials: Wet { cullMode: Material.NoCulling; vertexShader: "moss.vert"; fragmentShader: "moss.frag" }
         }
         Model {
-            position: scene.stand.plus(Qt.vector3d(0, 5.4, 0))
-            eulerRotation: Qt.vector3d(-3, -9, 2)
+            position: scene.stand.plus(Qt.vector3d(0, 6.2, 0))
+            eulerRotation: Qt.vector3d(-3, -9, 0)
             scale: Qt.vector3d(0.82, 0.82, 0.82)
             geometry: LogoGeometry { depth: 1.9; bevel: 0.16 }
             materials: Solid { kind: 2 }

@@ -28,7 +28,7 @@ vec3 ramp(float t)
 void MAIN()
 {
     float i = float(INSTANCE_INDEX);
-    float a = hash(i) * TAU, r = 28.0 + hash(i + 0.3) * 62.0;
+    float a = hash(i) * TAU, r = 48.0 + hash(i + 0.3) * 44.0;
     r *= 1.0 + open * (1.0 + hash(i + 0.9) * 5.0);
     // A span that divides the lap, so streaks do not jump at the wrap.
     float span = lap / 8.0;

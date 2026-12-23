@@ -181,20 +181,20 @@ Rectangle {
         id: launcher
         Column {
             id: menu
-            spacing: 6
+            spacing: 4
             readonly property int row: Math.floor(win.beat / 6) % 6
-            Mono { text: "Go…" + (win.beat % 8 < 5 ? "▏" : ""); font.pixelSize: 20; opacity: 0.8 }
+            Mono { text: "Go…" + (win.beat % 8 < 5 ? "▏" : ""); font.pixelSize: 18; opacity: 0.8 }
             Repeater {
                 model: ["󰀻  Apps", "󰧑  Learn", "󱓞  Trigger", "󰏘  Style", "  Setup", "󰉉  Install"]
                 Rectangle {
                     required property string modelData
                     required property int index
-                    width: menu.width; height: 30; radius: 5
+                    width: menu.width; height: Math.min(28, Math.max(20, Math.floor((win.height - 84) / 6))); radius: 5
                     color: menu.row === index ? win.colors.accent : "transparent"
                     Mono {
                         anchors { verticalCenter: parent.verticalCenter; left: parent.left; leftMargin: 12 }
                         text: parent.modelData
-                        font.pixelSize: 17
+                        font.pixelSize: Math.min(16, parent.height - 7)
                         color: menu.row === parent.index ? win.colors.background : win.colors.foreground
                     }
                 }
