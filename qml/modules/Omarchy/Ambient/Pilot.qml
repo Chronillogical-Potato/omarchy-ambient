@@ -32,6 +32,7 @@ Item {
 
     property real _quiet: 100
     property real _wheel: 0
+    property real _sinceWheel: 100
     property real _sinceFire: 0
     property real _phase: 0
 
@@ -48,6 +49,7 @@ Item {
             else pilot.cycle(1);
         }
         function onWheel(steps) {
+            pilot._sinceWheel = 0;
             pilot._wheel = Math.max(-1, Math.min(1, pilot._wheel + steps * 0.35));
         }
     }
@@ -59,7 +61,8 @@ Item {
             if (button === "a") pilot.shoot(pilot.steerX, pilot.steerY);
             else if (button === "l1" || button === "left") pilot.cycle(-1);
             else if (button === "r1" || button === "right") pilot.cycle(1);
-            else pilot.button(button);
+            // Pads whose triggers are buttons too say so; they only boost and brake.
+            else if (button !== "l2" && button !== "r2") pilot.button(button);
         }
     }
 
@@ -72,7 +75,9 @@ Item {
                                    pad.leftTrigger, pad.rightTrigger);
             pilot._quiet = stick > 0 ? 0 : pilot._quiet + dt;
             pilot._phase += dt;
-            const pointing = ambient.pointer.inside && ambient.pointer.idleSeconds < pilot.patience;
+            pilot._sinceWheel += dt;
+            // Turning the wheel does not move the pointer.
+            const pointing = ambient.pointer.inside && Math.min(ambient.pointer.idleSeconds, pilot._sinceWheel) < pilot.patience;
             const flying = pilot._quiet < pilot.patience;
 
             // Two slow waves that never line up, so it does not look like a loop.

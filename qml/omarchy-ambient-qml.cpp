@@ -28,6 +28,7 @@
 #include <QSGRendererInterface>
 #include <QSet>
 #include <QSocketNotifier>
+#include <QStandardPaths>
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
@@ -797,6 +798,7 @@ class AmbientContext : public QObject {
     Q_PROPERTY(double maxDelta READ maxDelta CONSTANT)
     Q_PROPERTY(double time READ time NOTIFY tick)
     Q_PROPERTY(AmbientPointer *pointer READ pointer CONSTANT)
+    Q_PROPERTY(AmbientKeys *keys READ keys CONSTANT)
     Q_PROPERTY(AmbientGamepad *gamepad READ gamepad CONSTANT)
     Q_PROPERTY(AmbientLoad *load READ load CONSTANT)
     Q_PROPERTY(AmbientAudio *audio READ audio CONSTANT)
@@ -861,6 +863,14 @@ public:
         }
         return m_pointer;
     }
+    AmbientKeys *keys() {
+        if (!m_keys) {
+            m_keys = new AmbientKeys(this);
+            connect(m_keys, &AmbientKeys::wanted, this, &AmbientContext::keyboardWanted);
+            attachKeys();
+        }
+        return m_keys;
+    }
     AmbientGamepad *gamepad() {
         if (!m_gamepad) m_gamepad = new AmbientGamepad(this);
         return m_gamepad;
@@ -879,11 +889,14 @@ public:
 
     // The surface the pointer is measured against. Without `live` (posters and
     // recordings) the user's pointer stays out of the picture.
-    void setSurface(QQuickWindow *window, const QRect &globalRect, bool live) {
+    // With `freeKeyboard` nobody else decides whether it takes the keyboard.
+    void setSurface(QQuickWindow *window, const QRect &globalRect, bool live, bool freeKeyboard = false) {
         m_window = window;
         m_globalRect = globalRect;
         m_live = live;
+        m_freeKeyboard = freeKeyboard;
         attachPointer();
+        attachKeys();
         // From the render thread. `tick` cannot tell that the GPU is late: where a
         // timer paces it, it stays on time while the frames do not.
         if (live && window) {
@@ -942,6 +955,7 @@ public:
         m_lastTick = now;
         m_lastFrame = now;
         if (m_gamepad) m_gamepad->resync();
+        if (m_keys) m_keys->resync();
         if (m_audio) m_audio->resync();
         emit resumed(pauseSeconds);
     }
@@ -954,6 +968,7 @@ signals:
     void resumed(double pauseSeconds);
     void tick(double dt);
     void drawn(double dt);
+    void keyboardWanted(bool on);
 
 private slots:
     void frameDrawn() {
@@ -998,6 +1013,11 @@ private slots:
 private:
     void attachPointer() {
         if (m_pointer && m_window && m_live) m_pointer->attach(m_window, m_globalRect, true);
+    }
+
+    // As a screensaver any key ends it, so there the keys are not for the scene.
+    void attachKeys() {
+        if (m_keys && m_window && m_live && m_placement == QLatin1String("background")) m_keys->attach(m_window, m_globalRect, m_freeKeyboard);
     }
 
     // Posters and recordings have no clock and stay deaf, and so does `audio=0`.
@@ -1073,12 +1093,14 @@ private:
     std::chrono::steady_clock::time_point m_lastTick;
 
     AmbientPointer *m_pointer = nullptr;
+    AmbientKeys *m_keys = nullptr;
     AmbientGamepad *m_gamepad = nullptr;
     AmbientLoad *m_load = nullptr;
     AmbientAudio *m_audio = nullptr;
     QPointer<QQuickWindow> m_window;
     QRect m_globalRect;
     bool m_live = false;
+    bool m_freeKeyboard = false;
     bool m_running = false;
 
     FrameDriver m_driver;
@@ -1127,6 +1149,22 @@ struct OffscreenGl {
     bool valid() const { return ok; }
 };
 
+// The clock of the scene's own animations and transitions while it is captured: a
+// theme easing in takes as many frames as it would on screen, not as many as were
+// drawn meanwhile.
+class CaptureClock : public QAnimationDriver {
+public:
+    void step(double seconds) {
+        m_ms += seconds * 1000.0;
+        advanceAnimation();
+    }
+    void advance() override { advanceAnimation(); }
+    qint64 elapsed() const override { return qint64(m_ms); }
+
+private:
+    double m_ms = 0;
+};
+
 // Draws the scene into a texture in its own time: the frames come out evenly
 // spaced however long each one takes to draw.
 int captureOnGpu(QGuiApplication &app, AmbientContext &ambient, OffscreenGl &gl, QQuickWindow *window,
@@ -1139,6 +1177,9 @@ int captureOnGpu(QGuiApplication &app, AmbientContext &ambient, OffscreenGl &gl,
     }
     QOpenGLFramebufferObject fbo(size, QOpenGLFramebufferObject::CombinedDepthStencil);
     window->setRenderTarget(QQuickRenderTarget::fromOpenGLTexture(fbo.texture(), size));
+
+    CaptureClock clock;
+    clock.install();
 
     auto draw = [&]() {
         app.processEvents();
@@ -1154,6 +1195,7 @@ int captureOnGpu(QGuiApplication &app, AmbientContext &ambient, OffscreenGl &gl,
     const double step = 1.0 / (opt.frames > 0 && opt.fps > 0 ? opt.fps : 60);
     const int settle = std::max(2, int(std::lround(opt.posterMs / 1000.0 / step)));
     for (int i = 0; i < settle; ++i) {
+        clock.step(step);
         ambient.advance(step);
         // Drawing every step would take long; the last ones let effects that
         // look at the previous frame settle.
@@ -1171,6 +1213,7 @@ int captureOnGpu(QGuiApplication &app, AmbientContext &ambient, OffscreenGl &gl,
         return 0;
     }
     for (int i = 0; i < opt.frames; ++i) {
+        clock.step(step);
         ambient.advance(step);
         draw();
         const QImage img = fbo.toImage().convertToFormat(QImage::Format_RGBA8888);
@@ -1189,6 +1232,20 @@ QScreen *findScreenByName(const QString &outputName) {
         }
     }
     return QGuiApplication::primaryScreen();
+}
+
+// Qt Quick 3D keeps every shader it ever made in one file, reads all of it at
+// each start and never drops the ones of scenes that changed since. All the
+// bundled scenes take 4 MB; past 12 MB the file is mostly leftovers and a scene
+// takes seconds to appear, so it starts over.
+void trimShaderCache() {
+    constexpr qint64 most = 12 * 1024 * 1024;
+    const QDir cache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation));
+    const QStringList kinds = cache.entryList({QStringLiteral("q3dshadercache-*")}, QDir::Dirs | QDir::NoSymLinks);
+    for (const QString &kind : kinds) {
+        const QFileInfo file(cache.filePath(kind + QStringLiteral("/q3dshadercache.qsbc")));
+        if (file.isFile() && !file.isSymLink() && file.size() > most) QFile::remove(file.filePath());
+    }
 }
 
 } // namespace
@@ -1224,6 +1281,7 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("omarchy-ambient-qml"));
+    trimShaderCache();
 
     AmbientContext ambient(opt);
 
@@ -1422,6 +1480,12 @@ int main(int argc, char *argv[]) {
         lsWin->setActivateOnShow(kb != LayerShellQt::Window::KeyboardInteractivityNone);
         lsWin->setScope(opt.scope.isEmpty() ? QStringLiteral("omarchy-ambient-qml") : opt.scope);
         lsWin->setExclusiveZone(-1);
+        QObject::connect(&ambient, &AmbientContext::keyboardWanted, window, [lsWin, window](bool on) {
+            lsWin->setKeyboardInteractivity(on ? LayerShellQt::Window::KeyboardInteractivityOnDemand
+                                               : LayerShellQt::Window::KeyboardInteractivityNone);
+            // It takes effect with the next frame.
+            window->requestUpdate();
+        });
 
         if (opt.hasRect) {
             lsWin->setAnchors(LayerShellQt::Window::Anchors(
@@ -1458,7 +1522,9 @@ int main(int argc, char *argv[]) {
     const QPoint origin = shownOn ? shownOn->geometry().topLeft() : QPoint();
     ambient.setSurface(window, opt.hasRect ? QRect(origin + QPoint(opt.rectX, opt.rectY), QSize(opt.rectW, opt.rectH))
                                            : QRect(origin, window->size()),
-                       isWayland);
+                       isWayland, isWayland && !opt.hasRect && !opt.previewMode &&
+                       parseLayer(opt.layer) == LayerShellQt::Window::LayerBottom &&
+                       parseKeyboard(opt.keyboard) == LayerShellQt::Window::KeyboardInteractivityNone);
     window->show();
     ambient.startClock(shownOn ? shownOn->refreshRate() : 60.0);
     return app.exec();

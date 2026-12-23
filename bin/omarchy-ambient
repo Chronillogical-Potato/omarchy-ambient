@@ -2121,7 +2121,7 @@ reclaim_paused() {
 }
 
 evaluate() {
-  local output visible pid status dead=()
+  local output visible pid status exe dead=()
 
   for output in "${!program[@]}"; do
     pid=${program[$output]}
@@ -2162,6 +2162,9 @@ evaluate() {
     else
       if ! ${paused[$output]}; then
         starting_covered "$output" && continue
+        # A scene that has the keyboard hands it to the window that has just
+        # opened (AmbientKeys): frozen before that, it would keep it.
+        [[ $placement != background ]] || ! read -r -d '' exe <"/proc/$pid/cmdline" || [[ $exe != *-qml ]] || sleep 0.25
         if kill -STOP -- -"$pid"; then
           paused[$output]=true seen[$output]=true
           echo "paused on $output"

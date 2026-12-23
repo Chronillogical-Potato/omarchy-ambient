@@ -3,6 +3,9 @@
 # Native Qt Quick / Qt Quick 3D runner (omarchy-ambient-qml) and custom `run`
 # source discovery in omarchy-ambient and omarchy-ambient-selector.
 
+# lib.sh moves XDG_RUNTIME_DIR: the display is named by its whole path.
+display=${WAYLAND_DISPLAY:-}
+[[ -z $display || $display == /* ]] || display=${XDG_RUNTIME_DIR:-}/$display
 source "$(dirname "$0")/lib.sh"
 
 QML_BIN=$ROOT/build/omarchy-ambient-qml
@@ -122,6 +125,20 @@ assert "headless offscreen --poster renders a PNG" \
   env QT_QPA_PLATFORM=offscreen OMARCHY_AMBIENT_THEME_FILE="$theme_file" \
     "$QML_BIN" --scene "$poster_scene" --poster "$poster_out" --size 320x180
 assert "rendered poster file exists and is non-empty" test -s "$poster_out"
+
+# The shaders of old scenes pile up in one file that every start reads whole.
+shaders=$scratch/shaders/omarchy-ambient-qml/q3dshadercache-test
+mkdir -p "$shaders"
+for size in 11M 13M; do
+  truncate -s "$size" "$shaders/q3dshadercache.qsbc"
+  XDG_CACHE_HOME=$scratch/shaders QT_QPA_PLATFORM=offscreen OMARCHY_AMBIENT_THEME_FILE=$theme_file \
+    "$QML_BIN" --scene "$poster_scene" --poster "$poster_out" --size 320x180 >/dev/null 2>&1
+  if [[ $size == 11M ]]; then
+    assert "the shader cache is kept" test -s "$shaders/q3dshadercache.qsbc"
+  else
+    assert "an overgrown shader cache starts over" test ! -e "$shaders/q3dshadercache.qsbc"
+  fi
+done
 
 pixel_check=$(python3 - "$poster_out" <<'PY'
 import struct, sys, zlib
@@ -285,6 +302,7 @@ Item {
         function onTick(dt) { if (++parent.ticks === 20) console.log("probe ticking", dt <= ambient.maxDelta); }
         function onResumed(pause) { console.log("probe resumed", pause > 1); }
     }
+    Component.onCompleted: console.log("probe keys", ambient.keys.focused, ambient.keys.held.length, ambient.pointer.buttons)
     Connections {
         target: ambient.gamepad
         function onConnectedChanged() { console.log("probe connected", ambient.gamepad.connected); }
@@ -316,7 +334,7 @@ kill -CONT $probe
 sleep 0.7
 kill $probe
 wait
-for line in "ticking true" "fire true" "cycle 1" "button b" "connected false" "resumed true"; do
+for line in "ticking true" "fire true" "cycle 1" "button b" "connected false" "resumed true" "keys false 0 0"; do
   assert "a QML scene hears: $line" grep -qF "probe $line" "$scratch/probe.log"
 done
 
@@ -534,9 +552,31 @@ assert "a scene is installed with its shaders" \
 for dir in "$ROOT"/sources/*/; do
   [[ -f $dir/scene.qml ]] || continue
   id=$(basename "$dir")
-  assert "$id is installed whole" diff -r "$dir" "$scratch/pkg/usr/share/omarchy-ambient/sources/$id"
+  assert "$id is installed whole" diff -r -x src "$dir" "$scratch/pkg/usr/share/omarchy-ambient/sources/$id"
 done
 assert "an installed scene finds the installed module" \
   bash -c '[[ -z $(QML_IMPORT_PATH="$2" "$1/lib/omarchy-ambient/omarchy-ambient-qml" --check "$1/share/omarchy-ambient/sources/omarchy-swarm/scene.qml" 2>&1) ]]' _ "$scratch/pkg/usr" "$fake_with3d"
+
+# A scene with a broken shader or script still draws something: what it says
+# while it draws is what tells. It takes a display with a GPU and Qt Quick 3D.
+if [[ -S $display && -z ${CI:-} ]] && "$QML_BIN" --check "$ROOT/sources/omarchy-swarm/scene.qml" >/dev/null 2>&1; then
+  mkdir -p "$scratch/drawn"
+  draw() {
+    local id
+    id=$(basename "$1")
+    # Each with its own shader cache: Qt makes them wait in line for a shared one.
+    WAYLAND_DISPLAY=$5 XDG_CACHE_HOME=$4/cache-$id OMARCHY_AMBIENT_THEME_FILE=$2 QT_FORCE_STDERR_LOGGING=1 timeout 60 "$3" \
+      --poster "$4/$id.png" --poster-ms 500 --size 160x90 "$1/scene.qml" >"$4/$id.log" 2>&1 || echo "exit $?: failed" >>"$4/$id.log"
+  }
+  export -f draw
+  find "$ROOT"/sources/*/scene.qml -printf '%h\0' | xargs -0 -P 4 -I{} bash -c 'draw "$@"' _ {} "$theme_file" "$QML_BIN" "$scratch/drawn" "$display"
+  for qml in "$ROOT"/sources/*/scene.qml; do
+    id=$(basename "${qml%/*}")
+    assert "$id draws without errors" bash -c \
+      '[[ -s $1.png ]] && ! grep -iE "failed|Error|Unable to assign|is not defined|undefined" "$1.log"' _ "$scratch/drawn/$id"
+  done
+else
+  echo "skip: the bundled scenes are not drawn (no display, or no Qt Quick 3D)"
+fi
 
 finish_tests

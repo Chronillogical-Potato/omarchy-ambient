@@ -9,6 +9,10 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileSystemWatcher>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonValue>
+#include <QKeyEvent>
 #include <QLocalSocket>
 #include <QMatrix4x4>
 #include <QMouseEvent>
@@ -47,6 +51,7 @@ class AmbientPointer : public QObject {
     Q_PROPERTY(double y READ y NOTIFY moved)
     Q_PROPERTY(bool inside READ inside NOTIFY moved)
     Q_PROPERTY(double idleSeconds READ idleSeconds)
+    Q_PROPERTY(int buttons READ buttons NOTIFY buttonsChanged)
 
 public:
     explicit AmbientPointer(QObject *parent = nullptr) : QObject(parent) {
@@ -69,6 +74,8 @@ public:
     double x() const { return m_x; }
     double y() const { return m_y; }
     bool inside() const { return m_inside; }
+    // Those pressed on the desktop and still down, wherever it has gone since.
+    int buttons() const { return m_buttons; }
     double idleSeconds() const {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - m_lastMove).count();
     }
@@ -88,8 +95,15 @@ public:
             case QEvent::MouseMove:
                 place(static_cast<QMouseEvent *>(event)->position());
                 break;
+            case QEvent::MouseButtonRelease:
+                hold(static_cast<QMouseEvent *>(event)->buttons());
+                break;
+            case QEvent::Leave:
+                hold(0);
+                break;
             case QEvent::MouseButtonPress:
                 place(static_cast<QMouseEvent *>(event)->position());
+                hold(static_cast<QMouseEvent *>(event)->buttons());
                 emit pressed(m_x, m_y, static_cast<QMouseEvent *>(event)->button());
                 break;
             case QEvent::Wheel:
@@ -106,8 +120,15 @@ signals:
     void moved();
     void pressed(double x, double y, int button);
     void wheel(double steps);
+    void buttonsChanged();
 
 private:
+    void hold(int buttons) {
+        if (buttons == m_buttons) return;
+        m_buttons = buttons;
+        emit buttonsChanged();
+    }
+
     void place(const QPointF &p) {
         if (!m_window || m_window->width() <= 0 || m_window->height() <= 0) return;
         const double x = p.x() / m_window->width() * 2.0 - 1.0;
@@ -158,8 +179,253 @@ private:
     QString m_path;
     QByteArray m_reply;
     double m_x = 0, m_y = 0;
+    int m_buttons = 0;
     bool m_inside = false, m_known = false;
     std::chrono::steady_clock::time_point m_lastMove = std::chrono::steady_clock::now() - std::chrono::hours(1);
+};
+
+// The keys of a game, while the desktop itself has the focus.
+//
+// A background never takes the keyboard from a window: the surface only accepts
+// it while Hyprland says that no window is focused, and gives it back as soon as
+// one is. Only the few keys below are heard, by their place on the keyboard, so
+// that `w a s d` lie together on every layout; the rest is not even looked at.
+class AmbientKeys : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(bool focused READ focused NOTIFY focusedChanged)
+    Q_PROPERTY(QStringList held READ held NOTIFY changed)
+
+public:
+    explicit AmbientKeys(QObject *parent = nullptr) : QObject(parent) {
+        const QByteArray runtime = qgetenv("XDG_RUNTIME_DIR");
+        const QByteArray instance = qgetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        if (!runtime.isEmpty() && !instance.isEmpty()) {
+            m_path = QString::fromLocal8Bit(runtime + "/hypr/" + instance);
+        }
+        connect(&m_events, &QLocalSocket::readyRead, this, &AmbientKeys::hear);
+        connect(&m_events, &QLocalSocket::connected, this, &AmbientKeys::resync);
+        connect(&m_events, &QLocalSocket::disconnected, this, [this]() {
+            // Nobody left to say when a window takes over.
+            want(false);
+            m_retry.start(2000);
+        });
+        m_retry.setSingleShot(true);
+        connect(&m_retry, &QTimer::timeout, this, &AmbientKeys::listen);
+        m_nudge.setSingleShot(true);
+        connect(&m_nudge, &QTimer::timeout, this, &AmbientKeys::nudge);
+    }
+
+    bool focused() const { return m_focused; }
+    QStringList held() const { return m_held; }
+
+    // Without `manage` the surface keeps whatever keyboard mode it was given.
+    void attach(QQuickWindow *window, const QRect &globalRect, bool manage) {
+        if (m_window) return;
+        m_window = window;
+        m_global = globalRect;
+        window->installEventFilter(this);
+        m_manage = manage && !m_path.isEmpty();
+        if (m_manage) listen();
+    }
+
+    // After a pause events may be missing: ask who has the focus now.
+    void resync() {
+        if (!m_manage) return;
+        m_opened.clear();
+        ask("j/activewindow", [this](const QByteArray &reply) {
+            if (reply.trimmed().startsWith('{')) want(!reply.contains("\"address\""));
+        });
+    }
+
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        if (watched == m_window) {
+            switch (event->type()) {
+            case QEvent::KeyPress:
+            case QEvent::KeyRelease: {
+                const auto *key = static_cast<QKeyEvent *>(event);
+                const bool down = event->type() == QEvent::KeyPress;
+                // Ctrl, Alt and Super make it somebody's shortcut.
+                const bool chord = key->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+                if (!key->isAutoRepeat() && !(down && chord)) hold(keyName(key), down);
+                break;
+            }
+            case QEvent::FocusIn:
+                focus(true);
+                break;
+            case QEvent::FocusOut:
+                focus(false);
+                break;
+            default:
+                break;
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+signals:
+    void focusedChanged();
+    void changed();
+    void pressed(const QString &key);
+    // Whether the surface may take the keyboard now.
+    void wanted(bool on);
+
+private:
+    static QString keyName(const QKeyEvent *key) {
+        switch (int(key->nativeScanCode()) - 8) {
+        case KEY_W: return QStringLiteral("w");
+        case KEY_A: return QStringLiteral("a");
+        case KEY_S: return QStringLiteral("s");
+        case KEY_D: return QStringLiteral("d");
+        case KEY_UP: return QStringLiteral("up");
+        case KEY_LEFT: return QStringLiteral("left");
+        case KEY_DOWN: return QStringLiteral("down");
+        case KEY_RIGHT: return QStringLiteral("right");
+        case KEY_SPACE: return QStringLiteral("space");
+        case KEY_ESC: return QStringLiteral("escape");
+        default: return QString();
+        }
+    }
+
+    void hold(const QString &key, bool down) {
+        if (key.isEmpty() || m_held.contains(key) == down) return;
+        if (down) m_held.append(key);
+        else m_held.removeAll(key);
+        emit changed();
+        if (down) emit pressed(key);
+    }
+
+    void focus(bool on) {
+        if (on == m_focused) return;
+        m_focused = on;
+        // Keys let go elsewhere are never heard of.
+        if (!on && !m_held.isEmpty()) {
+            m_held.clear();
+            emit changed();
+        }
+        emit focusedChanged();
+    }
+
+    void listen() {
+        if (m_events.state() == QLocalSocket::UnconnectedState) m_events.connectToServer(m_path + QStringLiteral("/.socket2.sock"));
+        if (m_events.state() == QLocalSocket::UnconnectedState) m_retry.start(2000);
+    }
+
+    void hear() {
+        m_line += m_events.readAll();
+        for (int end; (end = m_line.indexOf('\n')) >= 0; m_line.remove(0, end + 1)) {
+            const QByteArray line = m_line.left(end);
+            if (line.startsWith("activewindowv2>>")) {
+                // Letting go for a new window says that none is focused, too.
+                const bool none = line.size() == 16;
+                if (!none) m_opened.clear();
+                if (!none || m_opened.isEmpty()) want(none);
+            } else if (line.startsWith("openwindow>>") && m_want) {
+                // Hyprland does not focus a new window while a layer that may have
+                // the keyboard has it, so step aside; letting go also makes it look
+                // for one under the pointer.
+                want(false);
+                m_opened = line.mid(12, line.indexOf(',') - 12);
+                QTimer::singleShot(90, this, &AmbientKeys::handOver);
+            }
+        }
+    }
+
+    // The pointer was elsewhere: the new window gets the focus it was denied, if
+    // it is one to be seen here.
+    void handOver() {
+        if (m_opened.isEmpty()) return;
+        const QByteArray opened = "0x" + m_opened;
+        ask("j/activewindow", [this, opened](const QByteArray &active) {
+            if (active.contains("\"address\"")) {
+                m_opened.clear();
+                return;
+            }
+            ask("j/monitors", [this, opened](const QByteArray &monitors) {
+                ask("j/clients", [this, opened, monitors](const QByteArray &clients) {
+                    if (onScreen(opened, clients, monitors)) {
+                        ask("dispatch hl.dsp.focus({ window = \"address:" + opened + "\" })", [this, opened](const QByteArray &said) {
+                            if (!said.startsWith("ok")) ask("dispatch focuswindow address:" + opened, [](const QByteArray &) {});
+                        });
+                    }
+                    QTimer::singleShot(150, this, [this]() {
+                        m_opened.clear();
+                        resync();
+                    });
+                });
+            });
+        });
+    }
+
+    // Opened for the user to see: not silently on another workspace, nor one of
+    // the nameless helpers of X11.
+    static bool onScreen(const QByteArray &window, const QByteArray &clients, const QByteArray &monitors) {
+        const QString name = QStringLiteral("name"), workspace = QStringLiteral("workspace");
+        QStringList shown;
+        const QJsonArray outputs = QJsonDocument::fromJson(monitors).array(), all = QJsonDocument::fromJson(clients).array();
+        for (const QJsonValue &one : outputs) {
+            shown << one[QStringLiteral("activeWorkspace")][name].toString() << one[QStringLiteral("specialWorkspace")][name].toString();
+        }
+        shown.removeAll(QString());
+        for (const QJsonValue &one : all) {
+            if (one[QStringLiteral("address")].toString().toLatin1() == window) {
+                return !one[QStringLiteral("class")].toString().isEmpty() && shown.contains(one[workspace][name].toString());
+            }
+        }
+        return false;
+    }
+
+    void want(bool on) {
+        if (on == m_want) return;
+        m_want = on;
+        emit wanted(on);
+        if (on) m_nudge.start(150);
+        else m_nudge.stop();
+    }
+
+    // Hyprland looks again at what is under the pointer only when that moves. On
+    // an empty workspace reached from the keyboard it rests, so move it to where
+    // it is. A menu or a launcher over the desktop keeps the keyboard.
+    void nudge() {
+        if (!m_want || m_focused) return;
+        ask("j/cursorpos", [this](const QByteArray &reply) {
+            int x = 0, y = 0;
+            const int a = reply.indexOf("\"x\":"), b = reply.indexOf("\"y\":");
+            if (a < 0 || b < 0 || !m_want || m_focused) return;
+            x = std::atoi(reply.constData() + a + 4);
+            y = std::atoi(reply.constData() + b + 4);
+            if (!m_global.contains(x, y)) return;
+            const QByteArray at = QByteArray::number(x), by = QByteArray::number(y);
+            ask("dispatch hl.dsp.cursor.move({ x = " + at + ", y = " + by + " })", [this, at, by](const QByteArray &said) {
+                // Before its Lua configuration.
+                if (!said.startsWith("ok")) ask("dispatch movecursor " + at + ' ' + by, [](const QByteArray &) {});
+            });
+        });
+    }
+
+    template <typename Then> void ask(const QByteArray &what, Then then) {
+        auto *socket = new QLocalSocket(this);
+        connect(socket, &QLocalSocket::connected, socket, [socket, what]() {
+            socket->write(what);
+            socket->flush();
+        });
+        connect(socket, &QLocalSocket::disconnected, this, [socket, then]() {
+            then(socket->readAll());
+            socket->deleteLater();
+        });
+        connect(socket, &QLocalSocket::errorOccurred, socket, [socket](QLocalSocket::LocalSocketError e) {
+            if (e != QLocalSocket::PeerClosedError) socket->deleteLater();
+        });
+        socket->connectToServer(m_path + QStringLiteral("/.socket.sock"));
+    }
+
+    QPointer<QQuickWindow> m_window;
+    QRect m_global;
+    QString m_path;
+    QLocalSocket m_events;
+    QTimer m_retry, m_nudge;
+    QByteArray m_line, m_opened;
+    QStringList m_held;
+    bool m_manage = false, m_want = false, m_focused = false;
 };
 
 // The first game controller, read from evdev, with sticks and triggers already
@@ -587,7 +853,7 @@ public:
             if (!m_still) {
                 m_still = true;
                 m_shown.fill(0.0);
-                m_level = m_bass = m_mid = m_treble = m_kick = m_energy = 0.0;
+                m_level = m_bass = m_mid = m_treble = m_kick = m_punch = m_energy = 0.0;
                 emit changed();
             }
             return;
@@ -607,9 +873,16 @@ public:
         follow(m_level, m_playing ? m_loud : 0.0);
         // The mood of the last seconds rather than the note of the moment.
         m_energy += ((m_playing ? m_loud : 0.0) - m_energy) * (1.0 - std::exp(-dt * 0.8));
-        m_kick *= std::exp(-dt * 5.5);
+        // A beat comes up in some 90 ms and not in one frame: scenes light up with
+        // it, and a whole screen that jumps with every drum is a strobe.
         const double hit = std::exchange(m_hit, 0.0);
-        if (hit > 0.0) m_kick = std::max(m_kick, hit);
+        if (hit > m_kick) m_punch = std::max(m_punch, hit);
+        if (m_punch > m_kick) {
+            m_kick = std::min(m_punch, m_kick + dt * std::max(m_punch, 0.4) / 0.09);
+            if (m_kick >= m_punch) m_punch = 0.0;
+        } else {
+            m_kick *= std::exp(-dt * 5.5);
+        }
         emit changed();
         if (hit > 0.0) emit beat(hit);
     }
@@ -790,7 +1063,7 @@ private:
     std::array<float, BLOCK> m_window{};
     std::array<float, BANDS> m_turn{}, m_weight{};
     std::array<double, BANDS> m_heard{}, m_shown{}, m_tops{};
-    double m_peak = 0, m_loudest = 0, m_loud = 0, m_hit = 0;
+    double m_peak = 0, m_loudest = 0, m_loud = 0, m_hit = 0, m_punch = 0;
     double m_lowMean = 0, m_rmsMean = 0, m_lowLast = 0, m_rmsLast = 0;
     double m_level = 0, m_bass = 0, m_mid = 0, m_treble = 0, m_kick = 0, m_energy = 0;
 };
