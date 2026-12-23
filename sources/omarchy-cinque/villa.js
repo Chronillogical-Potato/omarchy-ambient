@@ -28,6 +28,9 @@ function slope(m, a, b, up, left, right) {
     var along = b.minus(a), wide = along.length(), high = up.length(), n;
     along = along.times(1 / wide); up = up.times(1 / high);
     n = along.crossProduct(up);
+    // The deck, dark between the tiles.
+    var deck = n.times(-.012), l = a.plus(deck), r_ = b.plus(deck);
+    quad(m, l, r_, r_.plus(up.times(high)).minus(along.times(right)), l.plus(up.times(high)).plus(along.times(left)), WOOD, wide, high);
     var columns = Math.round(wide / PITCH), pitch = wide / columns, seed = 5;
     var rnd = function () { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
     for (var c = 0; c < columns; ++c) {
@@ -45,6 +48,15 @@ function slope(m, a, b, up, left, right) {
                     m.uv0s.push(U(g, tone)); m.uv1s.push(U(TILE, r === 0 ? 1 : 0));
                 });
                 if (k < ARC) m.indexes.push(first + k * 2, first + k * 2 + 2, first + k * 2 + 1, first + k * 2 + 1, first + k * 2 + 2, first + k * 2 + 3);
+            }
+            // The lowest ones are stopped with mortar, or the sky shows under them.
+            if (r === 0) {
+                var stop = m.positions.length;
+                for (k = 0; k <= ARC; ++k) {
+                    var q = a.plus(along.times((c + k / ARC) * pitch + off)).plus(up.times(.03)), high_ = .085 * Math.pow(Math.sin(k / ARC * Math.PI), .75);
+                    [high_ + .030, -.05].forEach(function (d) { m.positions.push(q.plus(n.times(d))); m.normals.push(up.times(-1)); m.uv0s.push(U(k / ARC, d)); m.uv1s.push(U(WOOD, 0)); });
+                    if (k < ARC) m.indexes.push(stop + k * 2, stop + k * 2 + 1, stop + k * 2 + 2, stop + k * 2 + 1, stop + k * 2 + 3, stop + k * 2 + 2);
+                }
             }
             // The open end of the lowest ones, and the step between rows.
             var rim = m.positions.length;
@@ -121,7 +133,9 @@ function build() {
     // The long house and its taller wing.
     box(m, -14, 0, z - 6, 3.4, 3.05, z, WALL);
     box(m, 3.4, 0, z - 6, 15, 3.15, z + .25, WALL);
-    box(m, -14, 0, z - .1, 3.4, .28, z + .03, STONE);
+    // The plinth stops at the gate's posts.
+    box(m, -14, 0, z - .1, -2.35, .28, z + .03, STONE);
+    box(m, .95, 0, z - .1, 3.4, .28, z + .03, STONE);
     box(m, 3.4, 0, z, 15, .28, z + .28, STONE);
     // Not where the porch covers it.
     slope(m, V(-11.7, 3.0, z + .42), V(-3.1, 3.0, z + .42), V(0, 1.25, -3.2), 0, 0);

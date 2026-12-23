@@ -85,7 +85,9 @@ void POST_PROCESS()
         glow = court * mix(mix(0.62, 1.04, far), 0.78, light) * (0.72 + 0.35 * noise(q * vec2(1.6, 2.4))) * (0.80 + 0.20 * smoothstep(2.6, 1.2, abs(p.x) * 2.0));
         glow *= 1.0 - 0.45 * smoothstep(0.55, 0.62, noise(q * 5.0)) * smoothstep(1.1, 0.5, q.y);
         glow *= 1.0 + 0.45 * bass * (1.0 - light);
-        float bars = max(line(fract(q.x / 0.14) - 0.5, 0.065), max(line(q.y - 0.10, 0.035), line(q.y - 2.52, 0.035)));
+        // Never thinner than a pixel and a half, fainter instead, so that they don't break up from afar.
+        float px = length(vec2(dFdx(q.x), dFdy(q.x))), half_ = max(0.010, px * 0.75);
+        float bars = max((1.0 - smoothstep(half_ - px * 0.5, half_ + px * 0.5, abs(fract(q.x / 0.14) - 0.5) * 0.14)) * min(1.0, 0.010 / half_ + 0.25), max(line(q.y - 0.10, 0.035), line(q.y - 2.52, 0.035)));
         vec2 cell = p / 0.108;
         float mark = 0.0, disc = smoothstep(9.9, 9.7, max(abs(cell.x), abs(cell.y)));
         vec4 m = texture(mask, vec2(cell.x / 25.0 + 0.5, cell.y / 25.0 + 0.5));
