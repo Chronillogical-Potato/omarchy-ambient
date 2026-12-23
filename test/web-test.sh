@@ -297,7 +297,7 @@ fi
 
 for dir in "$ROOT"/sources/*; do
   [[ -e $dir/run ]] && continue
-  assert "bundled $(basename "$dir") is an HTML or SVG scene with a poster" test \( -f "$dir/index.html" -o -f "$dir/scene.svg" \) -a -f "$dir/poster.jpg"
+  assert "bundled $(basename "$dir") is an HTML, SVG or QML scene with a poster" test \( -f "$dir/index.html" -o -f "$dir/scene.svg" -o -f "$dir/scene.qml" \) -a -f "$dir/poster.jpg"
 done
 
 finish_tests

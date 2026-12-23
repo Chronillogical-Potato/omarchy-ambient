@@ -68,6 +68,16 @@ monitors '[{"name":"eDP-1","width":2560,"height":1600,"scale":2,"focused":true,"
 echo "monitoradded>>HDMI-A-1" >&9
 assert "a new output gets its own program" eventually logged "started fake mychoice on HDMI-A-1"
 
+# The same background under a lasting path, linked before a theme switch
+# (theme-set --keep-background), is not a new one.
+: >"$scratch/kept.jpg"
+mkdir -p "$XDG_RUNTIME_DIR/omarchy-ambient"
+echo "$scratch/kept.jpg" >"$XDG_RUNTIME_DIR/omarchy-ambient/keep-expect"
+ln -nsf "$scratch/kept.jpg" "$HOME/.local/state/omarchy/current/background"
+echo "fs>>$HOME/.local/state/omarchy/current/|CREATE|background" >&9
+sleep 0.6
+assert "a background kept through a theme switch does not end the live one" kill -0 "$supervisor"
+
 echo "background>>background" >&9
 assert "an ordinary background ends the live one" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
 assert "the supervisor says it stopped" logged "stopped"

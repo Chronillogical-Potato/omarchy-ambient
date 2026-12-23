@@ -2,10 +2,11 @@
 // filtering, windowing, grid geometry, scrolling and pointer scrubbing.
 // Nothing here touches QML, so tests/selector-model-test.mjs runs it in node.
 
-var CATEGORY_ORDER = ["images", "parallax", "videos", "animated", "web", "amiga", "vibes"]
-var SCREENSAVER_CATEGORIES = ["parallax", "videos", "animated", "web", "amiga", "vibes"]
+var CATEGORY_ORDER = ["images", "native", "parallax", "videos", "animated", "web", "amiga", "vibes"]
+var SCREENSAVER_CATEGORIES = ["native", "parallax", "videos", "animated", "web", "amiga", "vibes"]
 var CATEGORY_META = {
   images: { label: "Images", icon: "\u{F0E09}" },
+  native: { label: "Native", icon: "\u{F01A7}" },
   parallax: { label: "Parallax", icon: "\u{F0563}" },
   videos: { label: "Videos", icon: "\u{F0567}" },
   animated: { label: "Animated", icon: "\u{F040C}" },
@@ -16,7 +17,8 @@ var CATEGORY_META = {
 // A row without a category column (older selectors) is filed by its kind.
 var KIND_CATEGORY = {
   image: "images", parallax: "parallax", video: "videos", gl: "animated",
-  audio: "animated", amiga: "amiga", vibes: "vibes", retro: "animated", web: "web"
+  audio: "animated", custom: "animated", native: "native", qml: "native",
+  amiga: "amiga", vibes: "vibes", retro: "animated", web: "web"
 }
 
 function canBeScreensaver(item) {
@@ -548,8 +550,12 @@ function previewPlan(item, state) {
   if (state.viewMode === "tiles" && (state.scrolling || state.selectedInView === false)) return none
   if (item.kind === "audio") return { mode: "cells", settleMs: 0 }
   if (item.kind === "gl" || item.kind === "parallax") return { mode: "web", settleMs: 180 }
+  if (item.kind === "qml") {
+    if (item.media && state.memTotalKb > LOW_MEMORY_KB) return { mode: "video", settleMs: 400 }
+    return { mode: "web", settleMs: 250 }
+  }
   if (item.kind === "web") return { mode: "web", settleMs: 400 }
-  if (item.kind === "video" && item.media && state.memTotalKb > LOW_MEMORY_KB) return { mode: "video", settleMs: 400 }
+  if ((item.kind === "video" || item.kind === "custom") && item.media && state.memTotalKb > LOW_MEMORY_KB) return { mode: "video", settleMs: 400 }
   return none
 }
 

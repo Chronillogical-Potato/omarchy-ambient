@@ -98,7 +98,7 @@ test("backgrounds: empty categories are dropped unless asked for", () => {
   assert.deepEqual(M.parseBackgroundRows(tsv).categories.map(c => c.id), ["web"])
   const all = M.parseBackgroundRows(tsv, { keepEmpty: true }).categories
   assert.deepEqual(all.map(c => c.id), M.CATEGORY_ORDER)
-  assert.deepEqual(all.map(c => c.count), [0, 0, 0, 0, 1, 0, 0])
+  assert.deepEqual(all.map(c => c.count), [0, 0, 0, 0, 0, 1, 0, 0])
 })
 
 test("backgrounds: the screensaver accepts all non-image categories including videos, amiga and vibes", () => {
@@ -857,6 +857,27 @@ test("lookup: indexOfApplied matches copied theme image/video paths by basename 
   assert.equal(M.indexOfApplied(items, "/home/u/.config/omarchy/themes/tokyo-night/backgrounds/loops/city.mp4"), 4)
   assert.equal(M.indexOfApplied(items, "none"), -1)
   assert.equal(M.indexOfApplied(items, "text"), -1)
+})
+
+test("custom run and qml kinds: land in their own tabs, non-tunable, screensaver-eligible, clean preview plan", () => {
+  const tsv = [
+    row("custom", "my-cube", "My 3D Cube", "/p/cube.png", "", "my-cube", "0", "0", "0", "0", "animated"),
+    row("custom", "my-preview-cube", "Preview Cube", "/p/cube.png", "/s/cube/preview.webm", "my-preview-cube", "0", "0", "0", "0", "animated"),
+    row("qml", "orbit-qml", "Orbit QML", "/p/orbit.png", "", "orbit-qml", "0", "0", "0", "0", "native")
+  ].join("\n")
+  const { items, categories } = M.parseBackgroundRows(tsv)
+  assert.deepEqual(categories.map(c => c.id), ["native", "animated"])
+  assert.equal(M.parseBackgroundRows(row("qml", "q", "Q", "p")).items[0].category, "native")
+  assert.equal(items.length, 3)
+  assert.equal(M.tunable(items[0]), false)
+  assert.equal(M.tunable(items[2]), false)
+  assert.equal(M.canBeScreensaver(items[0]), true)
+  assert.equal(M.canBeScreensaver(items[2]), true)
+  assert.equal(M.previewPlan(items[0], rest).mode, "none")
+  assert.deepEqual(M.previewPlan(items[1], rest), { mode: "video", settleMs: 400 })
+  assert.deepEqual(M.previewPlan(items[2], rest), { mode: "web", settleMs: 250 })
+  assert.equal(M.cellsDaemonWanted(items[0], { opened: true, viewMode: "carousel" }), false)
+  assert.equal(M.cellsDaemonWanted(items[2], { opened: true, viewMode: "carousel" }), false)
 })
 
 console.log("\n" + passed + " passed, " + failures.length + " failed")

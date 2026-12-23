@@ -319,6 +319,229 @@ your own; run it from the scene's directory:
 OMARCHY_AMBIENT_SOURCE_DIR=. omarchy-ambient web --poster poster.png 4   # four seconds in
 ```
 
+## Native `run` sources in the visual selector (`Super+Ctrl+W`)
+
+Any user-created source in `~/.config/omarchy/ambient/sources/<id>/` with a
+`source.conf` and an executable `run` automatically appears in the **Animated**
+tab of `omarchy-ambient-selector` (`Super+Ctrl+W`) — whether `run` is a shell
+script or a compiled binary (C++/Qt Quick 3D, Rust, Godot, SDL, etc.).
+
+- Add `poster.png` (or `.jpg`, `.webp`) in the source directory for its card
+  thumbnail, and optionally `preview.webm` or `preview.mp4` for hover previews.
+- `placements` controls whether the source appears in background selection,
+  screensaver selection, or both.
+- Set `hidden=1` or `selector=false` in `source.conf` to keep a helper source
+  out of the visual selector.
+
+Example compiled C++/Qt Quick 3D source:
+
+```sh
+mkdir -p ~/.config/omarchy/ambient/sources/my-native-3d
+cd ~/.config/omarchy/ambient/sources/my-native-3d
+
+cat > source.conf <<'CONF'
+name=My Native 3D
+icon=󰆧
+description=Compiled Qt Quick 3D background
+order=30
+placements=background screensaver
+CONF
+
+cat > run <<'RUN'
+#!/bin/bash
+exec "$OMARCHY_AMBIENT_SOURCE_DIR/my-native-3d-bin" \
+  --output "$OMARCHY_AMBIENT_OUTPUT" \
+  --layer "$OMARCHY_AMBIENT_LAYER"
+RUN
+chmod +x run
+```
+
+## Qt Quick and Qt Quick 3D (`.qml`) scenes
+
+A directory with a `scene.qml` (or `main.qml`) and no `run` — or a loose
+`<id>.qml` file in `~/Wallpapers/QML` (`OMARCHY_AMBIENT_QML_DIR`) — is a native
+QML scene drawn by `omarchy-ambient-qml` on a `wlr-layer-shell` surface. It
+appears in the **Native** tab of the selector, runs in `session.slice` with
+`SIGSTOP`/`SIGCONT` occlusion pausing, and hot-reloads `colors.toml` live when
+the Omarchy theme changes.
+
+If a `.qml` scene imports `QtQuick3D` and `qt6-quick3d` is not installed yet,
+`omarchy-ambient check` reports it and starting the scene offers to install
+`qt6-quick3d` automatically.
+
+```sh
+mkdir -p ~/.config/omarchy/ambient/sources/prism-3d
+cd ~/.config/omarchy/ambient/sources/prism-3d
+
+cat > source.conf <<'CONF'
+name=Prism 3D
+icon=󰆧
+description=Rotating Qt Quick 3D torus in the active Omarchy theme colors
+placements=background screensaver
+fps=60
+CONF
+
+cat > scene.qml <<'QML'
+import QtQuick
+import QtQuick3D
+
+Item {
+    anchors.fill: parent
+
+    View3D {
+        anchors.fill: parent
+        environment: SceneEnvironment {
+            clearColor: ambient.theme.background
+            backgroundMode: SceneEnvironment.Color
+            antialiasingMode: SceneEnvironment.MSAA
+        }
+
+        PerspectiveCamera { position: Qt.vector3d(0, 0, 320) }
+        DirectionalLight { eulerRotation.x: -35; eulerRotation.y: 25 }
+
+        Model {
+            id: cube
+            source: "#Cube"
+            materials: PrincipledMaterial {
+                baseColor: ambient.theme.accent
+                roughness: 0.35
+                metalness: 0.2
+            }
+            NumberAnimation on eulerRotation.y {
+                from: 0; to: 360; duration: 12000; loops: Animation.Infinite
+            }
+        }
+    }
+
+    Connections {
+        target: ambient
+        function onResumed(pauseSeconds) {
+            // Optional hook after SIGSTOP/SIGCONT occlusion pause
+        }
+    }
+}
+QML
+
+omarchy-ambient check .
+omarchy-ambient qml --poster poster.png scene.qml
+omarchy-ambient start prism-3d
+```
+
+### The `ambient` QML context object
+
+Every QML scene receives a root `ambient` object:
+
+| Property / Method | Value |
+| - | - |
+| `ambient.theme` | Live map from `colors.toml`: `background`, `foreground`, `accent`, `cursor`, `color0`..`color15`, `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `mode` (`"dark"` / `"light"`). Updates live via `themeChanged` |
+| `ambient.settings` | Extra `key=value` entries from `source.conf` and `~/.config/omarchy/ambient/<id>.conf` (lowercased keys) |
+| `ambient.output`, `ambient.placement` | Target output name and `"background"` / `"screensaver"` |
+| `ambient.fps`, `ambient.onBattery` | Effective FPS limit (`0` = auto) and battery state |
+| `ambient.width`, `ambient.height`, `ambient.scale` | Surface geometry and device pixel ratio |
+| `ambient.clampDelta(dt)`, `ambient.maxDelta` | Clamps frame delta time (default `0.1` s) so animations do not jump |
+| `ambient.resumed(pauseSeconds)` | Signal emitted on `SIGCONT` after occlusion pause |
+| `ambient.tick(dt)`, `ambient.time` | Signal emitted once per frame at the frame rate in force (up to 60 with `fps=auto`), with `dt` already clamped, and the seconds of scene time so far. Animate from it rather than from a `NumberAnimation`: it is what makes `fps`, the battery limit and recordings work |
+| `ambient.drawn(dt)` | Signal emitted once per frame that reached the screen, with the seconds since the one before. `tick` can stay on time while the GPU is late, so judge speed by this one |
+| `ambient.pointer` | `x`, `y` (-1..1 on this output, y up), `inside`, `idleSeconds`; signals `pressed(x, y, button)` and `wheel(steps)`. On Hyprland it also follows the pointer over windows; presses only arrive from the bare desktop |
+| `ambient.gamepad` | The first game controller, hot-plugged: `connected`, `name`, `leftX`, `leftY`, `rightX`, `rightY` (-1..1, y up, dead zone applied), `leftTrigger`, `rightTrigger` (0..1), `held` (button names) and the signal `pressed(button)`: `a b x y l1 r1 l2 r2 l3 r3 select start up down left right`. Keyboards and mice are never opened |
+| `ambient.load.cpu` | How busy the CPU was over the last second, 0..1 |
+| `ambient.audio` | The music that is playing, all 0..1, smoothed and relative to how loud it has been lately: `level`, `bass`, `mid`, `treble`, `kick` (jumps on a beat and dies away), `energy` (the mood of the last seconds), `band(i)` for 16 bands from low to high, `spectrum` (the same as a `matrix4x4`: `spectrum[i / 4][i % 4]` in a shader), `playing`, and the signal `beat(strength)`. In silence everything is 0. It needs `pactl` and `parec` (`libpulse`) |
+
+Pointer, controller, load and audio each start on first use, so a scene that does
+not read them pays nothing.
+
+`ambient.audio` listens to the monitor of the default output, never to a
+microphone, and only while something plays: in silence a single idle
+`pactl subscribe` waits for a stream, so the sound card can go to sleep. Posters
+and recordings do not hear, and `audio=0` in the source's settings keeps a scene
+from listening at all.
+
+### The `Omarchy.Ambient` module
+
+`import Omarchy.Ambient` brings what the bundled Quick 3D scenes are made of:
+
+| Type | What it is |
+| - | - |
+| `ThemeColors` | The theme's colors as real `color` properties that ease from one theme to the next, lifted where too dark to glow; `light` is 0..1 |
+| `Pilot` | Pointer, controller and an idle autopilot merged into smoothed `steerX`, `steerY`, `orbitX`, `orbitY`, `boost`, `manual`, and the signals `fire(x, y)`, `cycle(step)`, `button(name)` |
+| `LogoGeometry` | The Omarchy mark as beveled geometry: `mark` (`"icon"` or `"wordmark"`), `depth`, `bevel`, `split`; `plain` for swarms of small copies |
+| `LogoMask`, `LogoCells` | The mark as a texture with its glow, and as a list of cells, for shaders |
+| `LogoSdf` | The distance to the mark's outline as a texture, `0.5 + cells / 8` and below 0.5 inside, for grooves, neon tubes and outlines that stay sharp up close |
+| `Copies` | An instance table for a `CustomMaterial` that places copies by `INSTANCE_INDEX` |
+| `GovernedView` | A `View3D` that lowers `quality` (2, 1, 0) and its resolution until the frame rate holds; `quality=low`, `medium` or `high` in the settings fixes it |
+| `Lens`, `Nebula` | The shared glow and antialiasing, and a sky of clouds and stars in the theme's colors |
+| `Flock` | Fish, or anything that schools: each one steers, turns and beats its tail on its own, keeps clear of the others and of what is in the way, flees a hand that comes fast and comes to look at one that rests |
+
+`Flock` is a simulation, not a displacement in a shader, so what the pointer does
+to it lasts: those it frightens dart off, scare their neighbors and take
+seconds to find their school again.
+
+```qml
+Flock {
+    id: shoal
+    low: Qt.vector3d(-20, -8, -10)      // the water they have
+    high: Qt.vector3d(20, 8, 8)
+    groups: [                            // one map per kind, numbered in this order
+        { count: 150, size: 0.9, speed: 3.4, schools: 3, unity: 0.8, bold: 0.3 },
+        { count: 4, size: 2, speed: 1.5, schools: 0, bold: 0.8, low: 0, high: 6 }
+    ]
+    obstacles: [Qt.vector4d(0, -2, 0, 4)]  // balls: x, y, z, radius
+    presence: pilot.manual               // how much there is a hand
+    reach: 5                             // from how far they mind it
+}
+Connections {
+    target: ambient
+    function onTick(dt) {
+        shoal.eye = camera.scenePosition;   // the hand is on the line from here
+        shoal.finger = scene.finger;        // to here
+        shoal.step(dt);
+    }
+}
+```
+
+`feed(point, flakes)` drops food, `scare(point, reach, strength)` frightens and
+`startle(strength)` makes some of them start, for a beat. A `CustomMaterial` draws
+them from `shoal.texture` with `texelFetch(poses, ivec2(first + INSTANCE_INDEX,
+row), 0)`:
+
+| Row | `xyz` | `w` |
+| - | - | - |
+| 0 | Place | Phase of the tail, in radians |
+| 1 | Heading | How hard it turns, -1..1 |
+| 2 | Speed over its cruising speed, effort of the tail 0..1, fright 0..1 | Length |
+| 3 | Not fish but food, 48 flakes: place | How much is left |
+
+A thousand fish cost about a millisecond per step. Set `eye` and `finger` from
+`onTick` as above: a binding on the camera is worked out again for every step of its
+move, for every material that reads it.
+
+[`sources/omarchy-monolith`](../sources/omarchy-monolith),
+[`omarchy-swarm`](../sources/omarchy-swarm),
+[`omarchy-hyperlane`](../sources/omarchy-hyperlane),
+[`omarchy-tiles`](../sources/omarchy-tiles),
+[`omarchy-tesseract`](../sources/omarchy-tesseract),
+[`event-horizon-3d`](../sources/event-horizon-3d),
+[`omarchy-downtown`](../sources/omarchy-downtown),
+[`omarchy-keys`](../sources/omarchy-keys),
+[`omarchy-quicksilver`](../sources/omarchy-quicksilver),
+[`omarchy-domino`](../sources/omarchy-domino),
+[`omarchy-neon`](../sources/omarchy-neon),
+[`omarchy-atlantis`](../sources/omarchy-atlantis),
+[`omarchy-ukiyo`](../sources/omarchy-ukiyo),
+[`omarchy-sakura`](../sources/omarchy-sakura) and
+[`omarchy-aquarium`](../sources/omarchy-aquarium) are built on it.
+
+### Posters and clips
+
+`--poster out.png` draws one frame on the GPU without showing a window;
+`--poster-ms` picks the moment. `--frames N` writes N raw RGBA frames to stdout,
+evenly spaced at `--fps` however long each takes to draw:
+
+```sh
+omarchy-ambient qml --frames 300 --fps 30 --size 1280x720 scene.qml |
+  ffmpeg -f rawvideo -pix_fmt rgba -s 1280x720 -r 30 -i - clip.mp4
+```
+
 ## Screensavers
 
 Add `screensaver` to `placements` and the source shows up in

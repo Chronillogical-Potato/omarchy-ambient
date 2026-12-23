@@ -47,6 +47,36 @@ Two come with it, Crystal Drift and Signal Field, running at up to 60 fps on AC 
 | ![Crystal Drift](sources/crystal-drift/poster.jpg) | ![Signal Field](sources/signal-field/poster.jpg) | ![Kyoto Nocturne](sources/kyoto-nocturne/poster.jpg) |
 | Crystal Drift *(Three.js)* | Signal Field *(Three.js)* | Kyoto Nocturne *(Native SVG Parallax)* |
 
+### Qt Quick 3D scenes
+
+Real 3D, drawn on the GPU by `omarchy-ambient-qml` and built around the Omarchy mark. All of them ease into a new theme live, move to the music that is playing, follow the pointer and a game controller, and fly themselves when nobody touches anything. They need `qt6-quick3d` and `layer-shell-qt`; starting one offers to install them.
+
+| | | |
+|---|---|---|
+| ![Monolith](sources/omarchy-monolith/poster.jpg) | ![Swarm](sources/omarchy-swarm/poster.jpg) | ![Hyperlane](sources/omarchy-hyperlane/poster.jpg) |
+| **Monolith**: the mark over a sea of 17,000 mirrors; shatter it | **Swarm**: 12,000 cubes that become the mark, its name, a planet, a galaxy, a tiled desktop | **Hyperlane**: full speed down a tunnel that spells Omarchy |
+| ![Tiling Cosmos](sources/omarchy-tiles/poster.jpg) | ![Fourth Shelf](sources/omarchy-tesseract/poster.jpg) | ![Event Horizon 3D](sources/event-horizon-3d/poster.jpg) |
+| **Tiling Cosmos**: windows that open, tile and swap in space, with the keys that do it | **Fourth Shelf**: a library folded through a true four-dimensional cube | **Event Horizon 3D**: a black hole that bends every ray of light, and every rock falling to it is the mark |
+| ![Ukiyo-e](sources/omarchy-ukiyo/poster.jpg) | ![Hanami](sources/omarchy-sakura/poster.jpg) | ![After Hours](sources/omarchy-neon/poster.jpg) |
+| **Ukiyo-e**: a woodblock print that moves; raise a great wave beside the torii | **Hanami**: a cherry tree in bloom whose petals fly up and draw the mark on the moon | **After Hours**: the sign in neon over a wet street; short it out |
+| ![Atlantis](sources/omarchy-atlantis/poster.jpg) | ![Aquarium 3D](sources/omarchy-aquarium/poster.jpg) | ![Downtown](sources/omarchy-downtown/poster.jpg) |
+| **Atlantis**: the mark alight in a drowned temple; the pointer carries a lantern the shoals come to or flee | **Aquarium 3D**: a planted tank where every fish swims on its own; hold still, move fast or feed them | **Downtown**: a city at night whose tallest blocks spell the mark; cause a blackout |
+| ![Super](sources/omarchy-keys/poster.jpg) | ![Quicksilver](sources/omarchy-quicksilver/poster.jpg) | ![Domino](sources/omarchy-domino/poster.jpg) |
+| **Super**: a keyboard that types the name; press any key | **Quicksilver**: the mark in liquid metal; melt it and it pulls itself together | **Domino**: big dominoes that topple one onto the next until they lie as the mark |
+
+| | Pointer | Controller |
+|---|---|---|
+| Steer, look around | move | left stick, right stick to orbit |
+| Fire: shatter, blast, wave, feed, next move | click the desktop | A |
+| Boost, brake | wheel | RT, LT |
+| Next shape, workspace or fold | right click | LB, RB |
+
+`quality=low`, `medium` or `high` in `~/.config/omarchy/ambient/<id>.conf` fixes the detail, which otherwise adapts to hold the frame rate. For music they listen to what the speakers play, never to a microphone, and only while something plays; `audio=0` turns it off.
+
+### ASCII scenes in the theme's colors
+
+With `omarchy-ttfx-layer` 0.5.4 or newer, every ASCII scene (Neon City, Event Horizon, the Sand Clocks, Matrix…) is drawn in the current theme's colors and eases into a new one live; a light theme turns it into ink on paper. `colors=original` in `~/.config/omarchy/ambient/<id>.conf` keeps the colors a scene was written in.
+
 ### Animated & 2.5D parallax SVG scenes
 
 Drop any layered `.svg` file (or a folder with `scene.svg`) into `~/Wallpapers/Web` — Inkscape and Figma artboards work out of the box. omarchy-ambient inspects it in ~1 ms and routes it automatically:
@@ -78,8 +108,8 @@ replaces OWE reversibly (with 1:1 `owe` CLI compatibility), and warms the
 selector caches. Remove it with the same command, ending in
 `| bash -s -- --uninstall` (which hands OWE and your shortcuts right back).
 After the install:
-- `Super+Ctrl+Space` or `Super+Ctrl+W` opens the unified **Backgrounds** selector (5 categories: **Images**, **Parallax**, **Videos**, **Animated**, **Web**)
-- `Super+Shift+Ctrl+Space` or `Super+Ctrl+T` opens the unified **Themes** selector (with live `colors.toml` palette swatches)
+- `Super+Ctrl+Space` or `Super+Ctrl+W` opens the unified **Backgrounds** selector (categories: **Images**, **Native** for Qt Quick and Qt Quick 3D scenes, **Parallax**, **Videos**, **Animated**, **Web**)
+- `Super+Shift+Ctrl+Space` or `Super+Ctrl+T` opens the unified **Themes** selector (with live `colors.toml` palette swatches); `B` there turns off the background change, so a theme you apply leaves your background as it is
 - `Tab` or `G` smoothly morphs between **Carousel** and **Tiles Grid**
 
 Updates and the uninstall only replace or remove files that are still as the

@@ -59,6 +59,8 @@ if [[ -x $root/build/omarchy-ambient-wpe ]]; then
   install -Dm755 "$root/build/omarchy-ambient-wpe" "$b/ambient/lib/omarchy-ambient/web/omarchy-ambient-wpe"
   strip "$b/ambient/lib/omarchy-ambient/web/omarchy-ambient-wpe" 2>/dev/null || true
 fi
+# install-core already placed the QML runner and its module.
+strip "$b/ambient/lib/omarchy-ambient/omarchy-ambient-qml" 2>/dev/null || true
 [[ -x $root/build/omarchy-ambient-jsgl ]] || { echo "make-bundle: missing omarchy-ambient-jsgl (install javascriptcoregtk-4.1, cairo, pango, libxml2, libxkbcommon)" >&2; exit 1; }
 if readelf -d "$root/build/omarchy-ambient-jsgl" 2>/dev/null | grep -qE '\(NEEDED\).*\[lib(webkit|gtk|gdk|gstreamer|pipewire|pulse|python)'; then
   echo "make-bundle: omarchy-ambient-jsgl unexpectedly links browser/audio/python libraries" >&2

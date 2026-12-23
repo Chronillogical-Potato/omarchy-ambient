@@ -2,7 +2,7 @@ PREFIX ?= /usr/local
 DESTDIR ?=
 # The selector plugin loads from a directory named after it: the shell caches
 # QML by path, so a new release must not reuse the old one.
-VERSION ?= 0.9.5
+VERSION ?= 0.9.6
 
 BUILD := build
 VENDOR := vendor/gtk4-layer-shell
@@ -126,6 +126,15 @@ NATIVE := $(BUILD)/native/libambientcells.so
 QT_MODULES := Qt6Quick Qt6Qml Qt6Gui
 QT_LIBEXEC ?= /usr/lib/qt6
 HAVE_QT := $(shell pkg-config --exists $(QT_MODULES) 2>/dev/null && [ -x $(QT_LIBEXEC)/moc ] && [ -x $(QT_LIBEXEC)/rcc ] && [ -x $(QT_LIBEXEC)/bin/qsb ] && echo yes)
+
+# Native Qt Quick / Qt Quick 3D drop-in scene runner (no compile-time Qt6Quick3D link).
+QML_BIN := $(BUILD)/omarchy-ambient-qml
+QML_SRC := qml/omarchy-ambient-qml.cpp
+QML_HDR := qml/ambient_input.h qml/flock.h
+QML_MOC := $(BUILD)/omarchy-ambient-qml.moc
+QML_HDR_MOC := $(BUILD)/moc_ambient_input.cpp $(BUILD)/moc_flock.cpp
+QML_MODULES := Qt6Quick Qt6Qml Qt6Gui Qt6Core
+HAVE_QML := $(shell pkg-config --exists $(QML_MODULES) 2>/dev/null && [ -x $(QT_LIBEXEC)/moc ] && [ -f /usr/include/LayerShellQt/window.h ] && (ldconfig -p 2>/dev/null | grep -q libLayerShellQtInterface || [ -e /usr/lib/libLayerShellQtInterface.so ] || [ -e /usr/local/lib/libLayerShellQtInterface.so ]) && echo yes)
 PLUGIN_DIR = $(DESTDIR)$(PREFIX)/share/omarchy-ambient/plugin
 # The selector card shader ships compiled beside its source, so the plugin
 # installs without Qt's shader tools; with them, it is rebuilt when it changes.
@@ -141,7 +150,7 @@ else
 MORPH_QSB := $(MORPH_QSB_PREBUILT)
 endif
 
-all: $(LAYER) $(DISMISS) $(SVG) $(GL) $(SELECTOR_BIN) web jsgl video vdirect wpe native shaders
+all: $(LAYER) $(DISMISS) $(SVG) $(GL) $(SELECTOR_BIN) web jsgl qml video vdirect wpe native shaders
 
 $(BUILD):
 	mkdir -p $@
@@ -244,6 +253,25 @@ $(SELECTOR_BIN): $(SELECTOR_SRC) | $(BUILD)
 		echo "$@ must not link Python:" >&2; \
 		readelf -d $@ | grep NEEDED >&2; rm -f $@; exit 1; fi
 
+ifeq ($(HAVE_QML),yes)
+qml: $(QML_BIN)
+else
+qml:
+	@echo "No Qt 6 Quick/Qml/LayerShellQt development files: omarchy-ambient-qml unavailable" >&2
+endif
+
+$(QML_MOC): $(QML_SRC) | $(BUILD)
+	$(QT_LIBEXEC)/moc $(shell pkg-config --cflags $(QML_MODULES) 2>/dev/null) $(QML_SRC) -o $@
+
+$(QML_HDR_MOC): $(BUILD)/moc_%.cpp: qml/%.h | $(BUILD)
+	$(QT_LIBEXEC)/moc $(shell pkg-config --cflags $(QML_MODULES) 2>/dev/null) -p ../qml $< -o $@
+
+$(QML_BIN): $(QML_SRC) $(QML_HDR) $(QML_MOC) $(QML_HDR_MOC) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -std=c++17 -fPIC -Wall -Wextra -Wno-unused-parameter -I$(BUILD) $(shell pkg-config --cflags $(QML_MODULES)) $(QML_SRC) -o $@ $(LDFLAGS) -Wl,--as-needed $(shell pkg-config --libs $(QML_MODULES)) -lLayerShellQtInterface
+	@if command -v readelf >/dev/null 2>&1 && readelf -d $@ | grep NEEDED | grep -Eq 'Qt6Quick3D|libpython'; then \
+		echo "$@ must not link Qt6Quick3D or Python:" >&2; \
+		readelf -d $@ | grep NEEDED >&2; rm -f $@; exit 1; fi
+
 # The GPU painter for the carousel previews. Without Qt's development files
 # and shader tools the carousel draws them with Canvas instead.
 ifeq ($(HAVE_QT),yes)
@@ -273,12 +301,17 @@ endif
 
 install: install-core install-selector
 
-install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) web jsgl video vdirect wpe
+install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) web jsgl qml video vdirect wpe
 	install -Dm755 bin/omarchy-ambient $(DESTDIR)$(PREFIX)/bin/omarchy-ambient
 	install -Dm755 $(LAYER) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-layer.so
 	install -Dm755 $(DISMISS) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-dismiss
 	install -Dm755 $(SVG) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/svg/omarchy-ambient-svg
 	install -Dm755 $(GL) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/gl/omarchy-ambient-gl
+	if [ -x $(QML_BIN) ]; then \
+		install -Dm755 $(QML_BIN) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/omarchy-ambient-qml; \
+		mkdir -p $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/qml-modules/Omarchy/Ambient; \
+		install -m644 qml/modules/Omarchy/Ambient/* $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/qml-modules/Omarchy/Ambient/; \
+	fi
 	if [ -x $(VIDEO) ]; then \
 		install -Dm755 $(VIDEO) $(DESTDIR)$(PREFIX)/lib/omarchy-ambient/video/omarchy-ambient-video; \
 	fi
@@ -307,6 +340,9 @@ install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) web jsgl video vdirect wpe
 		done; \
 		for f in source.conf index.html scene.js scene.svg poster.jpg; do \
 			if [ -f "$$d$$f" ]; then install -Dm644 "$$d$$f" "$(DESTDIR)$(PREFIX)/share/omarchy-ambient/sources/$$name/$$f" || exit 1; fi; \
+		done; \
+		for f in "$$d"*.qml "$$d"*.js "$$d"*.vert "$$d"*.frag; do \
+			if [ -f "$$f" ]; then install -m644 "$$f" "$(DESTDIR)$(PREFIX)/share/omarchy-ambient/sources/$$name/" || exit 1; fi; \
 		done; \
 	done
 	# The native HTML scene host, the runtime it puts in front of scenes,
@@ -374,4 +410,4 @@ test:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all web jsgl video vdirect wpe native shaders install install-core install-selector uninstall test clean
+.PHONY: all web jsgl qml video vdirect wpe native shaders install install-core install-selector uninstall test clean

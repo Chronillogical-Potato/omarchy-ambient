@@ -747,6 +747,7 @@ Item {
       energySaverRead.running = true
       currentBothProc.running = true
     } else {
+      themeBackgroundRead.running = true
       root.currentResolved = true
     }
     Qt.callLater(() => { if (root.opened) keyHandler.forceActiveFocus() })
@@ -904,7 +905,7 @@ Item {
     if (root.posterAsked || posterProc.running) return
     for (var i = 0; i < root.currentItems.length; i++) {
       var item = root.currentItems[i]
-      if (root.themesMode ? SelectorModel.needsThemeThumb(item) : (item.kind === "video" && !item.preview)) {
+      if (root.themesMode ? SelectorModel.needsThemeThumb(item) : ((item.kind === "video" || item.kind === "qml") && !item.preview)) {
         root.posterAsked = true
         posterProc.command = [root.scriptPath("bin/select"), root.themesMode ? "--cache-theme-thumbs" : "--cache-posters"]
         posterProc.running = true
@@ -1031,6 +1032,12 @@ Item {
   function toggleEnergySaver() {
     root.energySaver=!root.energySaver
     Quickshell.execDetached([root.scriptPath("bin/select"),"--energy-saver",root.energySaver ? "on" : "off"])
+  }
+  // Whether applying a theme brings its background along.
+  property bool themeBackground: true
+  function toggleThemeBackground() {
+    root.themeBackground=!root.themeBackground
+    Quickshell.execDetached([root.scriptPath("bin/select"),"--theme-background",root.themeBackground ? "on" : "off"])
   }
   function stepResolution(delta) {
     const item=root.currentItems[root.selectedIndex]
@@ -1162,7 +1169,7 @@ Item {
   function applyCurrent() {
     const item=root.currentItems[root.selectedIndex]
     if (root.themesMode) {
-      if (item) Quickshell.execDetached([root.scriptPath("bin/select"),"--apply-theme",item.id])
+      if (item) Quickshell.execDetached([root.scriptPath("bin/select"),"--apply-theme",item.id,root.themeBackground ? "on" : "off"])
       root.opened=false
       return
     }
@@ -1354,6 +1361,14 @@ Item {
   }
 
   Process {
+    id: themeBackgroundRead
+    command: [root.scriptPath("bin/select"),"--theme-background-get"]
+    stdout: StdioCollector {
+      onStreamFinished: root.themeBackground=this.text.trim()!=="0"
+    }
+  }
+
+  Process {
     id: energySaverRead
     command: [root.scriptPath("bin/select"),"--energy-saver-get"]
     stdout: StdioCollector {
@@ -1496,6 +1511,11 @@ Item {
 
     const text = event.text
     const printable = !!text && text.length === 1 && text >= " " && text !== "\x7f"
+    // Before anything is typed; "/" first filters for a name that starts with b.
+    if (root.themesMode && key === Qt.Key_B && !root.filterFocused && !root.filterText) {
+      if (!event.isAutoRepeat) root.toggleThemeBackground()
+      return true
+    }
     // Themes filter as soon as a letter is typed; backgrounds after "/".
     if (root.filterFocused || (root.themesMode && printable && /[^\s\/+\-=_*]/.test(text))) {
       if (!printable) return false
@@ -1546,6 +1566,7 @@ Item {
       list.push({ text: "t test", color: ssOk ? fg : off })
       list.push({ text: "T ss test", color: fg })
     }
+    if (root.themesMode) list.push({ text: "B background " + (root.themeBackground ? "on" : "off"), color: root.themeBackground ? on : off })
     list.push({ text: "tab " + (tiles ? "carousel" : "tiles"), color: fg })
     list.push({ text: root.themesMode ? "type to filter" : "/ filter", color: root.filterFocused || root.filterText ? on : fg })
     if (root.themesMode && root.selectedItem && root.selectedItem.deletable === true) list.push({ text: "del delete", color: fg })

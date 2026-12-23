@@ -73,11 +73,14 @@ constexpr int THEME_THUMB_HIDPI_QUALITY = 88;
 constexpr long long LOW_MEM_THRESHOLD_KB = 2621440LL;
 
 const std::vector<std::string> GL_SCENES = {"crystal-drift", "signal-field"};
+const std::vector<std::string> INTERNAL_META_SOURCES = {
+    "video", "vibes", "amiga", "ttfx", "screensaver"
+};
 const std::vector<std::string> BG_CATEGORIES = {
-    "images", "parallax", "videos", "animated", "web", "amiga", "vibes"
+    "images", "native", "parallax", "videos", "animated", "web", "amiga", "vibes"
 };
 const std::vector<std::string> SHADER_EXTS = {".frag", ".glsl"};
-const std::vector<std::string> LOOSE_EXTS = {".html", ".svg", ".frag", ".glsl"};
+const std::vector<std::string> LOOSE_EXTS = {".html", ".svg", ".qml", ".frag", ".glsl"};
 
 const std::vector<std::string> IMAGE_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp"
@@ -1481,6 +1484,7 @@ struct SelectorEnv {
     fs::path posters;
     std::vector<fs::path> source_dirs;
     fs::path parallax_dir;
+    fs::path qml_dir;
     fs::path images_dir;
     fs::path videos_dir;
     fs::path web_dir;
@@ -1500,9 +1504,11 @@ struct SelectorEnv {
     fs::path fps_counter;
     fs::path web_cache;
     fs::path web_posters;
+    fs::path qml_posters;
 
     // Optional overrides for deterministic self-tests:
     std::optional<std::optional<fs::path>> gl_bin_override;
+    std::optional<std::optional<fs::path>> qml_bin_override;
     std::optional<std::unordered_set<std::string>> dt_compat_override;
 
     // Per-operation memoization caches:
@@ -1513,6 +1519,7 @@ struct SelectorEnv {
     std::unordered_map<std::string, std::vector<std::string>> raw_conf_lines_cache;
     std::unordered_map<std::string, std::string> scene_name_cache;
     std::optional<std::optional<fs::path>> gl_bin_cached;
+    std::optional<std::optional<fs::path>> qml_bin_cached;
     std::optional<bool> has_layer_learned_cached;
     std::optional<std::string> theme_name_cached;
     std::optional<JsonValue> catalog_cached;
@@ -1525,6 +1532,7 @@ struct SelectorEnv {
         raw_conf_lines_cache.clear();
         scene_name_cache.clear();
         gl_bin_cached.reset();
+        qml_bin_cached.reset();
         has_layer_learned_cached.reset();
         theme_name_cached.reset();
         catalog_cached.reset();
@@ -1571,6 +1579,9 @@ struct SelectorEnv {
         e.parallax_dir = env_str("OMARCHY_AMBIENT_PARALLAX_DIR").empty()
             ? (e.home / "Wallpapers/Parallax")
             : norm_path(fs::path(env_str("OMARCHY_AMBIENT_PARALLAX_DIR")));
+        e.qml_dir = env_str("OMARCHY_AMBIENT_QML_DIR").empty()
+            ? (e.home / "Wallpapers/QML")
+            : norm_path(fs::path(env_str("OMARCHY_AMBIENT_QML_DIR")));
         e.images_dir = env_str("OMARCHY_AMBIENT_IMAGES_DIR").empty()
             ? (e.home / "Wallpapers/Images")
             : norm_path(fs::path(env_str("OMARCHY_AMBIENT_IMAGES_DIR")));
@@ -1597,6 +1608,7 @@ struct SelectorEnv {
         e.fps_counter = e.layer_cache / "show-fps";
         e.web_cache = xdg_cache / "omarchy-ambient/web";
         e.web_posters = e.web_cache / "posters";
+        e.qml_posters = xdg_cache / "omarchy-ambient/qml/posters";
 
         // Resolve catalog.json across sibling, repo build/, and installed layouts.
         std::vector<fs::path> cat_candidates;
@@ -1717,6 +1729,49 @@ bool have_gl_bin(SelectorEnv& env) {
     return find_gl_bin(env).has_value();
 }
 
+std::optional<fs::path> find_qml_bin(SelectorEnv& env) {
+    if (env.qml_bin_override.has_value()) return *env.qml_bin_override;
+    if (env.qml_bin_cached.has_value()) return *env.qml_bin_cached;
+
+    const char* env_qml = std::getenv("OMARCHY_AMBIENT_QML_BIN");
+    if (env_qml != nullptr) {
+        std::optional<fs::path> out;
+        if (*env_qml && ::access(env_qml, X_OK) == 0) {
+            out = norm_path(fs::path(env_qml));
+        }
+        env.qml_bin_cached = out;
+        return out;
+    }
+
+    std::vector<fs::path> candidates;
+    std::string lib_env = env_str("OMARCHY_AMBIENT_LIB");
+    if (!lib_env.empty()) {
+        candidates.push_back(norm_path(fs::path(lib_env)) / "omarchy-ambient-qml");
+    }
+    fs::path p1 = path_parent(env.exe_dir);
+    fs::path p2 = path_parent(p1);
+    fs::path p3 = path_parent(p2);
+    candidates.push_back(env.exe_dir / "omarchy-ambient-qml");
+    candidates.push_back(p1 / "omarchy-ambient-qml");
+    candidates.push_back(p1 / "build/omarchy-ambient-qml");
+    candidates.push_back(p1 / "lib/omarchy-ambient/omarchy-ambient-qml");
+    candidates.push_back(p2 / "build/omarchy-ambient-qml");
+    candidates.push_back(p2 / "lib/omarchy-ambient/omarchy-ambient-qml");
+    candidates.push_back(p3 / "lib/omarchy-ambient/omarchy-ambient-qml");
+    candidates.push_back(env.home / ".local/lib/omarchy-ambient/omarchy-ambient-qml");
+    candidates.push_back("/usr/lib/omarchy-ambient/omarchy-ambient-qml");
+    candidates.push_back("/usr/local/lib/omarchy-ambient/omarchy-ambient-qml");
+
+    for (const auto& c : candidates) {
+        if (is_reg_file(c) && ::access(c.c_str(), X_OK) == 0) {
+            env.qml_bin_cached = c;
+            return c;
+        }
+    }
+    env.qml_bin_cached = std::nullopt;
+    return std::nullopt;
+}
+
 const JsonValue& load_catalog_json(SelectorEnv& env) {
     if (env.catalog_cached.has_value()) return *env.catalog_cached;
     auto text = read_file_opt(env.catalog);
@@ -1832,9 +1887,10 @@ const std::map<std::string, std::string>& user_conf_lines(SelectorEnv& env, cons
 
 std::vector<fs::path> source_roots(const SelectorEnv& env) {
     std::vector<fs::path> roots;
-    roots.reserve(3 + env.source_dirs.size());
+    roots.reserve(4 + env.source_dirs.size());
     roots.push_back(env.config / "sources");
     roots.push_back(env.parallax_dir);
+    roots.push_back(env.qml_dir);
     roots.push_back(env.web_dir);
     for (const auto& d : env.source_dirs) roots.push_back(d);
     return roots;
@@ -1844,7 +1900,7 @@ std::string dir_shader(const std::unordered_set<std::string>& sfiles) {
     if (sfiles.count("shader.frag")) return "shader.frag";
     if (sfiles.count("shader.glsl")) return "shader.glsl";
     for (const auto& n : sfiles) {
-        if (!starts_with(n, ".") && (ends_with(n, ".html") || ends_with(n, ".svg"))) {
+        if (!starts_with(n, ".") && (ends_with(n, ".html") || ends_with(n, ".svg") || ends_with(n, ".qml"))) {
             return "";
         }
     }
@@ -1860,6 +1916,8 @@ std::string dir_shader(const std::unordered_set<std::string>& sfiles) {
 bool has_scene_files(const std::unordered_set<std::string>& sfiles) {
     return sfiles.count("index.html") > 0 ||
            sfiles.count("scene.svg") > 0 ||
+           sfiles.count("scene.qml") > 0 ||
+           sfiles.count("main.qml") > 0 ||
            !dir_shader(sfiles).empty();
 }
 
@@ -1954,16 +2012,21 @@ std::map<std::string, std::string> scene_settings(SelectorEnv& env, const std::s
         if (loose) {
             if (dl.files.count(source + ".html")) page = source + ".html";
             else if (dl.files.count(source + ".svg")) page = source + ".svg";
+            else if (dl.files.count(source + ".qml")) page = source + ".qml";
             plain = true;
         } else if (dl.files.count("source.conf") == 0 &&
                    dl.exists.count("run") == 0 &&
                    has_scene_files(dl.files)) {
             if (dl.files.count("index.html")) page = "index.html";
             else if (dl.files.count("scene.svg")) page = "scene.svg";
+            else if (dl.files.count("scene.qml")) page = "scene.qml";
+            else if (dl.files.count("main.qml")) page = "main.qml";
             plain = true;
         }
         if (plain) {
-            std::string title = page.empty() ? "" : page_title(directory / page);
+            std::string title = (!page.empty() && !ends_with_ci(page, ".qml"))
+                ? page_title(directory / page)
+                : "";
             base["name"] = title.empty() ? source : title;
             base["fps"] = "30";
             base["placements"] = "background screensaver";
@@ -2001,9 +2064,9 @@ std::string resolved_scene_page(
 {
     const auto& dfiles = dir_listing(env, directory).files;
     if (loose) {
-        if (!dfiles.count(source + ".html") && dfiles.count(source + ".svg")) {
-            return source + ".svg";
-        }
+        if (dfiles.count(source + ".html")) return source + ".html";
+        if (dfiles.count(source + ".svg")) return source + ".svg";
+        if (dfiles.count(source + ".qml")) return source + ".qml";
         return source + ".html";
     }
     std::map<std::string, std::string> local_conf;
@@ -2015,6 +2078,8 @@ std::string resolved_scene_page(
     if (!page.empty()) return page;
     if (dfiles.count("index.html")) return "index.html";
     if (dfiles.count("scene.svg")) return "scene.svg";
+    if (dfiles.count("scene.qml")) return "scene.qml";
+    if (dfiles.count("main.qml")) return "main.qml";
     return "index.html";
 }
 
@@ -2024,7 +2089,9 @@ bool has_page(SelectorEnv& env, const std::string& source) {
     const auto& [directory, loose] = *where;
     const auto& dl = dir_listing(env, directory);
     if (loose) {
-        return dl.files.count(source + ".html") > 0 || dl.files.count(source + ".svg") > 0;
+        return dl.files.count(source + ".html") > 0 ||
+               dl.files.count(source + ".svg") > 0 ||
+               dl.files.count(source + ".qml") > 0;
     }
     if (dl.exists.count("run") > 0) return false;
     auto conf = scene_settings(env, source);
@@ -2035,7 +2102,63 @@ bool has_page(SelectorEnv& env, const std::string& source) {
             ? (dl.files.count(page) > 0)
             : is_reg_file(directory / page);
     }
-    return dl.files.count("index.html") > 0 || dl.files.count("scene.svg") > 0;
+    return dl.files.count("index.html") > 0 ||
+           dl.files.count("scene.svg") > 0 ||
+           dl.files.count("scene.qml") > 0 ||
+           dl.files.count("main.qml") > 0;
+}
+
+std::optional<fs::path> scene_qml(SelectorEnv& env, const std::string& source) {
+    auto where = locate(env, source);
+    if (!where) return std::nullopt;
+    const auto& [directory, loose] = *where;
+    const auto& dl = dir_listing(env, directory);
+    if (loose) {
+        if (dl.files.count(source + ".qml")) return directory / (source + ".qml");
+        return std::nullopt;
+    }
+    if (dl.exists.count("run") > 0) return std::nullopt;
+    auto conf = scene_settings(env, source);
+    if (!map_get(conf, "url").empty()) return std::nullopt;
+    std::string page = resolved_scene_page(env, source, directory, false, &conf);
+    if (!ends_with_ci(page, ".qml")) return std::nullopt;
+    fs::path qml_file = directory / page;
+    bool exists = (page.find('/') == std::string::npos)
+        ? (dl.files.count(page) > 0)
+        : is_reg_file(qml_file);
+    if (!exists) return std::nullopt;
+    return qml_file;
+}
+
+bool is_qml_scene(SelectorEnv& env, const std::string& source) {
+    return scene_qml(env, source).has_value();
+}
+
+bool is_hidden_in_selector(const std::map<std::string, std::string>& conf) {
+    std::string hidden = to_lower(map_get(conf, "hidden"));
+    if (hidden == "1" || hidden == "true" || hidden == "yes" || hidden == "on") {
+        return true;
+    }
+    auto it = conf.find("selector");
+    if (it != conf.end()) {
+        std::string sel = to_lower(it->second);
+        if (sel == "0" || sel == "false" || sel == "no" || sel == "off") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_custom_run_source(SelectorEnv& env, const std::string& source) {
+    if (contains_str(INTERNAL_META_SOURCES, source)) return false;
+    auto where = locate(env, source);
+    if (!where || where->second) return false;
+    const fs::path& directory = where->first;
+    const auto& dl = dir_listing(env, directory);
+    if (dl.files.count("source.conf") == 0) return false;
+    if (dl.exists.count("run") == 0) return false;
+    fs::path run_path = directory / "run";
+    return !is_dir_follow(run_path) && ::access(run_path.c_str(), X_OK) == 0;
 }
 
 std::optional<fs::path> scene_shader(SelectorEnv& env, const std::string& source) {
@@ -2197,6 +2320,9 @@ std::string poster_of(SelectorEnv& env, const std::string& source) {
         }
     }
     std::string wp_name = source + ".png";
+    if (dir_listing(env, env.qml_posters).files.count(wp_name)) {
+        return (env.qml_posters / wp_name).string();
+    }
     if (dir_listing(env, env.web_posters).files.count(wp_name)) {
         return (env.web_posters / wp_name).string();
     }
@@ -2630,6 +2756,8 @@ ChoiceItem make_scene_item(
 }
 
 struct PartitionedScenes {
+    /// Qt Quick and Qt Quick 3D scenes, drawn by omarchy-ambient-qml.
+    std::vector<ChoiceItem> native_items;
     std::vector<ChoiceItem> parallax;
     std::vector<ChoiceItem> gl_items;
     std::vector<ChoiceItem> web_items;
@@ -2644,12 +2772,26 @@ PartitionedScenes partition_custom_scenes(SelectorEnv& env, const JsonValue& cat
     PartitionedScenes out;
 
     for (const auto& source : source_ids(env)) {
-        if (listed.count(source) || !is_web(env, source)) continue;
+        if (listed.count(source)) continue;
+        const bool qml = is_qml_scene(env, source);
+        const bool web = !qml && is_web(env, source);
+        const bool custom_run = !qml && !web && is_custom_run_source(env, source);
+        if (!qml && !web && !custom_run) continue;
+
         auto conf = scene_settings(env, source);
+        if (is_hidden_in_selector(conf)) continue;
         auto placements = split_ws(map_get(conf, "placements", "background"));
         if (!contains_str(placements, wanted)) continue;
 
-        if (is_gl_scene(env, source)) {
+        if (qml) {
+            ChoiceItem item = make_scene_item(env, source, "qml", conf);
+            item.category = "native";
+            out.native_items.push_back(std::move(item));
+        } else if (custom_run) {
+            ChoiceItem item = make_scene_item(env, source, "custom", conf);
+            item.category = "animated";
+            out.gl_items.push_back(std::move(item));
+        } else if (is_gl_scene(env, source)) {
             ChoiceItem item = make_scene_item(env, source, "gl", conf);
             item.category = "animated";
             out.gl_items.push_back(std::move(item));
@@ -2672,6 +2814,7 @@ PartitionedScenes partition_custom_scenes(SelectorEnv& env, const JsonValue& cat
         if (a.order != b.order) return a.order < b.order;
         return a.label < b.label;
     };
+    std::sort(out.native_items.begin(), out.native_items.end(), cmp);
     std::sort(out.parallax.begin(), out.parallax.end(), cmp);
     std::sort(out.gl_items.begin(), out.gl_items.end(), cmp);
     std::sort(out.web_items.begin(), out.web_items.end(), cmp);
@@ -2686,32 +2829,17 @@ std::vector<ChoiceItem> web_scenes(SelectorEnv& env, const JsonValue& catalog) {
     std::string wanted = for_screensaver(env) ? "screensaver" : "background";
     std::vector<ChoiceItem> out;
     for (const auto& source : source_ids(env)) {
-        if (listed.count(source) || !is_web(env, source)) continue;
+        if (listed.count(source)) continue;
+        const bool qml = is_qml_scene(env, source);
+        const bool web = !qml && is_web(env, source);
+        const bool custom_run = !qml && !web && is_custom_run_source(env, source);
+        if (!qml && !web && !custom_run) continue;
         auto conf = scene_settings(env, source);
+        if (is_hidden_in_selector(conf)) continue;
         auto placements = split_ws(map_get(conf, "placements", "background"));
         if (!contains_str(placements, wanted)) continue;
-        auto where = locate(env, source);
-        const fs::path& directory = where->first;
-        bool loose = where->second;
-        const auto& dfiles = dir_listing(env, directory).files;
-        std::string media;
-        if (!loose) {
-            if (dfiles.count("preview.webm")) media = (directory / "preview.webm").string();
-            else if (dfiles.count("preview.mp4")) media = (directory / "preview.mp4").string();
-        }
-        int order = try_parse_int(map_get(conf, "order", "50")).value_or(50);
-        std::string name = map_get(conf, "name");
-        ChoiceItem item;
-        item.id = source;
-        item.label = name.empty() ? source : name;
-        item.source = source;
-        item.choice = "";
-        item.kind = "web";
-        item.poster = poster_of(env, source);
-        item.media = std::move(media);
-        item.order = order;
-        item.has_order = true;
-        out.push_back(std::move(item));
+        std::string kind = qml ? "qml" : (custom_run ? "custom" : "web");
+        out.push_back(make_scene_item(env, source, kind, conf));
     }
     std::sort(out.begin(), out.end(), [](const ChoiceItem& a, const ChoiceItem& b) {
         if (a.order != b.order) return a.order < b.order;
@@ -2966,9 +3094,10 @@ std::vector<ChoiceItem> choices(SelectorEnv& env, const std::string& category) {
     }
     if (category == "images") return discover_images(env);
     if (category == "videos") return discover_videos(env);
-    if (category == "parallax" || category == "animated" || category == "web") {
+    if (category == "native" || category == "parallax" || category == "animated" || category == "web") {
         const JsonValue& cat = load_catalog_json(env);
         auto part = partition_custom_scenes(env, cat);
+        if (category == "native") return part.native_items;
         if (category == "parallax") return part.parallax;
         if (category == "web") return part.web_items;
         return discover_animated(env, cat, part.gl_items);
@@ -2983,11 +3112,12 @@ std::vector<ChoiceItem> choices(SelectorEnv& env, const std::string& category) {
         auto vibs = discover_vibes(env);
 
         std::vector<ChoiceItem> out;
-        out.reserve(imgs.size() + part.parallax.size() + vids.size() + anim.size() + part.web_items.size() + amig.size() + vibs.size());
+        out.reserve(imgs.size() + part.native_items.size() + part.parallax.size() + vids.size() + anim.size() + part.web_items.size() + amig.size() + vibs.size());
         auto append_vec = [&](std::vector<ChoiceItem>& v) {
             for (auto& x : v) out.push_back(std::move(x));
         };
         append_vec(imgs);
+        append_vec(part.native_items);
         append_vec(part.parallax);
         append_vec(vids);
         append_vec(anim);
@@ -3512,14 +3642,24 @@ const ThemeEntry* match_theme_by_name(const std::vector<ThemeEntry>& themes, con
     return nullptr;
 }
 
-void apply_theme(const SelectorEnv& env, const std::string& name) {
+// "off" in theme-background: a theme picked here leaves the background alone.
+bool theme_changes_background(const SelectorEnv& env) {
+    auto txt = read_file_opt(env.config / "theme-background");
+    return !txt || trim(*txt) != "off";
+}
+
+void apply_theme(const SelectorEnv& env, const std::string& name, bool change_background) {
     auto themes = list_themes(env);
     const ThemeEntry* hit = match_theme_by_name(themes, name);
     if (!hit) throw SelectorError("unknown theme: " + name);
+    if (!change_background) {
+        run_cmd({env.ambient, "theme-set", "--keep-background", hit->id});
+        return;
+    }
     if (path_exists_follow(env.state_dir / "ambient")) {
         spawn_and_wait({env.ambient, "stop"}, false, true, true);
     }
-    run_cmd({"omarchy-theme-set", hit->id});
+    run_cmd({env.ambient, "theme-set", hit->id});
 }
 
 void delete_theme(const SelectorEnv& env, const std::string& name) {
@@ -3910,6 +4050,7 @@ std::string current_tab_for(SelectorEnv& env, bool screensaver_target) {
         if (source == "amiga") return "amiga";
         if (source == "vibes") return "vibes";
         if (source == "video") return "videos";
+        if (is_qml_scene(env, source)) return "native";
         if (is_gl_scene(env, source)) return "animated";
         if (is_parallax_scene(env, source)) return "parallax";
         if (is_web(env, source)) return "web";
@@ -3927,6 +4068,7 @@ std::string current_tab_for(SelectorEnv& env, bool screensaver_target) {
         for (const auto& entry : cat.arr_val) {
             if (entry.get_str("source") == source) return "animated";
         }
+        if (is_qml_scene(env, source)) return "native";
         if (is_gl_scene(env, source)) return "animated";
         if (is_parallax_scene(env, source)) return "parallax";
         if (is_web(env, source)) return "web";
@@ -4071,7 +4213,7 @@ void apply_category_item(
         apply_item(env, "videos", it);
         return;
     }
-    if (category != "parallax" && category != "animated" &&
+    if (category != "native" && category != "parallax" && category != "animated" &&
         category != "web" && category != "amiga" && category != "vibes" && category != "all") {
         throw SelectorError("unknown category: " + category);
     }
@@ -4118,7 +4260,7 @@ void test_category_item(SelectorEnv& env, const std::string& category, const std
     if (category == "videos" || category == "video") {
         exec_replace({env.ambient, "screensaver", "video", item_id});
     }
-    if (category != "parallax" && category != "animated" &&
+    if (category != "native" && category != "parallax" && category != "animated" &&
         category != "web" && category != "amiga" && category != "vibes" && category != "all") {
         throw SelectorError("unknown category: " + category);
     }
@@ -4441,9 +4583,46 @@ void cache_video_posters(SelectorEnv& env) {
     }
 }
 
+void cache_qml_posters(SelectorEnv& env) {
+    auto qbin = find_qml_bin(env);
+    if (!qbin) return;
+    // Qt's offscreen platform has no GPU, so a View3D comes out blank there. The
+    // runner draws a poster on the session's GPU without opening a window;
+    // offscreen stands in where there is no session to reach.
+    std::vector<std::string> platforms = {"offscreen"};
+    if (!env_str("WAYLAND_DISPLAY").empty()) platforms.insert(platforms.begin(), "wayland");
+    for (const auto& i : choices(env, "native")) {
+        if (i.kind != "qml" || !i.poster.empty()) continue;
+        auto qfile = scene_qml(env, i.source);
+        if (!qfile) continue;
+        ensure_dirs(env.qml_posters);
+        fs::path dest = env.qml_posters / (i.source + ".png");
+        fs::path tmp = env.qml_posters / (i.source + ".tmp." + std::to_string(::getpid()) + ".png");
+        int rc = 1;
+        for (const auto& platform : platforms) {
+            rc = spawn_and_wait(
+                {qbin->string(), "--scene", qfile->string(), "--poster", tmp.string(), "--size", "768x432"},
+                false, true, true, {{"QT_QPA_PLATFORM", platform}});
+            if (rc == 0 && is_reg_file(tmp)) break;
+        }
+        if (rc == 0 && is_reg_file(tmp)) {
+            std::error_code ec;
+            fs::rename(tmp, dest, ec);
+            if (!ec) {
+                std::cout << i.id << '\t' << dest.string() << std::endl;
+            } else {
+                unlink_quiet(tmp);
+            }
+        } else {
+            unlink_quiet(tmp);
+        }
+    }
+}
+
 void cache_posters(SelectorEnv& env) {
     cache_theme_thumbs(env, true);
     cache_video_posters(env);
+    cache_qml_posters(env);
 }
 
 void warm_cache(SelectorEnv& env) {
@@ -4537,6 +4716,7 @@ void run_self_tests() {
     env.config = d / "ambient_cfg";
     env.source_dirs = {d / "bundled"};
     env.parallax_dir = d / "parallax";
+    env.qml_dir = d / "qml";
     env.images_dir = d / "images";
     env.videos_dir = d / "videos";
     env.web_dir = d / "web";
@@ -4555,7 +4735,9 @@ void run_self_tests() {
     env.fps_counter = env.layer_cache / "show-fps";
     env.web_cache = d / "web_cache";
     env.web_posters = env.web_cache / "posters";
+    env.qml_posters = d / "qml_posters";
     env.gl_bin_override = std::optional<fs::path>(fs::path("/bin/true"));
+    env.qml_bin_override = std::optional<fs::path>(std::nullopt);
     env.dt_compat_override = std::unordered_set<std::string>{};
     env.catalog = d / "catalog.json";
 
@@ -4612,6 +4794,147 @@ void run_self_tests() {
     for (const auto& row : bg_rows) {
         size_t tabs = static_cast<size_t>(std::count(row.begin(), row.end(), '\t'));
         check_eq(std::to_string(tabs + 1), "11", "preview_list_11_cols");
+    }
+
+    // 6. Custom native `run` sources and drop-in QML scenes
+    {
+        auto make_exec = [](const fs::path& p, std::string_view body) {
+            write_file_text(p, body);
+            ::chmod(p.c_str(), 0755);
+        };
+
+        // Custom native run source (background + screensaver, poster + preview.webm)
+        fs::path native_dir = env.config / "sources/my-cube";
+        write_file_text(native_dir / "source.conf",
+            "name=My 3D Cube\norder=15\nplacements=background screensaver\n");
+        make_exec(native_dir / "run", "#!/bin/sh\nexit 0\n");
+        write_file_text(native_dir / "poster.png", "png");
+        write_file_text(native_dir / "preview.webm", "webm");
+
+        // Screensaver-only custom run source
+        fs::path ss_dir = env.config / "sources/ss-only";
+        write_file_text(ss_dir / "source.conf",
+            "name=Screensaver Only\norder=25\nplacements=screensaver\n");
+        make_exec(ss_dir / "run", "#!/bin/sh\nexit 0\n");
+        write_file_text(ss_dir / "poster.jpg", "jpg");
+
+        // Non-executable run must be skipped
+        fs::path nonexec_dir = env.config / "sources/not-exec";
+        write_file_text(nonexec_dir / "source.conf", "name=Not Exec\n");
+        write_file_text(nonexec_dir / "run", "#!/bin/sh\nexit 0\n");
+        ::chmod((nonexec_dir / "run").c_str(), 0644);
+
+        // Hidden sources must be skipped (hidden=1 and selector=false)
+        fs::path hid1 = env.config / "sources/hidden-one";
+        write_file_text(hid1 / "source.conf", "name=Hidden One\nhidden=1\n");
+        make_exec(hid1 / "run", "#!/bin/sh\nexit 0\n");
+        fs::path hid2 = env.config / "sources/hidden-two";
+        write_file_text(hid2 / "source.conf", "name=Hidden Two\nselector=false\n");
+        make_exec(hid2 / "run", "#!/bin/sh\nexit 0\n");
+
+        // Internal/meta sources must always be excluded
+        for (const char* meta : {"video", "vibes", "amiga", "ttfx", "screensaver"}) {
+            fs::path mdir = env.source_dirs[0] / meta;
+            write_file_text(mdir / "source.conf", std::string("name=") + meta + "\nplacements=background screensaver\n");
+            make_exec(mdir / "run", "#!/bin/sh\nexit 0\n");
+        }
+
+        // Drop-in QML scenes: directory (scene.qml + source.conf) & loose in env.qml_dir
+        fs::path qml_sub = env.config / "sources/orbit-qml";
+        write_file_text(qml_sub / "source.conf", "name=Orbit QML\norder=12\nplacements=background screensaver\n");
+        write_file_text(qml_sub / "scene.qml", "import QtQuick\nItem {}\n");
+        write_file_text(qml_sub / "poster.webp", "webp");
+        write_file_text(env.qml_dir / "minimal-qml.qml", "import QtQuick\nRectangle {}\n");
+        write_file_text(env.qml_dir / "minimal-qml.png", "png");
+
+        env.clear_caches();
+        unlink_quiet(env.target); // background mode
+        auto anim_bg = choices(env, "animated");
+        auto find_by_id = [](const std::vector<ChoiceItem>& list, std::string_view id) -> const ChoiceItem* {
+            for (const auto& it : list) {
+                if (it.id == id) return &it;
+            }
+            return nullptr;
+        };
+
+        const ChoiceItem* cube = find_by_id(anim_bg, "my-cube");
+        check_true(cube != nullptr, "custom_run_discovered");
+        check_eq(cube->kind, "custom", "custom_run_kind");
+        check_eq(cube->category, "animated", "custom_run_category");
+        check_eq(cube->label, "My 3D Cube", "custom_run_label");
+        check_eq(cube->source, "my-cube", "custom_run_source");
+        check_eq(cube->choice, "", "custom_run_choice");
+        check_eq(cube->applied, "my-cube", "custom_run_applied");
+        check_eq(cube->poster, (native_dir / "poster.png").string(), "custom_run_poster");
+        check_eq(cube->media, (native_dir / "preview.webm").string(), "custom_run_preview");
+
+        check_true(find_by_id(anim_bg, "ss-only") == nullptr, "custom_run_placements_bg_filter");
+        check_true(find_by_id(anim_bg, "not-exec") == nullptr, "custom_run_nonexec_excluded");
+        check_true(find_by_id(anim_bg, "hidden-one") == nullptr, "custom_run_hidden_excluded");
+        check_true(find_by_id(anim_bg, "hidden-two") == nullptr, "custom_run_selector_false_excluded");
+        for (const char* meta : {"video", "vibes", "amiga", "ttfx", "screensaver"}) {
+            check_true(find_by_id(anim_bg, meta) == nullptr, "internal_meta_excluded");
+        }
+
+        auto native_bg = choices(env, "native");
+        check_true(find_by_id(anim_bg, "orbit-qml") == nullptr, "qml_not_among_animated");
+        const ChoiceItem* oqml = find_by_id(native_bg, "orbit-qml");
+        check_true(oqml != nullptr, "qml_dir_discovered");
+        check_eq(oqml->kind, "qml", "qml_dir_kind");
+        check_eq(oqml->category, "native", "qml_dir_category");
+        check_eq(oqml->applied, "orbit-qml", "qml_dir_applied");
+        check_eq(oqml->poster, (qml_sub / "poster.webp").string(), "qml_dir_poster");
+
+        const ChoiceItem* lqml = find_by_id(native_bg, "minimal-qml");
+        check_true(lqml != nullptr, "qml_loose_discovered");
+        check_eq(lqml->kind, "qml", "qml_loose_kind");
+        check_eq(lqml->poster, (env.qml_dir / "minimal-qml.png").string(), "qml_loose_poster");
+
+        // Verify order sorting: my-cube (15) before crystal-drift (35)
+        auto idx_of = [&](std::string_view id) -> int {
+            for (size_t i = 0; i < anim_bg.size(); ++i) {
+                if (anim_bg[i].id == id) return static_cast<int>(i);
+            }
+            return -1;
+        };
+        check_true(idx_of("my-cube") < idx_of("crystal-drift"), "order_custom_before_gl");
+
+        // Verify custom `run` is NOT tunable in 11-column TSV even with user conf
+        write_file_text(env.config / "my-cube.conf", "fps=60\nresolution=auto+2\n");
+        env.clear_caches();
+        std::string anim_tsv = format_preview_list_11(env, "animated");
+        bool saw_cube_row = false;
+        for (const auto& r : split_lines(anim_tsv)) {
+            if (starts_with(r, "custom\tmy-cube\t")) {
+                saw_cube_row = true;
+                check_true(r.find("\t0\t0\t0\t0\tanimated") != std::string::npos, "custom_run_not_tunable");
+            }
+        }
+        check_true(saw_cube_row, "custom_run_in_tsv");
+
+        // Screensaver placement mode picks up ss-only and my-cube
+        ensure_dirs(env.cache);
+        write_file_text(env.target, "screensaver");
+        env.clear_caches();
+        auto anim_ss = choices(env, "animated");
+        check_true(find_by_id(anim_ss, "ss-only") != nullptr, "custom_run_ss_included");
+        check_true(find_by_id(anim_ss, "my-cube") != nullptr, "custom_run_both_in_ss");
+        unlink_quiet(env.target);
+
+        // Verify apply_category_item invokes `ambient start my-cube` (and screensaver --set)
+        fs::path fake_amb = d / "fake-ambient.sh";
+        fs::path amb_log = d / "ambient.log";
+        make_exec(fake_amb, std::string("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '") + amb_log.string() + "'\n");
+        env.ambient = fake_amb.string();
+        env.clear_caches();
+        apply_category_item(env, "animated", "my-cube", std::nullopt, false);
+        apply_category_item(env, "native", "orbit-qml", std::nullopt, true);
+        auto log_txt = read_file_opt(amb_log);
+        check_true(log_txt.has_value(), "apply_log_written");
+        auto log_lines = split_lines(*log_txt);
+        check_eq(std::to_string(log_lines.size()), "2", "apply_log_count");
+        check_eq(trim(log_lines[0]), "start my-cube", "apply_custom_bg_cmd");
+        check_eq(trim(log_lines[1]), "screensaver --set orbit-qml", "apply_qml_ss_cmd");
     }
 
     // Theme indexer & 13-column TSV
@@ -4683,8 +5006,8 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
             };
             for (const auto& i : choices(env, "screensaver")) {
                 std::string row;
-                if (i.kind == "web") {
-                    row = "web\t" + i.id + "\t" + i.label + "\t" + i.poster + "\t" + i.media + "\t" + i.id;
+                if (i.kind == "web" || i.kind == "qml" || i.kind == "custom") {
+                    row = i.kind + "\t" + i.id + "\t" + i.label + "\t" + i.poster + "\t" + i.media + "\t" + i.id;
                 } else {
                     row = "audio\t" + i.id + "\t" + i.label + "\t" + i.poster + "\t\t" + i.id;
                 }
@@ -4697,7 +5020,7 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
             return;
         }
         if (rest.size() != 1 || (rest[0] != "all" && !contains_str(BG_CATEGORIES, rest[0]))) {
-            throw SelectorError("usage: omarchy-ambient-select --preview-list [all|images|parallax|videos|animated|web|amiga] [--tuning]");
+            throw SelectorError("usage: omarchy-ambient-select --preview-list [all|images|native|parallax|videos|animated|web|amiga] [--tuning]");
         }
         std::string tsv = format_preview_list_11(env, rest[0]);
         if (!tsv.empty()) {
@@ -4742,8 +5065,20 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
         return;
     }
 
-    if (args.size() == 2 && args[0] == "--apply-theme") {
-        apply_theme(env, args[1]);
+    // The selector names its choice: the setting it just wrote may still be on its way.
+    if ((args.size() == 2 && args[0] == "--apply-theme") ||
+        (args.size() == 3 && args[0] == "--apply-theme" && (args[2] == "on" || args[2] == "off"))) {
+        apply_theme(env, args[1], args.size() == 3 ? args[2] == "on" : theme_changes_background(env));
+        return;
+    }
+
+    if (args.size() == 2 && args[0] == "--theme-background") {
+        run_cmd({env.ambient, "theme-background", args[1]});
+        return;
+    }
+
+    if (args.size() == 1 && args[0] == "--theme-background-get") {
+        std::cout << (theme_changes_background(env) ? "1\n" : "0\n");
         return;
     }
 

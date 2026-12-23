@@ -51,6 +51,7 @@ if [[ -d $root/sources ]]; then
   web_host=$root/build/omarchy-ambient-web
   svg_host=$root/build/omarchy-ambient-svg
   gl_host=$root/build/omarchy-ambient-gl
+  qml_host=$root/build/omarchy-ambient-qml
   wpe_host=$root/build/omarchy-ambient-wpe
   jsgl_host=$root/build/omarchy-ambient-jsgl
   video_host=$root/build/omarchy-ambient-video
@@ -62,6 +63,7 @@ else
   web_host=$root/lib/omarchy-ambient/web/omarchy-ambient-web
   svg_host=$root/lib/omarchy-ambient/svg/omarchy-ambient-svg
   gl_host=$root/lib/omarchy-ambient/gl/omarchy-ambient-gl
+  qml_host=$root/lib/omarchy-ambient/omarchy-ambient-qml
   wpe_host=$root/lib/omarchy-ambient/web/omarchy-ambient-wpe
   jsgl_host=$root/lib/omarchy-ambient/web/omarchy-ambient-jsgl
   video_host=$root/lib/omarchy-ambient/video/omarchy-ambient-video
@@ -70,10 +72,11 @@ fi
 dismiss_helper=${OMARCHY_AMBIENT_DISMISS:-$dismiss_helper}
 
 CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/ambient
-# Where users keep their own parallax SVGs and HTML scenes, beside ~/Wallpapers/Videos.
+# Where users keep their own parallax SVGs, QML scenes, and HTML scenes, beside ~/Wallpapers/Videos.
 PARALLAX_DIR=${OMARCHY_AMBIENT_PARALLAX_DIR:-$HOME/Wallpapers/Parallax}
+QML_DIR=${OMARCHY_AMBIENT_QML_DIR:-$HOME/Wallpapers/QML}
 WEB_DIR=${OMARCHY_AMBIENT_WEB_DIR:-$HOME/Wallpapers/Web}
-SOURCE_PATH=${OMARCHY_AMBIENT_PATH:-$CONFIG_DIR/sources:$PARALLAX_DIR:$WEB_DIR:$builtin_sources}
+SOURCE_PATH=${OMARCHY_AMBIENT_PATH:-$CONFIG_DIR/sources:$PARALLAX_DIR:$QML_DIR:$WEB_DIR:$builtin_sources}
 DATA_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-ambient
 STATE_DIR=$HOME/.local/state/omarchy
 LIVE_FILE=$STATE_DIR/ambient
@@ -92,6 +95,11 @@ BATTERY_CONF=$CONFIG_DIR/battery.conf
 # Energy saver (on by default): lowers FPS when unfocused/behind windows or on battery.
 # Set to "off" (omarchy-ambient energy-saver off) for full FPS at all times.
 ENERGY_SAVER_CONF=$CONFIG_DIR/energy-saver
+# "off" keeps the background when the theme selector switches themes.
+THEME_BACKGROUND_CONF=$CONFIG_DIR/theme-background
+# The theme a background was carried into, and that background, so Omarchy does
+# not come to remember it as the one picked for that theme.
+CARRIED_BACKGROUND=$STATE_DIR/ambient-carried-background
 # Process names (one per line) that pause any live background while running.
 BLOCKLIST_CONF=$CONFIG_DIR/blocklist
 # Runtime control flag bypassing automatic occlusion/battery/blocklist pauses.
@@ -105,6 +113,9 @@ VIDEO_SIG_FILE=$RUN_DIR/video.sig
 # The current/background link set under a clip loaded in place, so the
 # supervisor stays (instead of ending as for an ordinary background).
 HOTSWAP_EXPECT_FILE=$RUN_DIR/hotswap-expect
+# The same background under another path, linked before a theme switch deletes
+# the first one: nothing on screen changes for it.
+KEEP_EXPECT_FILE=$RUN_DIR/keep-expect
 # The clip a load put in the running engine: the supervisor takes it as its
 # choice (status, poster, a restarted program) when this file is written.
 VIDEO_CHOICE_FILE=$RUN_DIR/video-choice
@@ -209,13 +220,13 @@ source_dir() {
 
 plain_scene() {
   [[ ! -f $2/source.conf && ! -e $2/run ]] || return 1
-  [[ -f $2/index.html || -f $2/scene.svg ]] || dir_shader "$2" >/dev/null
+  [[ -f $2/index.html || -f $2/scene.svg || -f $2/scene.qml || -f $2/main.qml ]] || dir_shader "$2" >/dev/null
 }
 
 # A directory named for the scene is never a loose page's: its own
-# <id>.html or <id>.svg is one of its files.
+# <id>.html, <id>.svg or <id>.qml is one of its files.
 loose_scene() {
-  [[ ${2##*/} != "$1" && ! -e $2/$1 && (-f $2/$1.html || -f $2/$1.svg || -f $2/$1.frag || -f $2/$1.glsl) ]]
+  [[ ${2##*/} != "$1" && ! -e $2/$1 && (-f $2/$1.html || -f $2/$1.svg || -f $2/$1.qml || -f $2/$1.frag || -f $2/$1.glsl) ]]
 }
 
 # dir_shader <dir>: the fragment shader a scene's directory is drawn from:
@@ -227,7 +238,7 @@ dir_shader() {
   for file in "$1/shader.frag" "$1/shader.glsl"; do
     [[ -f $file ]] && echo "$file" && return 0
   done
-  if compgen -G "$1/*.html" >/dev/null || compgen -G "$1/*.svg" >/dev/null; then
+  if compgen -G "$1/*.html" >/dev/null || compgen -G "$1/*.svg" >/dev/null || compgen -G "$1/*.qml" >/dev/null; then
     return 1
   fi
   for file in "$1"/*.frag "$1"/*.glsl; do
@@ -253,7 +264,8 @@ source_ids() {
   local dir dirs conf id
   IFS=: read -ra dirs <<<"$SOURCE_PATH"
   for dir in "${dirs[@]}"; do
-    for conf in "$dir"/*/source.conf "$dir"/*/index.html "$dir"/*/scene.svg "$dir"/*.html "$dir"/*.svg \
+    for conf in "$dir"/*/source.conf "$dir"/*/index.html "$dir"/*/scene.svg "$dir"/*/scene.qml "$dir"/*/main.qml \
+      "$dir"/*.html "$dir"/*.svg "$dir"/*.qml \
       "$dir"/*/*.frag "$dir"/*/*.glsl "$dir"/*.frag "$dir"/*.glsl; do
       [[ -f $conf ]] || continue
       case $conf in
@@ -261,8 +273,11 @@ source_ids() {
         */source.conf) id=${conf%/source.conf} id=${id##*/} ;;
         */index.html) id=${conf%/index.html} id=${id##*/} && plain_scene "$id" "${conf%/index.html}" || continue ;;
         */scene.svg) id=${conf%/scene.svg} id=${id##*/} && plain_scene "$id" "${conf%/scene.svg}" || continue ;;
+        */scene.qml) id=${conf%/scene.qml} id=${id##*/} && plain_scene "$id" "${conf%/scene.qml}" || continue ;;
+        */main.qml) id=${conf%/main.qml} id=${id##*/} && plain_scene "$id" "${conf%/main.qml}" || continue ;;
         *.html) id=${conf%.html} id=${id##*/} && loose_scene "$id" "$dir" || continue ;;
         *.svg) id=${conf%.svg} id=${id##*/} && loose_scene "$id" "$dir" || continue ;;
+        *.qml) id=${conf%.qml} id=${id##*/} && loose_scene "$id" "$dir" || continue ;;
         *.frag | *.glsl)
           if [[ ${conf%/*} == "$dir" ]]; then
             id=${conf%.*} id=${id##*/} && loose_scene "$id" "$dir" || continue
@@ -276,21 +291,23 @@ source_ids() {
   done | awk '!seen[$0]++'
 }
 
-# What an HTML, SVG or shader scene without a source.conf is: its page (a
+# What an HTML, SVG, QML or shader scene without a source.conf is: its page (a
 # shader alone has none), the name in the page's <title>, 30 fps, and both
 # places.
 scene_defaults() {
   local page= title=
   if loose_scene "$1" "$2"; then
-    if [[ -f $2/$1.html ]]; then page=$1.html; elif [[ -f $2/$1.svg ]]; then page=$1.svg; fi
+    if [[ -f $2/$1.html ]]; then page=$1.html; elif [[ -f $2/$1.svg ]]; then page=$1.svg; elif [[ -f $2/$1.qml ]]; then page=$1.qml; fi
   elif plain_scene "$1" "$2"; then
-    if [[ -f $2/index.html ]]; then page=index.html; elif [[ -f $2/scene.svg ]]; then page=scene.svg; fi
+    if [[ -f $2/index.html ]]; then page=index.html; elif [[ -f $2/scene.svg ]]; then page=scene.svg; elif [[ -f $2/scene.qml ]]; then page=scene.qml; elif [[ -f $2/main.qml ]]; then page=main.qml; fi
   else
     return
   fi
   if [[ -n $page ]]; then
-    title=$(sed -n 's/.*<title>[[:space:]]*\([^<]*[^<[:space:]]\)[[:space:]]*<\/title>.*/\1/Ip' "$2/$page" 2>/dev/null | head -n 1 |
-      sed "s/&lt;/</g; s/&gt;/>/g; s/&quot;/\"/g; s/&#39;/'/g; s/&amp;/\\&/g")
+    if [[ ${page,,} != *.qml ]]; then
+      title=$(sed -n 's/.*<title>[[:space:]]*\([^<]*[^<[:space:]]\)[[:space:]]*<\/title>.*/\1/Ip' "$2/$page" 2>/dev/null | head -n 1 |
+        sed "s/&lt;/</g; s/&gt;/>/g; s/&quot;/\"/g; s/&#39;/'/g; s/&amp;/\\&/g")
+    fi
     printf 'page=%s\n' "$page"
   fi
   printf 'name=%s\nfps=30\nplacements=background screensaver\n' "${title:-$1}"
@@ -343,8 +360,8 @@ load_settings() {
 setting_reply() {
   local value=
   case $OM_SCENE:$3 in
-    loose:page) if [[ -f $2/$1.html ]]; then value=$1.html; elif [[ -f $2/$1.svg ]]; then value=$1.svg; fi ;;
-    plain:page) if [[ -f $2/index.html ]]; then value=index.html; elif [[ -f $2/scene.svg ]]; then value=scene.svg; fi ;;
+    loose:page) if [[ -f $2/$1.html ]]; then value=$1.html; elif [[ -f $2/$1.svg ]]; then value=$1.svg; elif [[ -f $2/$1.qml ]]; then value=$1.qml; fi ;;
+    plain:page) if [[ -f $2/index.html ]]; then value=index.html; elif [[ -f $2/scene.svg ]]; then value=scene.svg; elif [[ -f $2/scene.qml ]]; then value=scene.qml; elif [[ -f $2/main.qml ]]; then value=main.qml; fi ;;
     ?*:fps) value=30 ;;
     ?*:placements) value='background screensaver' ;;
   esac
@@ -397,11 +414,19 @@ scene_page_reply() {
   [[ -n $REPLY ]] && return 0
   if loose_scene "$1" "$2"; then
     # A loose shader has no page: the directory's index.html is another scene's.
-    REPLY=$1.html
+    if [[ -f $2/$1.html ]]; then REPLY=$1.html
+    elif [[ -f $2/$1.svg ]]; then REPLY=$1.svg
+    elif [[ -f $2/$1.qml ]]; then REPLY=$1.qml
+    else REPLY=$1.html
+    fi
   elif [[ -f $2/index.html ]]; then
     REPLY=index.html
   elif [[ -f $2/scene.svg ]]; then
     REPLY=scene.svg
+  elif [[ -f $2/scene.qml ]]; then
+    REPLY=scene.qml
+  elif [[ -f $2/main.qml ]]; then
+    REPLY=main.qml
   else
     REPLY=index.html
   fi
@@ -441,6 +466,40 @@ svg_bin() {
     [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
   done
   return 1
+}
+
+# Locates omarchy-ambient-qml, the native Qt Quick / Qt Quick 3D scene runner.
+qml_bin() {
+  if [[ -n ${OMARCHY_AMBIENT_QML_BIN+x} ]]; then
+    [[ -n $OMARCHY_AMBIENT_QML_BIN && -x $OMARCHY_AMBIENT_QML_BIN ]] && echo "$OMARCHY_AMBIENT_QML_BIN" && return 0
+    return 1
+  fi
+  local candidate
+  for candidate in ${OMARCHY_AMBIENT_LIB:+"$OMARCHY_AMBIENT_LIB/omarchy-ambient-qml" "$OMARCHY_AMBIENT_LIB/qml/omarchy-ambient-qml"} \
+    "$qml_host" "$HOME/.local/lib/omarchy-ambient/omarchy-ambient-qml" /usr/lib/omarchy-ambient/omarchy-ambient-qml \
+    /usr/local/lib/omarchy-ambient/omarchy-ambient-qml "$root/build/omarchy-ambient-qml"; do
+    [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
+  done
+  return 1
+}
+
+# qml_command <id> <dir> <output> [preview-rect]: fills qml_run with the
+# runner's command line for a drop-in .qml scene.
+qml_command() {
+  local id=$1 dir=$2 output=$3 rect=${4:-} bin page fps
+  bin=$(qml_bin) || return 1
+  page=$(scene_page "$id" "$dir")
+  [[ ${page,,} == *.qml && -f $dir/$page ]] || return 1
+  fps=$(setting "$id" "$dir" fps auto)
+  [[ $fps == auto || ($fps =~ ^[0-9]+$ && fps -ge 1 && fps -le 240) ]] || fps=auto
+  qml_run=("$bin" --scene "$dir/$page")
+  [[ -z $output ]] || qml_run+=(--output "$output")
+  qml_run+=(--layer "${OMARCHY_AMBIENT_LAYER:-bottom}" \
+    --keyboard "${OMARCHY_AMBIENT_KEYBOARD:-none}" \
+    --namespace "${OMARCHY_AMBIENT_NAMESPACE:-omarchy-ambient-$id}" \
+    --fps "$fps")
+  [[ ! ${OMARCHY_AMBIENT_ON_BATTERY:-} =~ ^(20fps|full|off|poster)$ ]] || qml_run+=(--on-battery "$OMARCHY_AMBIENT_ON_BATTERY")
+  [[ -z $rect ]] || qml_run+=(--rect "$rect")
 }
 
 # Locates omarchy-ambient-gl, the native GLES 3.0 renderer of the scenes in
@@ -1001,12 +1060,15 @@ record_bg_link_sig() {
 
 # The background link now is the one a load in place set, at most 10 s ago.
 # Kept, not consumed: a theme switch may write the link more than once.
-hotswap_expected() {
+hotswap_expected() { link_expected "$HOTSWAP_EXPECT_FILE"; }
+background_kept() { link_expected "$KEEP_EXPECT_FILE"; }
+
+link_expected() {
   local expected= target mtime now
-  [[ -f $HOTSWAP_EXPECT_FILE ]] || return 1
-  read -r expected 2>/dev/null <"$HOTSWAP_EXPECT_FILE"
+  [[ -f $1 ]] || return 1
+  read -r expected 2>/dev/null <"$1"
   target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) || return 1
-  mtime=$(stat -c %Y "$HOTSWAP_EXPECT_FILE" 2>/dev/null || echo 0)
+  mtime=$(stat -c %Y "$1" 2>/dev/null || echo 0)
   printf -v now '%(%s)T' -1
   [[ -n $expected && $expected == "$target" ]] && ((now - mtime <= 10))
 }
@@ -1155,6 +1217,11 @@ scene_engine() {
     echo web
     return 0
   fi
+  page=$(scene_page "$id" "$dir")
+  if [[ ${page,,} == *.qml && -f $dir/$page ]]; then
+    echo qml
+    return 0
+  fi
   if gl_scene "$id" "$dir"; then
     echo gl
     return 0
@@ -1262,6 +1329,20 @@ missing_needs() {
   web_source "$1" "$2" && engine=$(scene_engine "$1" "$2")
   if [[ $engine == web ]]; then
     web_ready || echo webkit2gtk-4.1
+  elif [[ $engine == qml ]]; then
+    local qbin qpage qpkgs
+    qpage=$(scene_page "$1" "$2")
+    if ! declare -F qml_bin >/dev/null || ! qbin=$(qml_bin); then
+      echo omarchy-ambient-qml
+    elif [[ -f $2/$qpage ]]; then
+      if ! qpkgs=$("$qbin" --check --print-packages "$2/$qpage" 2>/dev/null); then
+        if [[ -n $qpkgs ]]; then
+          printf '%s\n' $qpkgs
+        else
+          echo omarchy-ambient-qml
+        fi
+      fi
+    fi
   elif [[ $engine == none ]]; then
     # A shader alone, with nothing here that draws it.
     if gl_bin >/dev/null; then
@@ -1345,7 +1426,18 @@ prepare_source() {
   missing=$(missing_needs "$id" "$dir")
   if [[ -n $missing ]]; then
     packages=$(setting "$id" "$dir" packages)
-    if [[ -z $packages ]] && page_source "$id" "$dir"; then packages="webkit2gtk-4.1"; fi
+    if [[ -z $packages ]]; then
+      local eng= qbin qpage
+      web_source "$id" "$dir" && eng=$(scene_engine "$id" "$dir")
+      if [[ $eng == qml ]]; then
+        qpage=$(scene_page "$id" "$dir")
+        if qbin=$(qml_bin) && [[ -f $dir/$qpage ]]; then
+          packages=$("$qbin" --check --print-packages "$dir/$qpage" 2>/dev/null || true)
+        fi
+      elif page_source "$id" "$dir"; then
+        packages="webkit2gtk-4.1"
+      fi
+    fi
     if (($# > 0)) && [[ -n $packages ]] && command -v omarchy-launch-floating-terminal-with-presentation >/dev/null; then
       omarchy-launch-floating-terminal-with-presentation \
         "omarchy-pkg-add $packages && $(printf '%q ' "$self" "$@")" >/dev/null 2>&1 &
@@ -1868,6 +1960,11 @@ launch() {
       OMARCHY_AMBIENT_OUTPUT=${output#\*} OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
       OMARCHY_AMBIENT_SCALE=$scale OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_RUNTIME=$work OMARCHY_AMBIENT_CHOICE=$choice \
       setsid "${gl_run[@]}" </dev/null 8>&- &
+  elif [[ ${scene_kind:-} == qml ]] && qml_command "$id" "$dir" "${output#\*}"; then
+    OMARCHY_AMBIENT_FPS=$(setting "$id" "$dir" fps auto) \
+      OMARCHY_AMBIENT_OUTPUT=${output#\*} OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
+      OMARCHY_AMBIENT_SCALE=$scale OMARCHY_AMBIENT_REFRESH=$refresh OMARCHY_AMBIENT_RUNTIME=$work OMARCHY_AMBIENT_CHOICE=$choice \
+      setsid "${qml_run[@]}" </dev/null 8>&- &
   else
     run=("$dir/run")
     web_source "$id" "$dir" && run=("$self" web)
@@ -2260,7 +2357,7 @@ supervise() {
           IFS='|' read -r fs_dir fs_ev fs_file <<<"${event#fs>>}"
           fs_dir=${fs_dir%/}
           if [[ $fs_dir == "$STATE_DIR/current" && ($fs_ev == *CREATE* || $fs_ev == *MOVED_TO*) ]]; then
-            if [[ $fs_file == background ]] && ! video_link_kept; then
+            if [[ $fs_file == background ]] && ! background_kept && ! video_link_kept; then
               background_changed
               exit 0
             fi
@@ -3060,6 +3157,98 @@ owe_after_unit_stop() {
   rm -f "$OWE_STOPPED"
 }
 
+# A copy of <path>, a file of the current theme, that outlives a switch to
+# another one: the theme's own where it is installed, or else one of ours.
+lasting_background() {
+  local path=$1 theme=$2 current rel root copy
+  current=$(realpath "$STATE_DIR/current/theme" 2>/dev/null) || return 1
+  [[ $path == "$current"/* && -f $path ]] || return 1
+  rel=${path#"$current"/}
+  if [[ -n $theme && $theme != */* && $theme != .* ]]; then
+    for root in "$OMARCHY_DIR/themes" "${OMARCHY_PATH:-/usr/share/omarchy}/themes" /usr/share/omarchy/themes; do
+      cmp -s -- "$path" "$root/$theme/$rel" && { realpath "$root/$theme/$rel"; return; }
+    done
+  else
+    theme=theme
+  fi
+  copy=$DATA_DIR/kept/$theme/$rel
+  mkdir -p "${copy%/*}" && cp -- "$path" "$copy.$$" && mv -f -- "$copy.$$" "$copy" && realpath "$copy"
+}
+
+# Moves the background off the files omarchy-theme-set is about to delete:
+# the saved video or loop first, then the link.
+keep_background() {
+  local theme=$1 choice lasting target
+  if [[ $(background_selected) == video ]] && choice=$(background_choice) && [[ -n $choice ]] &&
+    lasting=$(lasting_background "$(realpath "$choice" 2>/dev/null)" "$theme"); then
+    local live=false
+    playing "$choice" && live=true
+    save_background video "$lasting"
+    if $live; then video_hot_load "$lasting" || start_unit video "$lasting"; fi
+  fi
+  target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) || return 0
+  lasting=$(lasting_background "$target" "$theme") || return 0
+  ensure_dir "$RUN_DIR"
+  printf '%s\n' "$lasting" >"$KEEP_EXPECT_FILE"
+  ln -nsf "$lasting" "$STATE_DIR/current/background"
+  # The next theme may have a different file under the path the shell shows.
+  omarchy-shell -q background set "$lasting" >/dev/null 2>&1 || true
+}
+
+# omarchy-theme-set, with or without the theme's background.
+set_theme() {
+  local keep=false theme= rc=0 carried_theme= carried_path= target memory= remembered= carried=false
+  [[ ${1:-} == --keep-background ]] && { keep=true; shift; }
+  [[ -n ${1:-} ]] || { echo "Usage: omarchy-ambient theme-set [--keep-background] <theme>" >&2; return 1; }
+  command -v omarchy-theme-set >/dev/null || fail "omarchy-theme-set is missing"
+  read -r theme 2>/dev/null <"$STATE_DIR/current/theme.name" || true
+  if [[ -f $CARRIED_BACKGROUND ]]; then
+    { read -r carried_theme; read -r carried_path; } 2>/dev/null <"$CARRIED_BACKGROUND" || true
+    target=$(realpath "$STATE_DIR/current/background" 2>/dev/null) || target=
+    if [[ -n $theme && $theme != */* && $theme == "$carried_theme" && -n $target && $target == "$carried_path" ]]; then
+      carried=true
+      memory=$STATE_DIR/theme-backgrounds/$theme
+      [[ ! -f $memory ]] || remembered=$(<"$memory")
+    fi
+  fi
+  if $keep; then
+    keep_background "$theme"
+    OMARCHY_THEME_SKIP_BACKGROUND=1 omarchy-theme-set "$1" || rc=$?
+  else
+    omarchy-theme-set "$1" || rc=$?
+  fi
+  # omarchy-theme-set noted the carried background as the old theme's own.
+  if $carried; then
+    if [[ -n $remembered ]]; then printf '%s\n' "$remembered" >"$memory"; else rm -f "$memory"; fi
+  fi
+  if ! $keep; then
+    rm -f "$CARRIED_BACKGROUND"
+  elif ((rc == 0)); then
+    local now=
+    read -r now 2>/dev/null <"$STATE_DIR/current/theme.name" || true
+    if [[ $now != "$theme" ]] && target=$(realpath "$STATE_DIR/current/background" 2>/dev/null); then
+      printf '%s\n%s\n' "$now" "$target" >"$CARRIED_BACKGROUND"
+    fi
+  fi
+  return "$rc"
+}
+
+set_theme_background() {
+  local cur=on mode=${1:-status} temp
+  [[ $(tr -d '[:space:]' 2>/dev/null <"$THEME_BACKGROUND_CONF") != off ]] || cur=off
+  case $mode in
+    status) echo "$cur"; return ;;
+    toggle) if [[ $cur == on ]]; then mode=off; else mode=on; fi ;;
+    on | off) ;;
+    *) echo "Usage: omarchy-ambient theme-background [on|off|toggle|status]" >&2; return 1 ;;
+  esac
+  mkdir -p "$CONFIG_DIR"
+  temp=$(mktemp "$THEME_BACKGROUND_CONF.XXXXXX")
+  printf '%s\n' "$mode" >"$temp"
+  mv -f "$temp" "$THEME_BACKGROUND_CONF"
+  echo "$mode"
+}
+
 # Run by omarchy-ambient-bg.service when ~/.local/state/omarchy/current/background
 # changes. A plain still is the shell's to draw and ends it at once; a video,
 # GIF, or a still with a theme loop or intro goes to set-background. The one
@@ -3121,7 +3310,7 @@ playing() {
 
 handle_background_link() {
   local target=$1 loop intro
-  if background_expected "$target"; then
+  if background_expected "$target" || background_kept; then
     return 0
   fi
   if is_video_path "$target"; then
@@ -3323,14 +3512,19 @@ check() {
     [[ $value =~ ^(dismiss|own)$ ]] || problems+=("input is $value, not dismiss or own")
     value=$(missing_needs "$id" "$dir")
     [[ -z $value ]] || problems+=("this computer lacks $(echo $value)")
-  elif ! plain_scene "$id" "$dir"; then
+  elif plain_scene "$id" "$dir"; then
+    if [[ $(scene_engine "$id" "$dir") == qml ]]; then
+      value=$(missing_needs "$id" "$dir")
+      [[ -z $value ]] || problems+=("this computer lacks $(echo $value)")
+    fi
+  else
     problems+=("there is no source.conf")
   fi
   if web_source "$id" "$dir"; then
     value=$(setting "$id" "$dir" fps auto)
     [[ $value == auto || ($value =~ ^[0-9]+$ && value -ge 1 && value -le 240) ]] || problems+=("fps is $value, not auto or 1 to 240")
     value=$(setting "$id" "$dir" engine auto)
-    [[ $value =~ ^(auto|native|web|webkitgtk)$ ]] || problems+=("engine is $value, not auto, native, web or webkitgtk")
+    [[ $value =~ ^(auto|native|qml|web|webkitgtk)$ ]] || problems+=("engine is $value, not auto, native, qml, web or webkitgtk")
     if ! page_source "$id" "$dir" && value=$(scene_shader "$id" "$dir") && gl_bin >/dev/null && ! shader_ready "$value"; then
       problems+=("${value##*/} is not a shader omarchy-ambient-gl draws by itself, and there is no page to fall back to")
     fi
@@ -4397,7 +4591,7 @@ outro_cmd() {
   esac
 }
 
-usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | outro [on [speed]|off|status|speed|prepare|preview] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
+usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | outro [on [speed]|off|status|speed|prepare|preview] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | theme-background [on|off|toggle|status] | theme-set [--keep-background] <theme> | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
 
 case $1 in
   list)
@@ -4427,6 +4621,13 @@ case $1 in
     ;;
   energy-saver)
     set_energy_saver "${2:-status}"
+    ;;
+  theme-background)
+    set_theme_background "${2:-status}"
+    ;;
+  theme-set)
+    shift
+    set_theme "$@"
     ;;
   restore)
     restore_background
@@ -4573,6 +4774,11 @@ case $1 in
     shift
     exec_web_host "$@"
     ;;
+  qml)
+    shift
+    qbin=$(qml_bin) || fail "The QML scene runner is not built or installed; run make in $root"
+    exec "$qbin" "$@"
+    ;;
   # The selector's live preview of an HTML scene: a box at x,y,width,height
   # on the output, over the carousel, slanted by skew pixels like its slices.
   # It ends when its stdin closes, so it never outlives the carousel.
@@ -4630,6 +4836,18 @@ case $1 in
           OMARCHY_AMBIENT_FPS=$(setting "$id" "$dir" fps auto) \
           exec "${gl_run[@]}"
       fi
+    fi
+    if [[ $engine == qml ]]; then
+      export_source_env "$id" "$dir"
+      export OMARCHY_AMBIENT_LAYER=overlay OMARCHY_AMBIENT_KEYBOARD=none OMARCHY_AMBIENT_NAMESPACE=omarchy-ambient-selector-web
+      if OMARCHY_AMBIENT_ON_BATTERY=20fps qml_command "$id" "$dir" "$3" "$4"; then
+        OMARCHY_AMBIENT_OUTPUT=$3 OMARCHY_AMBIENT_RECT=$4 OMARCHY_AMBIENT_WIDTH=$width OMARCHY_AMBIENT_HEIGHT=$height \
+          OMARCHY_AMBIENT_SCALE=1 OMARCHY_AMBIENT_ON_BATTERY=20fps \
+          OMARCHY_AMBIENT_FPS=$(setting "$id" "$dir" fps auto) \
+          exec "${qml_run[@]}"
+      fi
+      echo "omarchy-ambient-qml is not installed" >&2
+      exit 2
     fi
     refresh=$(hyprctl -j monitors 2>/dev/null | jq -r --arg output "$3" '.[] | select(.name == $output) | .refreshRate // ""')
     # A WebKitGTK preview is a second browser of some 234 MB beside the one

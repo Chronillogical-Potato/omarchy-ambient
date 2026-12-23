@@ -1,7 +1,7 @@
 # Maintainer: Andrés Villagrán <andres@villagranquiroz.cl>
 
 pkgname=omarchy-ambient
-pkgver=0.9.5
+pkgver=0.9.6
 pkgrel=1
 pkgdesc='Live backgrounds and screensavers for Omarchy: programs drawing behind the windows or over everything'
 arch=('x86_64' 'aarch64')
@@ -10,12 +10,14 @@ license=('MIT' 'HPND-sell-variant')
 depends=('glibc' 'gcc-libs' 'bash' 'jq' 'socat' 'inotify-tools' 'hyprland' 'wayland' 'libnotify' 'util-linux'
          'librsvg' 'cairo' 'pango' 'gdk-pixbuf2' 'glib2' 'libxml2' 'libglvnd' 'libxkbcommon'
          'qt6-base' 'qt6-declarative' 'mpv' 'ffmpeg' 'libepoxy' 'libva' 'webkit2gtk-4.1' 'gtk3' 'gstreamer'
-         'omarchy-ttfx-layer>=0.5.3')
-makedepends=('wayland-protocols' 'pkgconf' 'qt6-shadertools' 'pipewire')
+         'omarchy-ttfx-layer>=0.5.4')
+makedepends=('wayland-protocols' 'pkgconf' 'qt6-shadertools' 'pipewire' 'layer-shell-qt')
 checkdepends=('python')
 optdepends=(
   'intel-media-driver: VAAPI for Broadwell and newer Intel GPUs (omarchy-ambient-vdirect)'
   'libva-intel-driver: VAAPI for Ivy Bridge and Haswell Intel GPUs (omarchy-ambient-vdirect)'
+  'layer-shell-qt: Qt Quick and Qt Quick 3D scenes (omarchy-ambient-qml)'
+  'qt6-quick3d: the Qt Quick 3D scenes'
   'fs-uae: the Amiga Demos source'
   'curl: downloading the Amiga demos'
   'libarchive: unpacking the Amiga demos'

@@ -1,0 +1,12 @@
+module Omarchy.Ambient
+ThemeColors 1.0 ThemeColors.qml
+Pilot 1.0 Pilot.qml
+LogoGeometry 1.0 LogoGeometry.qml
+GovernedView 1.0 GovernedView.qml
+LogoMask 1.0 LogoMask.qml
+Copies 1.0 Copies.qml
+LogoCells 1.0 LogoCells.qml
+Nebula 1.0 Nebula.qml
+Lens 1.0 Lens.qml
+LogoSdf 1.0 LogoSdf.qml
+Flock 1.0 Flock.qml
