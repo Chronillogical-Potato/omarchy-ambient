@@ -16,6 +16,9 @@ Item {
     property int from: 7
     property int to: 0
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     property real morph: 0.3
     property real held: 0
     property real blast: 0
@@ -47,6 +50,7 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
+            if (scene.time >= scene.loop) scene.time -= scene.loop;
             scene.morph = Math.min(1, scene.morph + dt / 3.4);
             scene.held += dt;
             scene.blast *= Math.exp(-dt * 1.5);

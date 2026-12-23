@@ -62,6 +62,12 @@ void MAIN()
     lit = step(0.5, textureLod(mask, (cell + 5.5) / 25.0, 0.0).r);
     tall = mix(tall, pitchV * 0.86, lit);
     float here = step(0.24, r) + lit;
+    if (here < 0.5) {
+        world = face = at = cover = vec3(0.0);
+        side = 0.0;
+        POSITION = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
 
     vec4 p4 = o + u * su + v * (bottom + tall * 0.5);
     vec3 p = fold(p4);
@@ -77,7 +83,7 @@ void MAIN()
     // A wave of books pushed from their shelves, and those near the pointer.
     float d = distance(p, CAMERA_POSITION - eye * 0.0);
     float front = length(p) / 260.0 - wave * 0.75;
-    float push = exp(-front * front * 60.0);
+    float push = exp(-front * front * 60.0) * smoothstep(0.0, 0.35, wave);
     float reach = dot(p - CAMERA_POSITION, ray);
     float off = length(p - CAMERA_POSITION - ray * reach);
     float touched = touching * exp(-off * off / (900.0 + reach * 6.0)) * step(0.0, reach);
@@ -85,7 +91,9 @@ void MAIN()
     // Bass in the middle of a shelf, treble at its ends.
     float loud = heard(abs(cell.x - 7.0) / 7.0);
     breathe += lit * loud * 0.20;
-    float out_ = (r3 * 0.05 + loud * loud * (0.06 + r3 * 0.34) + breathe + push * (0.25 + r2 * 0.4) + touched * (0.10 + r3 * 0.35)) * scale;
+    float eyeDist = length(eye);
+    float farEnough = smoothstep(95.0, 175.0, eyeDist);
+    float out_ = (r3 * 0.05 + loud * loud * (0.06 + r3 * 0.34) + breathe + push * (0.25 + r2 * 0.4) + touched * (0.10 + r3 * 0.35)) * scale * farEnough;
 
     float deep = 0.105 * scale;
     vec3 q = VERTEX * 0.01;
@@ -93,15 +101,16 @@ void MAIN()
     float wide = pitchU * mix(0.62 + 0.30 * r3, 0.93, lit);
     vec3 pos = p + du * (q.x * wide + q.y * tall * lean) + dv * q.y * tall + n * (q.z * deep + out_);
     // Books are not there when they are missing, or about to hit the lens.
-    float gone = step(0.5, here) * smoothstep(45.0, 95.0, length(eye));
+    float gone = step(0.5, here) * farEnough;
     pos = mix(p, pos, gone);
 
     vec3 own = r < 0.35 ? hueA.rgb : (r < 0.5 ? hueB.rgb : (r < 0.65 ? hueC.rgb : (r < 0.78 ? hueF.rgb : (r < 0.9 ? hueE.rgb : hueD.rgb))));
     // By day the covers are pastel cloth, so the mark's own colors stand out.
     vec3 cloth = mix(own * own * (0.10 + 0.34 * r2), mix(own, sky.rgb, 0.50 + 0.22 * r2), light);
     cover = mix(cloth, trio((cell.y + 0.5) / 15.0), lit);
-    float run = exp(-fract((cell.x + cell.y) / 30.0 - time * 0.11 + float(f) * 0.21) * 7.0);
-    lit = lit * (0.72 + run * 1.7) + push * 0.8 + touched * 0.55 + lit * kick * 0.9 + loud * loud * 0.22 * r3;
+    float run = exp(-fract((cell.x + cell.y) / 30.0 - time * 0.109976066 + float(f) * 0.21) * 7.0);
+    float beatWave = 0.4 + 0.6 * cos(length(p) * 0.014 - wave * 2.5);
+    lit = lit * (0.72 + run * 1.7) + push * 0.6 * farEnough + touched * 0.55 + lit * kick * 0.5 * beatWave * farEnough + loud * loud * 0.22 * r3;
     at = q + 0.5;
     // Which face of the book this is: 2 the spine, 1 top or bottom, 0 a cover.
     side = abs(NORMAL.z) > 0.5 ? 2.0 : (abs(NORMAL.y) > 0.5 ? 1.0 : 0.0);

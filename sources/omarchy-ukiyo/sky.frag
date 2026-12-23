@@ -87,7 +87,7 @@ void MAIN()
     vec3 white = mix(mix(sky.rgb, ink.rgb, 0.22), vec3(1.0), light);
     for (int i = 0; i < 5; ++i) {
         float f = float(i), y = 0.045 + f * 0.052 + 0.10 * step(3.0, f);
-        float at = mod(f * 0.83 + time * (0.006 + 0.002 * f) + 1.5, 3.4) - 1.7;
+        float at = mod(f * 0.83 + time * floor((0.006 + 0.002 * f) * 6283.1853 / 3.4 + 0.5) * 3.4 / 6283.1853 + 1.5, 3.4) - 1.7;
         float b = max(band(q, vec2(at, y), 0.26 + 0.07 * sin(f * 3.0), 0.013), band(q, vec2(at + 0.17, y + 0.021), 0.17, 0.011));
         b = max(b, band(q, vec2(at - 0.20, y - 0.019), 0.14, 0.009));
         float fade = 0.88 - 0.35 * smoothstep(0.0, 0.3, abs(q.x - at));

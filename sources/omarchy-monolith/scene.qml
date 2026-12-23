@@ -10,6 +10,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     // Shatter: 0 whole .. 1 apart, a spring that always comes home.
     property real burst: 0
     property real burstSpeed: 0
@@ -64,6 +67,11 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
+            if (scene.time >= scene.loop) {
+                scene.time -= scene.loop;
+                const back = r => Qt.vector4d(r.x, r.y, Math.max(-1e4, r.z - scene.loop), r.w);
+                scene.ringA = back(scene.ringA); scene.ringB = back(scene.ringB); scene.ringC = back(scene.ringC);
+            }
             scene.burstSpeed += (-scene.burst * 5.5 - scene.burstSpeed * 2.6) * dt;
             scene.burst = Math.max(0, scene.burst + scene.burstSpeed * dt);
             if (scene.burst === 0 && scene.burstSpeed < 0) scene.burstSpeed = 0;
@@ -97,11 +105,13 @@ Item {
         // The sky: stars and an aurora in the theme's themed.
         Model {
             source: "#Sphere"
+            depthBias: 1e6
             scale: Qt.vector3d(50, 50, 50)
             position: camera.scenePosition
             materials: CustomMaterial {
                 shadingMode: CustomMaterial.Unshaded
                 cullMode: Material.FrontFaceCulling
+                depthDrawMode: Material.NeverDepthDraw
                 property real time: scene.time
                 property real light: themed.light
                 property real storm: scene.storm

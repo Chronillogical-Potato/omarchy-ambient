@@ -13,6 +13,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     readonly property var all: Run.lay()
     property var run: Run.push(all, all.length - 1)
     property int first: all.length - 1
@@ -107,6 +110,7 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
+            if (scene.time >= scene.loop) scene.time -= scene.loop;
             scene.go(Math.min(dt, 0.05));
         }
     }
@@ -181,6 +185,7 @@ Item {
 
         Model {
             source: "#Sphere"
+            depthBias: 1e6
             position: camera.scenePosition
             scale: Qt.vector3d(8, 8, 8)
             materials: Lit { cullMode: Material.FrontFaceCulling; depthDrawMode: Material.NeverDepthDraw; vertexShader: "room.vert"; fragmentShader: "room.frag" }

@@ -43,15 +43,22 @@ void AMBIENT_LIGHT() {}
 void SPECULAR_LIGHT() {}
 
 // Three small leaves on each card.
-float leaf(vec2 p, float a)
+float leafBox(vec2 p)
 {
-    p = vec2(cos(a) * p.x - sin(a) * p.y, sin(a) * p.x + cos(a) * p.y);
     return abs(p.x) - 0.62 * sqrt(max(p.y * (1.0 - p.y), 0.0)) * step(0.0, p.y);
 }
 void MAIN()
 {
     SHARED.reach = 1.0;
-    if (min(leaf(spot, 0.0), min(leaf(spot, 2.1), leaf(spot, 4.2))) > -0.001) discard;
+    if (dot(spot, spot) > 1.002) discard;
+    if (leafBox(spot) > -0.001) {
+        // cos(2.1) = -0.5048461, sin(2.1) = 0.8632094; cos(4.2) = -0.4902608, sin(4.2) = -0.8715758
+        vec2 p1 = vec2(-0.5048461 * spot.x - 0.8632094 * spot.y, 0.8632094 * spot.x - 0.5048461 * spot.y);
+        if (leafBox(p1) > -0.001) {
+            vec2 p2 = vec2(-0.4902608 * spot.x + 0.8715758 * spot.y, -0.8715758 * spot.x - 0.4902608 * spot.y);
+            if (leafBox(p2) > -0.001) discard;
+        }
+    }
     BASE_COLOR = vec4(1.0);
 }
 void POST_PROCESS()

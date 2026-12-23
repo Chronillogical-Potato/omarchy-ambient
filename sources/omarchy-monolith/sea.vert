@@ -37,10 +37,19 @@ float height(vec2 p)
 
 void MAIN()
 {
+    // Nobody sees them from below.
+    if (NORMAL.y < -0.5) {
+        world = face = tilt = vec3(0.0);
+        lift = 0.0;
+        POSITION = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
     int i = INSTANCE_INDEX;
     vec2 at = vec2(float(i % 170) - 84.5, 42.0 - float(i / 170)) * PITCH;
     float h = height(at);
-    tilt = vec3(height(at - vec2(PITCH, 0.0)) - height(at + vec2(PITCH, 0.0)), 2.0 * PITCH,
+    // Only the top leans with the wave.
+    tilt = vec3(0.0, 2.0 * PITCH, 0.0);
+    if (NORMAL.y > 0.5) tilt = vec3(height(at - vec2(PITCH, 0.0)) - height(at + vec2(PITCH, 0.0)), 2.0 * PITCH,
                 height(at - vec2(0.0, PITCH)) - height(at + vec2(0.0, PITCH)));
     lift = h;
     face = NORMAL;

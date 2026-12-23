@@ -21,14 +21,30 @@ void MAIN()
     float gone = 0.0;
     for (int i = 0; i < 8; ++i) {
         vec4 b = i < 4 ? brushA[i] : brushB[i - 4];
+        if (b.w <= 1e-4) continue;
         vec3 d = at - b.xyz;
-        gone = max(gone, b.w * exp(-dot(d, d) * 2.2));
+        float d2 = dot(d, d);
+        if (d2 < 4.0) gone = max(gone, b.w * exp(-d2 * 2.2));
     }
-    size *= 1.0 - smoothstep(0.0, 0.12, gone * 0.85 - fract(id * 7.31));
+    if (gone > 0.0) size *= 1.0 - smoothstep(0.0, 0.12, gone * 0.85 - fract(id * 7.31));
+    if (size <= 1e-5) {
+        VERTEX = p;
+        world = at;
+        turned = vec3(0.0, 1.0, 0.0);
+        spot = vec2(2.0);
+        trait = vec3(0.0);
+        return;
+    }
     // Those under the pointer tremble.
-    vec3 h = at - hand.xyz;
-    float close = hand.w * exp(-dot(h, h) * 3.0);
-    p += vec3(sin(time * 41.0 + id * 90.0), cos(time * 37.0 + id * 70.0), sin(time * 33.0 + id * 50.0)) * 0.7 * close;
+    float close = 0.0;
+    if (hand.w > 1e-4) {
+        vec3 h = at - hand.xyz;
+        float h2 = dot(h, h);
+        if (h2 < 3.5) {
+            close = hand.w * exp(-h2 * 3.0);
+            p += vec3(sin(time * 17.0 + id * 90.0), cos(time * 15.0 + id * 70.0), sin(time * 13.0 + id * 50.0)) * 0.7 * close;
+        }
+    }
     vec3 n = normalize(NORMAL + 0.25 * vec3(sin(time * 2.0 + id * 40.0), cos(time * 1.6 + id * 60.0), 0.0) * (0.4 + wind + close * 3.0));
     vec3 a = normalize(cross(n, vec3(0.13, 1.0, 0.07))), b = cross(n, a);
     float turn = id * 50.0, c = cos(turn), s = sin(turn);

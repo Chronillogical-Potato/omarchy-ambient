@@ -72,16 +72,20 @@ float strewn(vec2 p)
 vec3 litter(vec3 base, vec2 p, float grain, float n)
 {
     vec2 c = p / grain, i = floor(c);
+    bool outer = p.x < -12.8 || p.x > 13.8 || p.y < -11.5 || p.y > 11.8;
     for (int k = 0; k < 4; ++k) {
         vec2 o = i + vec2(k & 1, k >> 1) - step(fract(c), vec2(0.5));
         float h = hash2(o + n);
+        if (h > 0.66 || (outer && h > 0.115)) continue;
         if (h > strewn(o * grain)) continue;
         vec2 d = c - o - 0.5 - 0.42 * (vec2(hash2(o + n + 3.1), hash2(o + n + 7.7)) - 0.5);
         float a = h * 97.0, s = sin(a), t = cos(a);
         d = vec2(t * d.x - s * d.y, s * d.x + t * d.y);
         float e = length(d / vec2(0.19, 0.30)) - 1.0, f = fwidth(e) + 1e-4;
-        vec3 pink = mix(mix(hueB.rgb, hueF.rgb, 0.45), mix(ink.rgb, vec3(1.0), 0.6), 0.35 + 0.45 * fract(h * 53.0));
-        base = mix(base, pink * 0.92, (1.0 - smoothstep(-f, f, e)));
+        if (e < f) {
+            vec3 pink = mix(mix(hueB.rgb, hueF.rgb, 0.45), mix(ink.rgb, vec3(1.0), 0.6), 0.35 + 0.45 * fract(h * 53.0));
+            base = mix(base, pink * 0.92, (1.0 - smoothstep(-f, f, e)));
+        }
     }
     return base;
 }
@@ -89,9 +93,11 @@ void MAIN() { SHARED.reach = 1.0; BASE_COLOR = vec4(1.0); }
 void POST_PROCESS()
 {
     vec2 p = world.xz;
-    vec3 look = normalize(CAMERA_POSITION - world), n = vec3(0.0, 1.0, 0.0);
-    float away = length(CAMERA_POSITION - world);
-    // Setts laid in fans.
+    vec3 toEye = CAMERA_POSITION - world;
+    float away = length(toEye);
+    float shoreMix = smoothstep(24.0, 52.0, away);
+
+    // Setts laid in fans (keep fwidth outside non-uniform branches).
     const float FAN = 1.05;
     vec2 g = p / vec2(FAN, FAN * 0.5);
     float row = floor(g.y), best = 9.0;
@@ -102,40 +108,59 @@ void POST_PROCESS()
         if (length(p - h) < FAN * 0.5 + 0.02 && p.y >= h.y - 0.001) { hub = h; best = length(p - h); break; }
     }
     if (best > 8.0) { hub = vec2((floor(g.x - 0.5 * mod(row, 2.0)) + 0.5 + 0.5 * mod(row, 2.0)) * FAN, row * FAN * 0.5); best = length(p - hub); }
-    vec2 d = p - hub;
-    float ring = floor(best / 0.088), around_ = atan(d.x, d.y), many = max(2.0, floor(3.14159 * (ring + 0.5) * 0.088 / 0.105));
-    float turn = around_ / 3.14159 * many + ring * 0.37, one = hash2(vec2(ring + hub.x * 7.0, floor(turn) + hub.y * 13.0));
-    vec2 f = vec2(abs(fract(best / 0.088) - 0.5), abs(fract(turn) - 0.5));
-    vec2 aa = vec2(fwidth(best / 0.088), 0.0) + 0.02;
-    float gap = max(smoothstep(0.42 - aa.x, 0.44 + aa.x, f.x), smoothstep(0.42 - aa.x, 0.45 + aa.x, f.y)) * smoothstep(1.4, 0.4, aa.x);
-    vec3 stone = mix(mix(ink.rgb, hueD.rgb, 0.22), vec3(0.80, 0.69, 0.58), 0.55);
-    float worn = noise(p * 0.55) * 0.6 + noise(p * 2.1) * 0.4;
-    vec3 base = stone * (0.50 + 0.20 * one * smoothstep(16.0, 4.0, away) + 0.24 * worn);
-    base = mix(base, base * 0.42, gap);
-    // The stones are domed, so low light finds their edges.
-    vec2 tilt = (vec2(fract(best / 0.088) - 0.5, 0.0).x * normalize(d + 1e-4)) * 0.42 * smoothstep(12.0, 3.0, away);
-    n = normalize(vec3(tilt.x + (one - 0.5) * 0.10, 1.0, tilt.y + (fract(one * 7.0) - 0.5) * 0.10));
-    // The court ends at its wall; past it there is grass, and the drive.
-    float rough = 0.25 * (noise(p * 2.0) - 0.5), court = max(max(p.x - 14.5, -16.0 - p.x), p.y - 19.0), lawn = length(p - vec2(-21.5, 16.1)) - 23.72, drive = max(abs(p.y - 6.0) - 1.7 + rough, 14.0 - p.x);
+    float aaX = fwidth(best / 0.088) + 0.02;
+
+    if (shoreMix >= 1.0) {
+        COLOR_SUM = vec4(shore(), 1.0);
+        return;
+    }
+
+    vec3 look = toEye / max(away, 1e-5), n = vec3(0.0, 1.0, 0.0);
+    float court = max(max(p.x - 14.5, -16.0 - p.x), p.y - 19.0), lawn = length(p - vec2(-21.5, 16.1)) - 23.72;
+    float rough = (p.x > 13.95 && abs(p.y - 6.0) < 1.88) ? 0.25 * (noise(p * 2.0) - 0.5) : 0.0;
+    float drive = max(abs(p.y - 6.0) - 1.7 + rough, 14.0 - p.x);
     float wild = smoothstep(-0.05, 0.05, max(min(court, drive), -lawn));
-    base = mix(base, turf(p), wild); n = normalize(mix(n, vec3(0.0, 1.0, 0.0), wild)); gap = max(gap, wild);
+
+    vec3 base = vec3(0.0);
+    float gap = 1.0;
+    if (wild < 1.0) {
+        vec2 d = p - hub;
+        float ring = floor(best / 0.088), around_ = atan(d.x, d.y), many = max(2.0, floor(3.14159 * (ring + 0.5) * 0.088 / 0.105));
+        float turn = around_ / 3.14159 * many + ring * 0.37, one = hash2(vec2(ring + hub.x * 7.0, floor(turn) + hub.y * 13.0));
+        vec2 f = vec2(abs(fract(best / 0.088) - 0.5), abs(fract(turn) - 0.5));
+        gap = max(smoothstep(0.42 - aaX, 0.44 + aaX, f.x), smoothstep(0.42 - aaX, 0.45 + aaX, f.y)) * smoothstep(1.4, 0.4, aaX);
+        vec3 stone = mix(mix(ink.rgb, hueD.rgb, 0.22), vec3(0.80, 0.69, 0.58), 0.55);
+        float worn = noise(p * 0.55) * 0.6 + noise(p * 2.1) * 0.4;
+        base = stone * (0.50 + 0.20 * one * smoothstep(16.0, 4.0, away) + 0.24 * worn);
+        base = mix(base, base * 0.42, gap);
+        vec2 tilt = ((fract(best / 0.088) - 0.5) * normalize(d + 1e-4)) * 0.42 * smoothstep(12.0, 3.0, away);
+        n = normalize(vec3(tilt.x + (one - 0.5) * 0.10, 1.0, tilt.y + (fract(one * 7.0) - 0.5) * 0.10));
+    }
+    if (wild > 0.0) {
+        base = mix(base, turf(p), wild);
+        n = normalize(mix(n, vec3(0.0, 1.0, 0.0), wild));
+        gap = max(gap, wild);
+    }
     base = litter(litter(base, p, 0.085, 0.0), p + 0.31, 0.066, 40.0);
     // The dark under the car, softer the higher the sill.
     vec2 c = vec2(dot(p - car.xy, car.zw), dot(p - car.xy, vec2(-car.w, car.z)));
     float under = length(max(abs(c) - vec2(1.95, 0.84), 0.0));
     float ao = 1.0 - 0.86 * (1.0 - smoothstep(0.0, 0.42, under));
-    // Against the walls and the pillars too.
     ao *= 0.55 + 0.45 * smoothstep(-8.4, -7.4, p.y);
     vec3 col = lit(base, world, n, SHARED.reach) * ao;
-    // Rubbed smooth, they take a little of the sky.
-    vec3 r = reflect(-look, normalize(n * vec3(0.4, 1.0, 0.4)));
-    float sheen = pow(1.0 - max(dot(look, vec3(0.0, 1.0, 0.0)), 0.0), 4.0) * (1.0 - gap);
-    col += (heaven(r) * 0.30 + sunshine() * pow(max(dot(r, sun), 0.0), 24.0) * 0.9 * SHARED.reach) * sheen * ao;
-    // What the headlights reach.
+    float sheen = pow(1.0 - max(look.y, 0.0), 4.0) * (1.0 - gap);
+    if (sheen > 0.0) {
+        vec3 r = reflect(-look, normalize(n * vec3(0.4, 1.0, 0.4)));
+        col += (heaven(r) * 0.30 + sunshine() * pow(max(dot(r, sun), 0.0), 24.0) * 0.9 * SHARED.reach) * sheen * ao;
+    }
     vec2 q = vec2(c.x - 2.1, abs(c.y) - 0.72);
-    float beam = q.x > 0.0 ? exp(-pow(q.y / (0.22 + q.x * 0.30), 2.0)) * smoothstep(0.0, 0.7, q.x) / (1.0 + q.x * q.x * 0.16) : 0.0;
-    col += base * mix(ink.rgb, vec3(1.0, 0.95, 0.85), 0.7) * beam * (mix(0.85, 0.05, light) + rev * 1.1 + kick * 0.25 * (1.0 - light));
-    // Far off the slope goes over into the shore.
-    col = mix(col, shore(), smoothstep(24.0, 52.0, away));
+    if (q.x > 0.0) {
+        float w = 0.22 + q.x * 0.30;
+        if (abs(q.y) < w * 4.5) {
+            float beam = exp(-(q.y * q.y) / (w * w)) * smoothstep(0.0, 0.7, q.x) / (1.0 + q.x * q.x * 0.16);
+            col += base * mix(ink.rgb, vec3(1.0, 0.95, 0.85), 0.7) * beam * (mix(0.85, 0.05, light) + rev * 1.1 + kick * 0.25 * (1.0 - light));
+        }
+    }
+    col = mix(col, shore(), shoreMix);
     COLOR_SUM = vec4(col, 1.0);
 }

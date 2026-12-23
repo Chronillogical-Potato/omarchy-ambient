@@ -1,4 +1,5 @@
 VARYING vec2 spot;
+const float LAP = 6283.1853;    // scene.loop: `time` starts over here
 VARYING vec3 world;
 VARYING float what;
 
@@ -27,14 +28,14 @@ void MAIN()
     } else if (INSTANCE_INDEX < 190) {
         // Air: a string from beside the mark, one from the wood, and pearls from the leaves.
         what = 1.0;
-        float t = fract(b + time * (0.075 + 0.05 * c)), from = a < 0.45 ? 0.0 : a < 0.70 ? 1.0 : 2.0;
+        float t = fract(b + time * floor((0.075 + 0.05 * c) * LAP + 0.5) / LAP), from = a < 0.45 ? 0.0 : a < 0.70 ? 1.0 : 2.0;
         vec2 at = from < 0.5 ? vec2(stand.x + 7.4, stand.z + 1.0) : from < 1.5 ? vec2(-14.5, -9.0) : vec2((hash(i + 0.9) * 2.0 - 1.0) * wide, mix(-17.0, 2.0, hash(i + 0.11)));
         float bed = ground(at);
         world = vec3(at.x + sin(time * 2.6 + i + t * 11.0) * 0.28 * t + (c - 0.5) * 0.7, mix(bed + 0.4, 12.5, t), at.y + cos(time * 2.1 + i * 2.0) * 0.2 * t);
         size = (from > 1.5 ? 0.05 : 0.07 + 0.15 * c * c) * (0.6 + 0.7 * t) * step(c, 0.45 + 0.55 * load) * smoothstep(0.0, 0.03, t);
     } else {
         what = 0.0;
-        world = vec3((fract(a + time * 0.003 * (b - 0.5)) - 0.5) * 2.0 * wide, (fract(b + sin(time * 0.05 + i) * 0.03) - 0.5) * 22.0, mix(-20.0, 14.0, c));
+        world = vec3((fract(a + time * floor(0.003 * (b - 0.5) * LAP + 0.5) / LAP) - 0.5) * 2.0 * wide, (fract(b + sin(time * 0.05 + i) * 0.03) - 0.5) * 22.0, mix(-20.0, 14.0, c));
         size = 0.022 + 0.024 * hash(i + 0.5);
     }
     vec3 right = normalize(cross(CAMERA_DIRECTION, vec3(0.0, 1.0, 0.0))), up = cross(right, CAMERA_DIRECTION);

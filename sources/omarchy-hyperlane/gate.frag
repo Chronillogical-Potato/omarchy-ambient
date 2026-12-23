@@ -13,11 +13,15 @@ void MAIN()
     vec3 r = reflect(-toEye, n);
     float front = 1.0 - smoothstep(0.0, 0.45, stroke.y);
     float bevel = 1.0 - smoothstep(0.0, 0.3, abs(stroke.y - 0.5));
-    float run = exp(-fract(stroke.x * 2.0 - time * 0.7) * 6.0);
+    float run = exp(-fract(stroke.x * 2.0 - time * 0.699963440) * 6.0);
     vec3 col = hue * (0.42 + 0.45 * facing) + mix(hueC.rgb, hueB.rgb, r.y * 0.5 + 0.5) * pow(1.0 - facing, 2.0) * 0.8;
     col += hue * run * (front * 1.3 + bevel * 2.4) + hue * bevel * 1.5;
     float hot = ahead - shot;
-    col += hue * exp(-hot * hot * 0.00005) * 1.1 + hue * (flash * 0.3 + kick * (0.35 + bevel * 1.2));
+    float gateHit = exp(-hot * hot * 0.00005) * smoothstep(0.0, 260.0, shot);
+    float gateBeat = exp(-hot * hot * 0.000012) * smoothstep(0.0, 140.0, ahead);
+    col += hue * gateHit * 0.95 + hue * (flash * 0.2 + kick * (0.25 + bevel * 0.9) * gateBeat);
+    // Going by the lens it fills the picture for a moment: not a flash of light.
+    col *= mix(0.45, 1.0, smoothstep(10.0, 220.0, ahead));
     vec3 paper = hue * (0.6 + 0.45 * facing) + vec3(run * front * 0.25);
     col = mix(col, paper, light);
     // Drawn in out of the glare rather than popping into view.

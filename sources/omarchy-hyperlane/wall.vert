@@ -67,16 +67,17 @@ void MAIN()
     float r = hash(key);
     float wave = 0.5 + 0.5 * sin(id * 0.35 - time * 3.0 + side * 1.6);
     float tall = 3.0 + r * r * 15.0 * (1.0 - lit) + lit * (9.0 + wave * 9.0);
-    hue = ramp(id / 96.0 * 1.0 + side * 0.06 + time * 0.02);
-    // The shot is a ring of light racing ahead of the camera.
+    hue = ramp(id / 96.0 * 1.0 + side * 0.06 + time * 0.020053523);
+    // The shot is a ring of light racing ahead of the camera, eased in as it leaves.
     float near = ahead - shot;
-    float hot = exp(-near * near * 0.00012);
+    float hot = exp(-near * near * 0.00012) * smoothstep(0.0, 260.0, shot) * smoothstep(0.0, 140.0, ahead);
     tall += hot * 14.0;
     // The bass along the middle of each wall, the treble in the corners.
     float loud = heard(abs(lane - 10.0) / 10.0) * (0.75 + 0.25 * sin(id * 0.9 - time * 5.0));
     tall += loud * (8.0 + 24.0 * r) * mix(1.0, 0.6, lit);
-    edge = lit * (0.85 + wave * 0.45) + hot * 1.1 + step(0.985, r) * 0.9 * (0.5 + 0.5 * sin(time * 6.0 + key)) + flash * 0.12
-         + loud * loud * (0.35 + 0.5 * r) * (1.0 - lit) + lit * kick * 0.6;
+    float ringWave = 0.45 + 0.55 * exp(-(ahead - shot * 0.65) * (ahead - shot * 0.65) * 0.00001225);
+    edge = lit * (0.85 + wave * 0.45) + hot * 0.95 + step(0.985, r) * 0.9 * (0.5 + 0.5 * sin(time * 6.0 + key)) + flash * 0.08
+         + loud * loud * (0.35 + 0.5 * r) * (1.0 - lit) + lit * kick * 0.45 * ringWave;
 
     const float HALF = 105.0;
     vec3 v = vec3((lane - 10.0) * 10.0 + VERTEX.x * 0.092, -HALF + (VERTEX.y * 0.01 + 0.5) * tall, VERTEX.z * 0.01 * pitch * 0.92);

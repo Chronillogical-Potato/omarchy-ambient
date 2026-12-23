@@ -16,7 +16,7 @@ void MAIN()
 {
     float i = float(INSTANCE_INDEX);
     vec3 q = VERTEX * 0.02;
-    float beat_ = time * (1.1 + 0.4 * hash(i)) + i * 1.7, push = pow(0.5 + 0.5 * sin(beat_), 2.0);
+    float beat_ = time * floor((1.1 + 0.4 * hash(i)) * 2400.0 + 0.5) / 2400.0 + i * 1.7, push = pow(0.5 + 0.5 * sin(beat_), 2.0);
     float a = atan(q.z, q.x), size = (1.7 + 1.6 * hash(i + 0.6)) * (1.0 + kick * 0.12), rim = length(q.xz);
     // The lower half hangs down as a fringe of arms.
     float arms = pow(abs(sin(a * 4.0 + i)), 0.6);

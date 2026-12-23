@@ -1,4 +1,7 @@
 VARYING vec3 dir;
+const float LAP = 6283.1853;    // scene.loop: `time` starts over here
+// Noise does not come round like a wave does, so MAIN paints the last seconds of a lap twice and blends.
+float now;
 
 // The big sign: its middle, and the size of one cell of the mark.
 const vec2 SIGN = vec2(0.0, 44.0);
@@ -123,7 +126,7 @@ vec3 wall(vec2 p, vec3 v, float far, bool mirror)
     if (door < 0.0) {
         vec2 pane = abs(fract(vec2((p.x - 43.5) / 6.5, p.y / 7.0)) - 0.5);
         float bar = smoothstep(0.44, 0.47, max(pane.x, pane.y));
-        own = warm * (0.75 + 0.25 * noise(p * 0.5 + time * 0.2)) * (1.0 - bar) * mix(1.15, 0.6, light) * (1.0 + kick * 0.7);
+        own = warm * (0.75 + 0.25 * noise(p * 0.5 + now * 0.2)) * (1.0 - bar) * mix(1.15, 0.6, light) * (1.0 + kick * 0.7);
         base = sky.rgb * 0.2;
     } else if (door < 0.8) base *= 0.4;
     spill += warm * (0.55 + kick * 0.5) * exp(-max(door, 0.0) * 0.22);
@@ -141,10 +144,10 @@ vec3 wall(vec2 p, vec3 v, float far, bool mirror)
     lit += mix(ink.rgb, hueD.rgb, 0.3) * touching * exp(-t * t * 0.0024) * 1.7;
     if (car >= 0.0) {
         float x = mix(-190.0, 190.0, car);
-        lit += ink.rgb * exp(-pow((p.x - x) * 0.035, 2.0)) * exp(-abs(p.y - 12.0) * 0.045) * 1.5;
+        lit += ink.rgb * exp(-(p.x - x) * (p.x - x) * 0.001225) * exp(-abs(p.y - 12.0) * 0.045) * 1.5;
     }
     // Water running down the bricks.
-    float wet = mirror ? 0.0 : pow(noise(vec2(p.x * 1.6, p.y * 0.10 + time * 0.9)), 5.0) * rain;
+    float wet = mirror ? 0.0 : pow(noise(vec2(p.x * 1.6, p.y * 0.10 + now * 0.9)), 5.0) * rain;
     vec3 col = base * lit * mix(1.6, 1.0, light) + spill * (wet * 0.8 + 0.05 * joint) + own;
     col += lamps * mix(1.0, 0.0, light);
     col = mix(col, paintOf, cover * light);
@@ -155,7 +158,7 @@ vec3 wall(vec2 p, vec3 v, float far, bool mirror)
     return mix(col, night, smoothstep(140.0, 420.0, far));
 }
 
-void MAIN()
+vec3 paint()
 {
     vec3 v = normalize(dir), o = CAMERA_POSITION;
     float toWall = v.z < -1e-4 ? -o.z / v.z : 1e5;
@@ -173,15 +176,15 @@ void MAIN()
         float curb = step(16.0, a.y);
         float puddle = smoothstep(0.40, 0.62, noise(a * 0.055 + 3.0) * 0.7 + noise(a * 0.16) * 0.3 + 0.08 * rain);
         float rough = noise(a * 1.7) * 0.5 + noise(a * 5.1) * 0.5;
-        vec2 slope = (vec2(noise(a * 1.3 + time * 0.5), noise(a * 1.3 + 7.0 - time * 0.4)) - 0.5) * mix(0.10, 0.012, puddle);
+        vec2 slope = (vec2(noise(a * 1.3 + now * 0.5), noise(a * 1.3 + 7.0 - now * 0.4)) - 0.5) * mix(0.10, 0.012, puddle);
         // Rings where drops land.
         for (int k = 0; k <= detail; ++k) {
             vec2 g = a / (5.0 + float(k) * 2.3) + float(k) * 3.7;
             vec2 id = floor(g);
-            float beat = time * (1.1 + 0.3 * float(k)) + hash(id) * 9.0, turn = floor(beat), age = fract(beat);
+            float beat = now * (1.1 + 0.3 * float(k)) + hash(id) * 9.0, turn = floor(beat), age = fract(beat);
             if (hash(id + turn * 0.37) > rain) continue;
             vec2 c = fract(g) - 0.3 - 0.4 * vec2(hash(id + turn), hash(id - turn));
-            float r = length(c), w = sin((r - age * 0.42) * 62.0) * exp(-pow((r - age * 0.42) * 15.0, 2.0)) * (1.0 - age);
+            float r = length(c), w = sin((r - age * 0.42) * 62.0) * exp(-(r - age * 0.42) * (r - age * 0.42) * 225.0) * (1.0 - age);
             slope += c / max(r, 0.01) * w * (0.10 + kick * 0.10) * mix(0.4, 1.0, puddle);
         }
         vec3 n = normalize(vec3(slope.x, 1.0, slope.y));
@@ -217,5 +220,16 @@ void MAIN()
     vec3 mist = mix(mix(hueB.rgb, hueA.rgb, smoothstep(-0.4, 0.0, v.x)), hueC.rgb, smoothstep(0.0, 0.5, v.x));
     float mean = (tubesA.x + tubesA.y + tubesA.z + tubesA.w + tubesB.x + tubesB.y + tubesB.z) / 7.0;
     col += mist * exp(-dot(m, m) * 5.5) * 0.10 * (0.4 + rain) * mean * (1.0 - light);
+    return col;
+}
+
+void MAIN()
+{
+    now = time;
+    vec3 col = paint();
+    if (time > LAP - 6.0) {
+        now = time - LAP;
+        col = mix(col, paint(), smoothstep(LAP - 6.0, LAP, time));
+    }
     FRAGCOLOR = vec4(col, 1.0);
 }

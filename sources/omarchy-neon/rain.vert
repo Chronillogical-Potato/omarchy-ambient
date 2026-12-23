@@ -9,7 +9,7 @@ void MAIN()
     // A box of rain in front of the wall, wide enough for any look around.
     float z = 2.0 + pow(c, 0.8) * 150.0;
     float fall = 95.0 + 40.0 * hash(i + 0.9);
-    float y = 82.0 - fract(b + time * fall / 84.0) * 84.0;
+    float y = 82.0 - fract(b + time * floor(fall / 84.0 * 6283.1853 + 0.5) / 6283.1853) * 84.0;
     vec3 at = vec3((a - 0.5) * 260.0 + (82.0 - y) * 0.07, y, z);
     float away = distance(at, eye);
     float on = step(hash(i + 0.17), 0.25 + rain * 0.75) * smoothstep(6.0, 22.0, away);

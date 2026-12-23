@@ -14,6 +14,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     property real spin: 0
     property real flare: 0
     // Radius of the shock running out through the disk.
@@ -55,9 +58,12 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
-            scene.spin += dt * (1 + ambient.audio.energy * 0.9 + ambient.load.cpu * 1.5 + scene.flare * 1.6);
+            if (scene.time >= scene.loop) {
+                scene.time -= scene.loop;
+            }
+            scene.spin = (scene.spin + dt * (1 + ambient.audio.energy * 0.9 + ambient.load.cpu * 1.5 + scene.flare * 1.6)) % scene.loop;
             scene.flare *= Math.exp(-dt * 0.75);
-            scene.shock += dt * 7.5;
+            scene.shock = Math.min(100, scene.shock + dt * 7.5);
             scene.jets += (0.12 + ambient.load.cpu * 0.3 - scene.jets) * (1 - Math.exp(-dt * 0.55));
             scene.lean += (scene.leanGoal - scene.lean) * (1 - Math.exp(-dt * 1.6));
 
@@ -119,6 +125,7 @@ Item {
             source: "#Sphere"
             scale: Qt.vector3d(60, 60, 60)
             position: camera.scenePosition
+            depthBias: 1e6
             materials: Space {
                 cullMode: Material.FrontFaceCulling
                 depthDrawMode: Material.NeverDepthDraw
@@ -139,19 +146,20 @@ Item {
             fragmentShader: "rubble.frag"
         }
 
+        LogoGeometry { id: beveledRock; depth: 1.5; bevel: 0.16 }
         Model {
             geometry: LogoGeometry { plain: true; depth: 1.8 }
             instancing: Copies { instanceCount: [350, 700, 1200][view.quality] }
             materials: Rock {}
         }
         Model {
-            geometry: LogoGeometry { depth: 1.5; bevel: 0.16 }
+            geometry: beveledRock
             instancing: Copies { instanceCount: [14, 20, 26][view.quality] }
             materials: Rock { kind: 1 }
         }
         Model {
             visible: scene.fall > 0
-            geometry: LogoGeometry { depth: 1.5; bevel: 0.16 }
+            geometry: beveledRock
             instancing: Copies { instanceCount: 1 }
             materials: Rock { kind: 2 }
         }

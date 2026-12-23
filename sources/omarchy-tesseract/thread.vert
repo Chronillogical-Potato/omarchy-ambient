@@ -57,7 +57,7 @@ void MAIN()
     vec4 p = vec4(hash(i), hash(i + 0.2), hash(i + 0.4), hash(i + 0.6)) * 2.0 - 1.0;
     float pick = hash(i + 0.8);
     int k = pick < 0.55 ? 3 : int((pick - 0.55) / 0.15);
-    float t = fract(hash(i + 0.9) + time * (0.05 + 0.09 * hash(i + 0.1)));
+    float t = fract(hash(i + 0.9) + time * floor((0.05 + 0.09 * hash(i + 0.1)) * 6283.1853 + 0.5) / 6283.1853);
     float long_ = 0.10 + 0.45 * hash(i + 0.3) * (1.0 + moving);
     p -= p * axis(k);
     float at = t * (2.0 + long_) - 1.0;

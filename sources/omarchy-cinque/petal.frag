@@ -38,8 +38,9 @@ vec3 lit(vec3 albedo, vec3 p, vec3 n, float reach) { return albedo * (sunshine()
 
 void MAIN()
 {
+    if (abs(spot.x) > 0.713 || spot.y < -1.0 || spot.y > 0.80 + abs(spot.x) * 0.75) discard;
     float wide = 0.66 * sqrt(max(0.0, 1.0 - spot.y * spot.y)) * (0.78 + 0.3 * spot.y);
-    if (abs(spot.x) > wide || spot.y > 0.80 + abs(spot.x) * 0.75) discard;
+    if (abs(spot.x) > wide) discard;
     vec3 white = mix(ink.rgb, vec3(1.0), 0.7), rose = mix(hueB.rgb, hueF.rgb, 0.45);
     vec3 base = mix(rose, white, 0.30 + 0.45 * tone.x);
     base = mix(base, rose, smoothstep(0.1, -0.9, spot.y) * 0.5);

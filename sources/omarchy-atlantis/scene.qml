@@ -15,6 +15,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 2400 turns for every
+    // sin(time * w) whose w has two decimals, and for the caustics' own. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 4800 * Math.PI
     property real age: 60
     property vector3d from: Qt.vector3d(0, 20, 0)
     property real load: 0
@@ -29,7 +32,7 @@ Item {
         const tall = Math.tan(camera.fieldOfView * Math.PI / 360), at = camera.scenePosition;
         const dir = camera.forward.plus(camera.right.times(pilot.steerX * tall * width / Math.max(1, height)))
                           .plus(camera.up.times(pilot.steerY * tall));
-        let to = at.plus(dir.times((at.z - 9) / Math.max(0.1, -dir.z)));
+        let to = at.plus(dir.times(Math.min(120, (at.z - 9) / Math.max(0.1, -dir.z))));
         to = Qt.vector3d(to.x, Math.max(2.5, to.y), to.z);
         drift = drift.times(Math.exp(-dt * 11)).plus(to.minus(lamp).times(dt * 60));
         lamp = lamp.plus(drift.times(dt));
@@ -68,6 +71,7 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
+            if (scene.time >= scene.loop) scene.time -= scene.loop;
             scene.age += dt;
             scene.turn += dt * (1 + pilot.boost * 3);
             scene.load += (Math.min(1, ambient.load.cpu + ambient.audio.energy * 0.6) - scene.load) * (1 - Math.exp(-dt * 0.8));
@@ -157,6 +161,7 @@ Item {
         Model {
             source: "#Sphere"
             scale: Qt.vector3d(24, 24, 24)
+            depthBias: 1e6
             materials: Wet {
                 cullMode: Material.FrontFaceCulling
                 depthDrawMode: Material.NeverDepthDraw

@@ -12,11 +12,15 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     // Letters already typed; -1..6, and the time each one left its key.
     property int typed: 0
     property var leaps: [-100, -100, -100, -100, -100, -100, -100]
     property real gone: -100
     property real cheer: 0
+    property real cheerGoal: 0
     property real wait: 1.2
     property int line: 0
     // The last six presses: x, z, when, how hard.
@@ -61,7 +65,7 @@ Item {
             wait = typed === 7 ? 1.5 : 0.24 + Math.random() * 0.2;
         } else if (typed === 7) {
             press(["Return"], 1.6);
-            cheer = 1;
+            cheerGoal = 1;
             typed = 8;
             wait = 7;
         } else {
@@ -83,14 +87,23 @@ Item {
             else scene.wait = 0;
         }
         onCycle: scene.wait = 0
-        onButton: { scene.cheer = 1; scene.press(["Super", "Space"], 1.6); }
+        onButton: { scene.cheerGoal = 1; scene.press(["Super", "Space"], 1.6); }
     }
 
     Connections {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
-            scene.cheer *= Math.exp(-dt * 0.8);
+            if (scene.time >= scene.loop) {
+                scene.time -= scene.loop;
+                // What happened before keeps its age.
+                scene.leaps = scene.leaps.map(t => t - scene.loop);
+                scene.gone -= scene.loop;
+                scene.holdUntil -= scene.loop;
+                scene.presses = scene.presses.map(p => Qt.vector4d(p.x, p.y, p.z - scene.loop, p.w));
+            }
+            scene.cheerGoal *= Math.exp(-dt * 0.9);
+            scene.cheer += (scene.cheerGoal - scene.cheer) * (1 - Math.exp(-dt * (scene.cheerGoal > scene.cheer ? 11 : 3)));
             scene.wait -= dt * (1 + Math.max(0, pilot.boost) * 2);
             if (scene.wait <= 0) scene.type();
             if (scene.time > scene.holdUntil && scene.held[0] >= 0) scene.held = [-1, -1, -1];
@@ -168,7 +181,7 @@ Item {
             }
         }
 
-        Nebula { colors: themed; time: scene.time; flash: scene.cheer }
+        Nebula { colors: themed; time: scene.time; flash: scene.cheer * 0.30 }
 
         // The case, lit by what the keys let through.
         Model {

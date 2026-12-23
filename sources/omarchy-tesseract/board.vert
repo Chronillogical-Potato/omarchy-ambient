@@ -68,7 +68,12 @@ void MAIN()
         shine = 1.9 + moving * 1.4 + kick * 1.8;
     }
     vec3 n;
-    world = beam(a, b, thick, VERTEX, NORMAL, n);
+    float camNear = smoothstep(55.0, 130.0, min(distance(a, CAMERA_POSITION), distance(b, CAMERA_POSITION)));
+    if (i >= 384) {
+        float edgeWave = 0.4 + 0.6 * sin(length(a + b) * 0.015 - time * 2.5);
+        shine = 1.9 + moving * 1.4 + kick * 0.9 * edgeWave;
+    }
+    world = beam(a, b, thick * camNear, VERTEX, NORMAL, n);
     face = n;
     POSITION = VIEWPROJECTION_MATRIX * vec4(world, 1.0);
 }

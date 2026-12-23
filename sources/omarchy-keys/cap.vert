@@ -19,7 +19,7 @@ float ripples(vec2 at)
 }
 vec3 rainbow(vec2 at)
 {
-    float t = fract(at.x / 300.0 + at.y / 400.0 - time * 0.05) * 4.0;
+    float t = fract(at.x / 300.0 + at.y / 400.0 - time * 0.049974652) * 4.0;
     vec3 c = mix(hueA.rgb, hueC.rgb, smoothstep(0.0, 1.0, t));
     c = mix(c, hueB.rgb, smoothstep(1.0, 2.0, t));
     c = mix(c, hueD.rgb, smoothstep(2.0, 3.0, t));
@@ -57,7 +57,7 @@ void MAIN()
     float loud = heard((at.x + 145.0) / 290.0), row = (45.0 - at.y) / 90.0;
     float lit = smoothstep(row - 0.05, row + 0.12, loud * 1.7);
     v.y += lit * 3.6;
-    glow = rainbow(at) * (wave * 1.6 + near * 0.9 + down * 1.8 + cheer * 0.8 + lit * 1.5);
+    glow = rainbow(at) * (wave * 1.6 + near * 0.9 + down * 1.8 + cheer * 0.35 * (0.5 + 0.5 * sin(at.x * 0.035 - time * 6.0)) + lit * 1.35);
     trait = vec4(data.xyz, down);
     world = v + vec3(at.x, 0.0, at.y);
     turned = NORMAL;

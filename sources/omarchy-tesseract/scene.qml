@@ -12,6 +12,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     property real wave: 100
     property real pull: 0
     property int plane: 0
@@ -68,7 +71,8 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt * (1 + Math.max(0, pilot.boost));
-            scene.wave += dt * 1.15;
+            if (scene.time >= scene.loop) scene.time -= scene.loop;
+            scene.wave = Math.min(100, scene.wave + dt * 1.15);
             scene.rest += dt * (1 + ambient.load.cpu);
             if (scene.rest > 9) scene.fold(1);
             const k = 1 - Math.exp(-dt * 0.75), most = dt * 0.42;

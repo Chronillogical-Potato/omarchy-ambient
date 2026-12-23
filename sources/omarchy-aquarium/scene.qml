@@ -14,6 +14,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     property real load: 0
     readonly property real wide: Math.max(12, 13.2 * width / Math.max(1, height))
     readonly property vector3d stand: Qt.vector3d(4.6, Garden.ground(4.6, -9), -9)
@@ -26,7 +29,7 @@ Item {
         const dir = camera.forward.plus(camera.right.times(pilot.steerX * tall * width / Math.max(1, height)))
                           .plus(camera.up.times(pilot.steerY * tall));
         shoal.eye = at;
-        shoal.finger = finger = at.plus(dir.times((at.z - 0.5) / Math.max(0.1, -dir.z)));
+        shoal.finger = finger = at.plus(dir.times(Math.min(45, (at.z - 0.5) / Math.max(0.1, -dir.z))));
     }
     readonly property var stones: [
         [-3.4, -5.5, 2.5, 1.9, 0], [-6.2, -3.4, 1.6, 1.2, 1], [10.6, -6.2, 2.7, 2.3, 2], [13.6, -4.0, 1.7, 1.2, 3],
@@ -57,6 +60,9 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
+            if (scene.time >= scene.loop) {
+                scene.time -= scene.loop;
+            }
             scene.load += (Math.min(1, ambient.load.cpu + ambient.audio.energy * 0.8) - scene.load) * (1 - Math.exp(-dt * 0.8));
             scene.point();
             shoal.step(dt);
@@ -164,6 +170,7 @@ Item {
 
         Model {
             source: "#Sphere"
+            depthBias: 1e6
             position: camera.position
             scale: Qt.vector3d(8, 8, 8)
             materials: Wet { cullMode: Material.FrontFaceCulling; depthDrawMode: Material.NeverDepthDraw; vertexShader: "open.vert"; fragmentShader: "open.frag" }

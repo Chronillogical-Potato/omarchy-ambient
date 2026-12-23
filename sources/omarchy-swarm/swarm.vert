@@ -35,7 +35,7 @@ float heard(float t)
 Seat dust(float i, float inner, float spread)
 {
     Seat s;
-    float a = hash(i) * TAU + time * (0.05 + hash(i + 0.3) * 0.13);
+    float a = hash(i) * TAU + time * floor(50.0 + hash(i + 0.3) * 130.0) * 0.001;
     float r = inner + pow(hash(i + 0.7), 1.6) * spread;
     float y = (hash(i + 0.9) - 0.5) * (40.0 + r * 0.35);
     s.at = turnX(0.35) * vec3(cos(a) * r, y, sin(a) * r);
@@ -95,8 +95,8 @@ Seat seat(int shape, float i)
         s.at.y += (18.0 - cell.y) / 18.0 * heard(cell.x / 80.0) * 46.0;
         s.spin = turnY(-cos(w) * 0.28);
         s.size = vec3(unit / side, unit * 1.25 / side, 3.4) * 0.92;
-        float sweep = fract(cell.x / 81.0 * 0.8 + cell.y * 0.012 - time * 0.13);
-        s.hue = ramp(cell.x / 81.0 * 0.8 + time * 0.03);
+        float sweep = fract(cell.x / 81.0 * 0.8 + cell.y * 0.012 - time * 0.130029589);
+        s.hue = ramp(cell.x / 81.0 * 0.8 + time * 0.029921130);
         s.heat = 0.6 + 1.1 * exp(-sweep * 16.0);
         return s;
     }
@@ -119,7 +119,7 @@ Seat seat(int shape, float i)
             s.heat = 0.35 + high * pulse * 1.4;
             return s;
         }
-        float a = hash(i) * TAU + time * (0.55 - hash(i + 0.4) * 0.2);
+        float a = hash(i) * TAU + time * floor(550.0 - hash(i + 0.4) * 200.0) * 0.001;
         float r = 128.0 + hash(i + 0.4) * 78.0;
         r += step(0.5, fract(r * 0.045)) * 4.0;
         s.at = turnZ(0.4) * turnX(0.16) * vec3(cos(a) * r, (hash(i + 0.8) - 0.5) * 3.0, sin(a) * r);
@@ -134,7 +134,7 @@ Seat seat(int shape, float i)
         float arm = floor(hash(i) * 3.0);
         float r = pow(hash(i + 0.13), 0.72) * 235.0 + 3.0;
         float scatter = (hash(i + 0.31) - 0.5) * (hash(i + 0.77)) * 1.5;
-        float a = arm * TAU / 3.0 + log(r) * 2.3 + scatter - time * (14.0 / (r * 0.3 + 24.0));
+        float a = arm * TAU / 3.0 + log(r) * 2.3 + scatter - time * floor(14000.0 / (r * 0.3 + 24.0)) * 0.001;
         float thick = exp(-r * 0.03) * 34.0 + 5.0;
         vec3 p = vec3(cos(a) * r, (hash(i + 0.53) + hash(i + 0.59) - 1.0) * thick, sin(a) * r);
         s.at = turnX(0.62) * turnZ(0.22) * p;
@@ -166,7 +166,7 @@ Seat seat(int shape, float i)
         s.size = vec3(6.6, 2.2, 3.4);
         s.at = turnY(time * 0.22) * s.at;
         s.spin = turnY(time * 0.22) * s.spin;
-        float run = fract(row / rowCount * 4.0 - time * 0.3);
+        float run = fract(row / rowCount * 4.0 - time * 0.300007068);
         s.hue = ramp(t / TAU * 2.0 + k / WIDTH * 0.15);
         s.heat = 0.45 + 1.3 * exp(-run * 9.0);
         return s;
@@ -174,7 +174,7 @@ Seat seat(int shape, float i)
     if (shape == 5) {
         // A tiled desktop: four windows, their text and their borders.
         vec4 box[4];
-        float swap = smoothstep(0.35, 0.65, abs(fract(time * 0.11) * 2.0 - 1.0));
+        float swap = smoothstep(0.35, 0.65, abs(fract(time * 0.109976066) * 2.0 - 1.0));
         float split = mix(-30.0, 48.0, swap), mid = mix(16.0, -34.0, swap);
         box[0] = vec4(-178.0, -96.0, split - 4.0, 96.0);
         box[1] = vec4(split + 4.0, mid + 4.0, 178.0, 96.0);
@@ -191,7 +191,7 @@ Seat seat(int shape, float i)
         vec2 pitch = size / vec2(columns, rowsN);
         s.at = vec3(b.x + (cx + 0.5) * pitch.x, b.w - (cy + 0.5) * pitch.y, float(w) * 7.0 - 10.0);
         bool border = cx < 0.5 || cx > columns - 1.5 || cy < 0.5 || cy > rowsN - 1.5;
-        bool focused = w == int(mod(floor(time * 0.55), 4.0));
+        bool focused = w == int(mod(floor(time * 0.550039483), 4.0));
         vec3 own = w == 0 ? hueA.rgb : (w == 1 ? hueC.rgb : (w == 2 ? hueE.rgb : hueB.rgb));
         float lineLen = 0.25 + 0.7 * hash(cy * 3.7 + share * 17.0);
         bool text = mod(cy, 3.0) == 1.0 && cx > 1.5 && cx < columns * lineLen && hash(cx * 1.3 + cy * 7.1 + share) > 0.18;
@@ -226,7 +226,7 @@ Seat seat(int shape, float i)
         }
         s.at = turnZ(1.05) * s.at;
         s.spin = turnY(time + i) * turnX(i * 0.7);
-        s.heat = 0.45 + exp(-fract(t * 2.0 - time * 0.35) * 9.0) * 1.3;
+        s.heat = 0.45 + exp(-fract(t * 2.0 - time * 0.349981720) * 9.0) * 1.3;
         return s;
     }
     // 7: nothing yet, a shell far away.
@@ -259,7 +259,11 @@ void MAIN()
         at += w * fly * 58.0 + normalize(at + 1e-3) * fly * (26.0 + 70.0 * hash(i + 0.61));
         at = turnY(fly * 0.9) * at;
         size = mix(a.size, b.size, t) * (1.0 - fly * 0.35);
-        spin = (t < 0.5 ? a.spin : b.spin) * turnX(t * TAU * 1.5) * turnY(t * TAU);
+        // From one way of standing to the other, still square.
+        float k = smoothstep(0.25, 0.75, t);
+        vec3 sx = normalize(mix(a.spin[0], b.spin[0], k) + vec3(1e-4, 0.0, 2e-4));
+        vec3 sz = normalize(cross(sx, mix(a.spin[1], b.spin[1], k) + vec3(1e-4, 3e-4, 0.0)));
+        spin = mat3(sx, cross(sz, sx), sz) * turnX(t * TAU * 1.5) * turnY(t * TAU);
         hue = mix(a.hue, b.hue, t);
         heat = mix(a.heat, b.heat, t) + fly * 0.55;
     }

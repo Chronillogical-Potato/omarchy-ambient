@@ -19,6 +19,7 @@ float heard(float t)
     return mix(spectrum[i / 4][i % 4], spectrum[j / 4][j % 4], b - float(i));
 }
 
+const float LAP = 6283.1853;    // scene.loop: `time` starts over here
 void MAIN()
 {
     vec3 d = normalize(dir);
@@ -30,8 +31,14 @@ void MAIN()
     for (int i = 0; i < 3; ++i) {
         float k = float(i);
         float hem = 0.10 + k * 0.085 + (fbm(vec2(around * (1.6 + k * 0.5) + time * 0.05 * (1.0 + k * 0.4), k * 9.0 + time * 0.03)) - 0.5) * 0.36;
-        float h = up - hem;
         float rays = 0.45 + 0.9 * noise(vec2(around * (22.0 + k * 9.0) + time * 0.35, k * 5.0 + time * 0.16));
+        if (time > LAP - 8.0) {
+            // Noise does not come round: the last seconds blend into the first ones.
+            float t = time - LAP, into = smoothstep(-8.0, 0.0, t);
+            hem = mix(hem, 0.10 + k * 0.085 + (fbm(vec2(around * (1.6 + k * 0.5) + t * 0.05 * (1.0 + k * 0.4), k * 9.0 + t * 0.03)) - 0.5) * 0.36, into);
+            rays = mix(rays, 0.45 + 0.9 * noise(vec2(around * (22.0 + k * 9.0) + t * 0.35, k * 5.0 + t * 0.16)), into);
+        }
+        float h = up - hem;
         float veil = smoothstep(-0.012, 0.03, h) * exp(-max(h, 0.0) * (6.5 - k)) * rays;
         vec3 hue = i == 0 ? hueA.rgb : (i == 1 ? hueC.rgb : hueB.rgb);
         vec3 tip = i == 0 ? hueB.rgb : (i == 1 ? hueA.rgb : hueC.rgb);
@@ -45,7 +52,7 @@ void MAIN()
     vec2 cell = vec2(around * 130.0, up * 130.0);
     float s = hash(floor(cell));
     float star = smoothstep(0.988, 1.0, s) * smoothstep(0.34, 0.0, length(fract(cell) - 0.5));
-    star *= 0.55 + 0.45 * sin(time * (1.0 + s * 40.0 - 39.0) * 3.0 + s * 900.0);
+    star *= 0.55 + 0.45 * sin(time * floor((1.0 + s * 40.0 - 39.0) * 3000.0 + 0.5) * 0.001 + s * 900.0);
     col += vec3(star) * 1.6 * smoothstep(0.02, 0.25, up) * (1.0 - light);
 
     col += hueA.rgb * exp(-abs(up) * 16.0) * 0.16 * (1.0 - light);

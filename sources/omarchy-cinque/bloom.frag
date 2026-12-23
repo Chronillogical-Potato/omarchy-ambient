@@ -45,10 +45,14 @@ void SPECULAR_LIGHT() {}
 void MAIN()
 {
     SHARED.reach = 1.0;
-    // Five petals, notched at the tip.
-    float r = length(spot), f = abs(fract(atan(spot.y, spot.x) * 5.0 / 6.2832) - 0.5) * 2.0;
-    float edge = 0.97 * pow(max(1.0 - f * f, 0.0), 0.33) - 0.17 * smoothstep(0.30, 0.0, f);
-    if (r > max(edge, 0.16)) discard;
+    // Five petals, notched at the tip: skip trig/pow in the empty outer corners and inner core.
+    float r2 = dot(spot, spot);
+    if (r2 > 0.9409) discard;
+    if (r2 > 0.0256) {
+        float r = sqrt(r2), f = abs(fract(atan(spot.y, spot.x) * (5.0 / 6.2832)) - 0.5) * 2.0;
+        float edge = 0.97 * pow(max(1.0 - f * f, 0.0), 0.33) - 0.17 * smoothstep(0.30, 0.0, f);
+        if (r > max(edge, 0.16)) discard;
+    }
     BASE_COLOR = vec4(1.0);
 }
 void POST_PROCESS()

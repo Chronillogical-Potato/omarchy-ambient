@@ -10,6 +10,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     property real busy: 0
     // The blackout: x, z, when it started.
     property vector3d outage: Qt.vector3d(0, 0, -100)
@@ -43,6 +46,10 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt * (1 + pilot.boost * 0.6);
+            if (scene.time >= scene.loop) {
+                scene.time -= scene.loop;
+                scene.outage = Qt.vector3d(scene.outage.x, scene.outage.y, Math.max(-1e4, scene.outage.z - scene.loop));
+            }
             scene.busy += (Math.min(1, ambient.load.cpu + ambient.audio.energy * 0.35) - scene.busy) * (1 - Math.exp(-dt * 0.8));
         }
     }
@@ -91,10 +98,12 @@ Item {
         // The sky, with the mark cast on the clouds.
         Model {
             source: "#Sphere"
+            depthBias: 1e6
             scale: Qt.vector3d(60, 60, 60)
             position: camera.scenePosition
             materials: Lit {
                 cullMode: Material.FrontFaceCulling
+                depthDrawMode: Material.NeverDepthDraw
                 vertexShader: "sky.vert"
                 fragmentShader: "sky.frag"
             }

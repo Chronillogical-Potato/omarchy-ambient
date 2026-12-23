@@ -28,7 +28,7 @@ void MAIN()
 
     // Metal, with light running through the strokes.
     vec3 col = hue * 0.42 + studio(r) * (0.7 + 0.5 * rim);
-    float run = fract(stroke.x * 1.0 - time * 0.16);
+    float run = fract(stroke.x * 1.0 - time * 0.159950718);
     float pulse = exp(-run * 9.0) + 0.6 * exp(-fract(run + 0.5) * 14.0);
     float front = 1.0 - smoothstep(0.0, 0.45, stroke.y);
     float bevel = 1.0 - smoothstep(0.0, 0.3, abs(stroke.y - 0.5));

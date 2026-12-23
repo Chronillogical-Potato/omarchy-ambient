@@ -48,7 +48,7 @@ void MAIN()
 {
     float i = float(INSTANCE_INDEX), a = hash(i), b = hash(i + 0.31), c = hash(i + 0.67), e = hash(i + 0.93);
     // Falling: out of the crown, down the wind and onto the water.
-    float speed = 0.045 + 0.04 * e, turns = b * 7.0 + time * speed, t = fract(turns), lap = floor(turns);
+    float turnsInLap = floor((0.045 + 0.04 * e) * 6283.1853 + 0.5), turns = b * 7.0 + time * turnsInLap / 6283.1853, t = fract(turns), lap = mod(floor(turns), turnsInLap);
     float u = hash(i + lap * 0.17) * 6.2832, r = sqrt(hash(i + lap * 0.29 + 0.5)) * 27.0;
     vec3 start = vec3(cos(u) * r * 1.1 + 2.0, 20.0 + 22.0 * c * (1.0 - r * r / 1100.0), sin(u) * r * 0.8);
     float fall = t * 46.0;
@@ -64,7 +64,7 @@ void MAIN()
 
     // Drawing the mark in front of the moon.
     float g = smoothstep(e * 0.55, e * 0.55 + 0.45, gather);
-    vec2 m = inMark(a, b, c);
+    vec2 m = g > 0.0 ? inMark(a, b, c) : vec2(0.0);
     vec3 right0 = normalize(vec3(-moon.z, 0.0, moon.x));
     vec3 up0 = cross(right0, moon.xyz);
     vec3 home = center + (right0 * m.x + up0 * m.y) * cell;
@@ -75,7 +75,7 @@ void MAIN()
     vec3 world = g > 0.0 ? way : at;
     life = mix(life, 1.0, g);
 
-    float t1 = time * (1.3 + 1.6 * a) + i, t2 = time * (0.8 + b) + i * 1.7;
+    float t1 = time * floor((1.3 + 1.6 * a) * 1000.0 + 0.5) * 0.001 + i, t2 = time * floor((0.8 + b) * 1000.0 + 0.5) * 0.001 + i * 1.7;
     vec3 right = normalize(cross(CAMERA_DIRECTION, vec3(0.0, 1.0, 0.0))), up = cross(right, CAMERA_DIRECTION);
     spot = VERTEX.xy * 0.02;
     vec2 q = vec2(cos(t2) * spot.x - sin(t2) * spot.y, sin(t2) * spot.x + cos(t2) * spot.y);

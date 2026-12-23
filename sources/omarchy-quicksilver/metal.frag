@@ -11,35 +11,48 @@ float noise(vec2 p)
     f = f * f * (3.0 - 2.0 * f);
     return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
 }
+// Noise that `time` moves, blended into its start in the last seconds before the clock starts over at LAP.
+const float LAP = 6283.1853;    // scene.loop
+float flow(vec2 p, vec2 way)
+{
+    float n = noise(p + way * time);
+    return time > LAP - 6.0 ? mix(n, noise(p + way * (time - LAP)), smoothstep(LAP - 6.0, LAP, time)) : n;
+}
 
 float join(float a, float b, float k)
 {
     float h = max(k - abs(a - b), 0.0) / k;
     return min(a, b) - h * h * k * 0.25;
 }
-float box(vec2 p, vec2 a, vec2 b)
+
+// Accumulates squared outer distance and negative inner distance across boxes with zero per-box sqrt or branches.
+void accBox(vec2 p, vec2 a, vec2 b, inout float out2, inout float in1)
 {
     vec2 d = abs(p - (a + b) * 0.5) - (b - a) * 0.5;
-    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+    vec2 u = max(d, 0.0);
+    out2 = min(out2, dot(u, u));
+    in1 = min(in1, max(d.x, d.y));
 }
 
-// The mark's thirteen strokes, one unit per cell and centered.
+// The mark's thirteen strokes, one unit per cell and centered (1 sqrt instead of 13, algebraically identical).
 float strokes(vec2 p)
 {
     p = vec2(p.x + 7.5, 7.5 - p.y);
-    float d = box(p, vec2(0.0, 0.0), vec2(15.0, 1.0));
-    d = min(d, box(p, vec2(0.0, 0.0), vec2(1.0, 15.0)));
-    d = min(d, box(p, vec2(14.0, 0.0), vec2(15.0, 15.0)));
-    d = min(d, box(p, vec2(0.0, 14.0), vec2(8.0, 15.0)));
-    d = min(d, box(p, vec2(9.0, 14.0), vec2(15.0, 15.0)));
-    d = min(d, box(p, vec2(7.0, 0.0), vec2(8.0, 3.0)));
-    d = min(d, box(p, vec2(2.0, 2.0), vec2(8.0, 3.0)));
-    d = min(d, box(p, vec2(11.0, 2.0), vec2(13.0, 3.0)));
-    d = min(d, box(p, vec2(2.0, 2.0), vec2(3.0, 13.0)));
-    d = min(d, box(p, vec2(12.0, 2.0), vec2(13.0, 13.0)));
-    d = min(d, box(p, vec2(0.0, 7.0), vec2(3.0, 8.0)));
-    d = min(d, box(p, vec2(2.0, 12.0), vec2(13.0, 13.0)));
-    return min(d, box(p, vec2(7.0, 12.0), vec2(8.0, 15.0)));
+    float out2 = 1e9, in1 = 0.0;
+    accBox(p, vec2(0.0, 0.0), vec2(15.0, 1.0), out2, in1);
+    accBox(p, vec2(0.0, 0.0), vec2(1.0, 15.0), out2, in1);
+    accBox(p, vec2(14.0, 0.0), vec2(15.0, 15.0), out2, in1);
+    accBox(p, vec2(0.0, 14.0), vec2(8.0, 15.0), out2, in1);
+    accBox(p, vec2(9.0, 14.0), vec2(15.0, 15.0), out2, in1);
+    accBox(p, vec2(7.0, 0.0), vec2(8.0, 3.0), out2, in1);
+    accBox(p, vec2(2.0, 2.0), vec2(8.0, 3.0), out2, in1);
+    accBox(p, vec2(11.0, 2.0), vec2(13.0, 3.0), out2, in1);
+    accBox(p, vec2(2.0, 2.0), vec2(3.0, 13.0), out2, in1);
+    accBox(p, vec2(12.0, 2.0), vec2(13.0, 13.0), out2, in1);
+    accBox(p, vec2(0.0, 7.0), vec2(3.0, 8.0), out2, in1);
+    accBox(p, vec2(2.0, 12.0), vec2(13.0, 13.0), out2, in1);
+    accBox(p, vec2(7.0, 12.0), vec2(8.0, 15.0), out2, in1);
+    return sqrt(out2) + in1;
 }
 
 float balls(vec3 p)
@@ -59,11 +72,13 @@ float balls(vec3 p)
 float metal(vec3 p, bool fine)
 {
     float b = balls(p);
-    float thin = 0.47 - melt * 1.3;
-    // Nothing of the mark is outside this slab.
+    // Nothing of the mark is outside this slab; m >= away + 0.36 everywhere outside it.
     vec3 slab = abs(p) - vec3(8.6, 8.6, 1.9);
-    float away = length(max(slab, 0.0));
-    if (!fine && away > 1.2) return min(b, away);
+    vec3 outSlab = max(slab, 0.0);
+    float away2 = dot(outSlab, outSlab);
+    if (!fine && away2 > 1.44) return min(b, sqrt(away2));
+    if (away2 > 0.0 && away2 > (b + 1.1) * max(b + 1.1, 0.0)) return b;
+    float thin = 0.47 - melt * 1.3;
     vec3 q = p;
     float soft = 0.05 + melt * 0.7 + mid * 0.28;
     // It swells with the bass in the middle and the treble at the sides.
@@ -116,7 +131,8 @@ vec3 shade(vec3 p, vec3 v)
 {
     vec3 n = normalAt(p), r = reflect(v, n);
     float facing = max(dot(n, -v), 0.0);
-    float fres = 0.62 + 0.38 * pow(1.0 - facing, 4.0);
+    float o = 1.0 - facing, o2 = o * o;
+    float fres = 0.62 + 0.38 * (o2 * o2);
     vec3 c = studio(r) * fres;
     // What the metal sees of itself: its inner sides are darker.
     float hollow = clamp(0.35 + metal(p + r * 1.1, false) * 0.75, 0.0, 1.0);
@@ -126,18 +142,28 @@ vec3 shade(vec3 p, vec3 v)
     vec3 hue = mix(mix(hueC.rgb, hueA.rgb, smoothstep(0.0, 0.6, up)), hueB.rgb, smoothstep(0.6, 1.0, up));
     c = mix(c, c * hue * mix(2.0, 1.35, light), mix(0.38, 0.75, light));
     c *= mix(1.75, 1.0, light);
-    c += hue * (0.16 + splash * 0.55) * (1.0 - light) * (0.4 + pow(1.0 - facing, 2.0));
+    c += hue * (0.16 + splash * 0.55) * (1.0 - light) * (0.4 + o2);
     return c;
 }
 
 // Distance to the metal along a ray, or -1.
+// Rejects rays missing the tight per-frame AABB and stops at boxFar while preserving the exact sphere entry t0.
 float march(vec3 o, vec3 v, int most, float reach)
 {
-    // Skip to the ball that holds everything.
-    float b = dot(o, v), c = dot(o, o) - 196.0, h = b * b - c;
+    vec3 safeV = mix(v, vec3(1e-6), lessThan(abs(v), vec3(1e-6)));
+    vec3 invV = 1.0 / safeV;
+    vec3 t0 = (boxMin - o) * invV, t1 = (boxMax - o) * invV;
+    vec3 tNear3 = min(t0, t1), tFar3 = max(t0, t1);
+    float boxNear = max(max(tNear3.x, tNear3.y), max(tNear3.z, 0.0));
+    float boxFar = min(min(tFar3.x, tFar3.y), min(tFar3.z, reach));
+    if (boxNear >= boxFar) return -1.0;
+
+    float b = dot(o, v), c = dot(o, o) - 196.0;
+    if (c > 0.0 && b >= 0.0) return -1.0;
+    float h = b * b - c;
     if (h < 0.0) return -1.0;
     h = sqrt(h);
-    float t = max(-b - h, 0.0), end = min(-b + h, reach);
+    float t = max(-b - h, 0.0), end = min(boxFar, -b + h);
     for (int i = 0; i < most && t < end; ++i) {
         float d = metal(o + v * t, false);
         if (d < 0.012 + t * 0.0004) return t;
@@ -154,22 +180,24 @@ void MAIN()
     vec3 col;
     if (t >= 0.0) {
         col = shade(o + v * t, v);
-    } else if (ground < 220.0) {
-        // The pool: rings from the drops nearest to it.
+    } else if (ground < 170.0) {
+        // The pool: rings from the drops nearest to it (fades to 0 at ground >= 170).
         vec3 p = o + v * ground;
-        vec2 slope = vec2(noise(p.xz * 0.35 + time * 0.22), noise(p.xz * 0.35 + 9.0 - time * 0.19)) - 0.5;
+        vec2 slope = vec2(flow(p.xz * 0.35, vec2(0.22)), flow(p.xz * 0.35 + 9.0, vec2(-0.19))) - 0.5;
         slope *= 0.05;
-        float d = length(p.xz);
+        float d2 = dot(p.xz, p.xz), d = sqrt(d2);
         slope += p.xz / max(d, 0.1) * sin(d * 1.7 - time * 3.2) * exp(-d * 0.12) * (0.018 + splash * 0.09 + melt * 0.03);
         slope *= exp(-ground * 0.018);
         vec3 r = reflect(v, normalize(vec3(slope.x, 1.0, slope.y)));
         float back = mirror > 0 ? march(p, r, mirror, 60.0) : -1.0;
-        float fres = 0.55 + 0.45 * pow(1.0 - max(-v.y, 0.0), 4.0);
-        vec3 seen = backdrop(r);
-        if (back >= 0.0) seen = shade(p + r * back, r);
+        float ov = 1.0 - max(-v.y, 0.0), ov2 = ov * ov;
+        float fres = 0.55 + 0.45 * (ov2 * ov2);
+        vec3 seen = back >= 0.0 ? shade(p + r * back, r) : backdrop(r);
         col = mix(sky.rgb * 0.35, sky.rgb * 0.30, light) + seen * fres * mix(0.95, 0.75, light);
-        col += hueA.rgb * exp(-d * d * 0.012) * mix(0.14, 0.0, light) * (1.0 + splash * 2.0);
+        col += hueA.rgb * exp(-d2 * 0.012) * mix(0.14, 0.0, light) * (1.0 + splash * 2.0);
         col = mix(col, backdrop(vec3(v.x, 0.0, v.z)), smoothstep(30.0, 170.0, ground));
+    } else if (ground < 220.0) {
+        col = backdrop(vec3(v.x, 0.0, v.z));
     } else {
         col = backdrop(v);
     }

@@ -14,6 +14,13 @@ float noise(vec2 p)
     f = f * f * (3.0 - 2.0 * f);
     return mix(mix(hash2(i), hash2(i + vec2(1, 0)), f.x), mix(hash2(i + vec2(0, 1)), hash2(i + vec2(1, 1)), f.x), f.y);
 }
+// Noise that `time` moves, blended into its start in the last seconds before the clock starts over at LAP.
+const float LAP = 6283.1853;    // scene.loop
+float flow(vec2 p, vec2 way)
+{
+    float n = noise(p + way * time);
+    return time > LAP - 6.0 ? mix(n, noise(p + way * (time - LAP)), smoothstep(LAP - 6.0, LAP, time)) : n;
+}
 
 // Grass seen from too far for blades.
 vec3 turf(vec2 p)
@@ -65,8 +72,6 @@ float line(float d, float wide) { float a = fwidth(d) + 1e-5; return 1.0 - smoot
 void MAIN()
 {
     SHARED.reach = 1.0;
-    // Falling water is threads with nothing between them.
-    if (int(kind.x + 0.5) == 13 && noise(vec2(atan(own.x - 10.2, own.z - 0.7) * 26.0, own.y * 3.5 + time * 5.5)) < 0.52) discard;
     BASE_COLOR = vec4(1.0);
 }
 void POST_PROCESS()
@@ -128,7 +133,7 @@ void POST_PROCESS()
     else if (k == 11) base = turf(world.xz);
     else if (k == 12) {
         // Rings run out from where the water falls in.
-        float r = length(world.xz - vec2(10.2, 0.7)), wave = sin((abs(r - 0.76) * 34.0) - time * 9.0) * exp(-abs(r - 0.76) * 3.5) + 0.8 * (noise(world.xz * 9.0 + time) - 0.5);
+        float r = length(world.xz - vec2(10.2, 0.7)), wave = sin((abs(r - 0.76) * 34.0) - time * 9.0) * exp(-abs(r - 0.76) * 3.5) + 0.8 * (flow(world.xz * 9.0, vec2(1.0)) - 0.5);
         n = normalize(vec3(wave * 0.16, 1.0, wave * 0.12));
         vec3 r3 = reflect(-look, n);
         base = mix(hueC.rgb, hueA.rgb, 0.4) * 0.10;

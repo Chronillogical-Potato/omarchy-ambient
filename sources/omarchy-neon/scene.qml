@@ -10,6 +10,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     property real rain: 0.5
     // The short circuit: 1 when it goes, easing to 0 as the tubes strike again.
     property real fault: 0
@@ -54,6 +57,10 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
+            if (scene.time >= scene.loop) {
+                scene.time -= scene.loop;
+                scene.sparked = Math.max(-1e4, scene.sparked - scene.loop);
+            }
             const t = scene.time;
             const want = Math.min(1, 0.4 + ambient.load.cpu * 0.6 + Math.max(0, pilot.boost) * 0.6);
             scene.rain += (want - scene.rain) * (1 - Math.exp(-dt * 0.7));
@@ -73,14 +80,14 @@ Item {
             // Old tubes: each letter hums, and one of them is about to go.
             const next = [];
             for (let n = 0; n < 8; ++n) {
-                let v = 0.94 + 0.06 * Math.sin(t * 47 + n * 2);
-                if (n === 4 && Math.sin(t * 0.9) + Math.sin(t * 2.3) > 1.35) v = Math.random() < 0.45 ? 0.25 : 1;
+                let v = 0.94 + 0.06 * Math.sin(t * 14 + n * 2);
+                if (n === 4 && Math.sin(t * 0.9) + Math.sin(t * 2.3) > 1.35) v = 0.62 + 0.38 * Math.sin(t * 13) * Math.sin(t * 5.3);
                 // After a short they strike again one by one.
                 // Each letter has a band, the small sign has the beat.
                 const heard = n < 7 ? 0.40 + ambient.audio.band(1 + n * 2) * 1.4 : 0.45 + ambient.audio.kick * 1.1;
                 v *= 1 + (heard - 1) * Math.min(1, ambient.audio.energy * 5) * 0.85;
                 const back = 1 - scene.fault, own = 0.25 + ((n * 5) % 8) * 0.08;
-                if (scene.fault > 0) v = back < own ? 0.02 : back < own + 0.14 ? (Math.random() < 0.5 ? 0.15 : 1.15) : v;
+                if (scene.fault > 0) v = back < own ? 0.02 : back < own + 0.14 ? 0.15 + (back - own) / 0.14 : v;
                 next.push(v);
             }
             scene.tubes = next;

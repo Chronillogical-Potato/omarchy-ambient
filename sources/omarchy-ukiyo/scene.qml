@@ -11,6 +11,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     property real swell: 1
     property real blown: 0
     // Seconds since the great wave began to rise.
@@ -54,10 +57,14 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
+            if (scene.time >= scene.loop) {
+                scene.time -= scene.loop;
+            }
             scene.rising += dt;
             const want = 0.75 + ambient.load.cpu * 0.7 + Math.max(0, pilot.boost) * 0.7 + ambient.audio.energy * 0.7;
             scene.swell += (want - scene.swell) * (1 - Math.exp(-dt * 0.5));
-            scene.blown += dt * (5 + 12 * ambient.audio.energy + 16 * pilot.boost + 9 * pilot.steerX * pilot.manual);
+            // 64 widths of the petals' room (190, petal.vert), where every one of them is back in its place.
+            scene.blown = (scene.blown + dt * (5 + 12 * ambient.audio.energy + 16 * pilot.boost + 9 * pilot.steerX * pilot.manual) + 12160) % 12160;
             const t = scene.rising;
             const tall = 37 * scene.ease(0, 4, t) * (1 - scene.ease(6.2, 8.4, t));
             scene.wave = Qt.vector3d(scene.side * (-74 + Math.min(t, 9) * 4.2), tall, scene.side);
@@ -67,7 +74,7 @@ Item {
 
     component Ink: CustomMaterial {
         shadingMode: CustomMaterial.Unshaded
-        property real time: scene.time
+        property real time: scene.time % 131072
         property real light: themed.light
         property real tallness: view.explicitTextureHeight
         property real kick: ambient.audio.kick
@@ -136,6 +143,7 @@ Item {
 
         Model {
             source: "#Sphere"
+            depthBias: 1e6
             position: camera.scenePosition
             scale: Qt.vector3d(30, 30, 30)
             materials: Water {

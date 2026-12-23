@@ -23,7 +23,8 @@ vec3 print_(vec3 c)
 void MAIN()
 {
     vec3 line = mix(sky.rgb * 0.22, mix(ink.rgb, hueA.rgb, 0.2), light);
-    vec2 q = abs(face.z) > 0.5 ? own.xy : abs(face.x) > 0.5 ? own.zy : own.xz;
+    // Each side as seen from outside, or two of them would show the mark mirrored.
+    vec2 q = abs(face.z) > 0.5 ? vec2(own.x * sign(face.z), own.y) : abs(face.x) > 0.5 ? vec2(-own.z * sign(face.x), own.y) : own.xz;
     vec3 paper = mix(mix(hueD.rgb, hueE.rgb, 0.25 + 0.35 * smoothstep(-0.2, 1.0, q.y)) * 1.45, mix(hueD.rgb, vec3(1.0), 0.45), light);
     paper *= 0.88 + 0.12 * sin(time * 3.0 + world_.x);
     paper *= 1.0 + kick * mix(0.45, 0.06, light);

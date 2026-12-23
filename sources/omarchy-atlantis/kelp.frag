@@ -50,7 +50,9 @@ vec3 lantern(vec3 p, vec3 n)
 }
 vec3 pulse(vec3 p)
 {
+    if (age > 20.0) return vec3(0.0);
     float r = distance(p, from) - age * 46.0;
+    if (r > 18.0 || r < -140.0) return vec3(0.0);
     return mix(hueC.rgb, hueA.rgb, 0.4) * (exp(-r * r * 0.03) + 0.25 * exp(min(r, 0.0) * 0.08) * step(r, 0.0)) * exp(-age * 0.6) * mix(1.0, 0.5, light);
 }
 

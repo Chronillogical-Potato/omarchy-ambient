@@ -24,13 +24,13 @@ void MAIN()
         vec2 e = abs(within - 0.5) * 2.0;
         float rim = smoothstep(0.80, 0.94, max(e.x, e.y));
         // Light running through the mark, street by street.
-        float run = fract((world.x + world.z) / 460.0 - time * 0.11);
+        float run = fract((world.x + world.z) / 460.0 - time * 0.109976066);
         float pulse = exp(-run * 7.0);
         vec3 lamp = hue * (1.15 + 0.7 * rim + pulse * 1.7) * power;
         col = mix(col + hue * rim * 0.26 * power, lamp, mark);
         paper = mix(paper, hue * (0.85 + 0.25 * pulse), mark);
         // Beacons on the tallest roofs.
-        float beacon = step(86.0, tall) * (1.0 - mark) * smoothstep(0.45, 0.2, max(e.x, e.y)) * step(0.5, fract(time * 0.6 + seed));
+        float beacon = step(86.0, tall) * (1.0 - mark) * smoothstep(0.45, 0.2, max(e.x, e.y)) * step(0.5, fract(time * 0.600014135 + seed));
         col += hueE.rgb * beacon * 3.0;
         paper = mix(paper, hueE.rgb, beacon);
     } else {
@@ -43,7 +43,7 @@ void MAIN()
         float who = hash(id + seed * 91.0 + face.xz * 13.0);
         float awake = 0.26 + busy * 0.45;
         // Now and then somebody goes home.
-        float shift = hash(id * 1.7 + floor(time * 0.13 + who * 9.0) + seed);
+        float shift = hash(id * 1.7 + mod(floor(time * 0.130029589 + who * 9.0), 817.0) + seed);
         float on = step(1.0 - awake, shift);
         vec3 warm = mix(mix(hueD.rgb, ink.rgb, 0.5), who < 0.2 ? hue : hueD.rgb, 0.35);
         float mean = awake * 0.62;
@@ -53,7 +53,7 @@ void MAIN()
         // The mark's towers wear their colors down the corners.
         float corner = smoothstep(0.86, 0.95, abs(within.x - 0.5) * 2.0);
         float crown = smoothstep(tall - 7.0, tall, world.y);
-        float climb = exp(-fract(world.y / 60.0 - time * 0.35 + seed * 0.3) * 5.0);
+        float climb = exp(-fract(world.y / 60.0 - time * 0.349981720 + seed * 0.3) * 5.0);
         col += hue * mark * (corner * (0.35 + climb * 1.3) + crown * 0.9) * power;
         paper = mix(paper, hue, mark * clamp(corner * 0.5 + crown * 0.75, 0.0, 1.0));
         // Street light climbing the first floors.

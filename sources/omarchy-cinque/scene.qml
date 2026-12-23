@@ -15,6 +15,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     property real wind: 0.2
     property real rev: 0
     property int shot: 0
@@ -54,8 +57,9 @@ Item {
     property vector3d finger: Qt.vector3d(0, -50, 0)
     property real stir: 0
     property var brushes: [0, 0, 0, 0, 0, 0, 0, 0].map(() => [0, -50, 0, 0])
-    property matrix4x4 brushA
-    property matrix4x4 brushB
+    property matrix4x4 brushA: Qt.matrix4x4(0, 0, 0, 0, -50, -50, -50, -50, 0, 0, 0, 0, 0, 0, 0, 0)
+    property matrix4x4 brushB: Qt.matrix4x4(0, 0, 0, 0, -50, -50, -50, -50, 0, 0, 0, 0, 0, 0, 0, 0)
+    property bool brushLive: false
 
     // Every petal in the air or on the ground: three rows of four numbers each.
     readonly property int most: 3072
@@ -117,13 +121,14 @@ Item {
         const t = Math.max(0, Math.min(1, (off - 0.35) / 0.8));
         return 12.6 - (12.6 - 5.5) * t * t * (3 - 2 * t);
     }
-    property var stand: about(shots[0][0]).concat(shots[0][1].x, shots[0][1].y, shots[0][1].z, shots[0][2])
+    readonly property var goals: shots.map(s => about(s[0]).concat(s[1].x, s[1].y, s[1].z, s[2]))
+    property var stand: goals[0].slice()
     property var pace: [0, 0, 0, 0, 0, 0, 0]
     property real lean: 0
     property real rise: 0
     property real close: 1
     function walk(dt) {
-        const s = shots[shot], goal = about(s[0]).concat(s[1].x, s[1].y, s[1].z, s[2]);
+        const goal = goals[shot];
         // Sets off and arrives gently; a new place on the way only bends the walk.
         const w = 1.35, e = Math.exp(-w * dt);
         for (let i = 0; i < 7; ++i) {
@@ -145,37 +150,60 @@ Item {
     // Finds the crown under the pointer and what a stroke over it takes with it.
     function touch(dt) {
         const tall = Math.tan(field * Math.PI / 360), wide = tall * width / Math.max(1, height);
-        const d = camera.forward.plus(camera.right.times(pilot.steerX * wide)).plus(camera.up.times(pilot.steerY * tall)).normalized();
-        let hit = -1, at = finger, first = 1e9;
-        trees.forEach((t, k) => {
-            const c = Qt.vector3d(t.x, 40 * t.size, t.z), r = Qt.vector3d(29 * t.size, 15 * t.size, 25 * t.size), o = eye.minus(c);
-            const O = Qt.vector3d(o.x / r.x, o.y / r.y, o.z / r.z), W = Qt.vector3d(d.x / r.x, d.y / r.y, d.z / r.z);
-            const a = W.dotProduct(W), b = O.dotProduct(W), q = b * b - a * (O.dotProduct(O) - 1);
-            if (q < 0) return;
+        const f = camera.forward, r0 = camera.right, u0 = camera.up;
+        let dx = f.x + r0.x * (pilot.steerX * wide) + u0.x * (pilot.steerY * tall);
+        let dy = f.y + r0.y * (pilot.steerX * wide) + u0.y * (pilot.steerY * tall);
+        let dz = f.z + r0.z * (pilot.steerX * wide) + u0.z * (pilot.steerY * tall);
+        const invL = 1 / Math.max(1e-6, Math.hypot(dx, dy, dz));
+        dx *= invL; dy *= invL; dz *= invL;
+        let hit = -1, ax = finger.x, ay = finger.y, az = finger.z, first = 1e9;
+        for (let k = 0; k < trees.length; ++k) {
+            const t = trees[k], rx = 29 * t.size, ry = 15 * t.size, rz = 25 * t.size;
+            const ox = (eye.x - t.x) / rx, oy = (eye.y - 40 * t.size) / ry, oz = (eye.z - t.z) / rz;
+            const wx = dx / rx, wy = dy / ry, wz = dz / rz;
+            const a = wx * wx + wy * wy + wz * wz, b = ox * wx + oy * wy + oz * wz;
+            const q = b * b - a * (ox * ox + oy * oy + oz * oz - 1);
+            if (q < 0) continue;
             const root = Math.sqrt(q), s = Math.max(0.8, (-b - root) / a + 0.35 * Math.min(1.6, root / a));
-            if ((-b + root) / a > 0.5 && s < first) { first = s; hit = k; at = eye.plus(d.times(s)); }
-        });
-        const moved = hit < 0 ? 0 : Math.min(1.2, at.minus(finger).length());
-        finger = hit < 0 ? Qt.vector3d(0, -50, 0) : at;
+            if ((-b + root) / a > 0.5 && s < first) { first = s; hit = k; ax = eye.x + dx * s; ay = eye.y + dy * s; az = eye.z + dz * s; }
+        }
+        const moved = hit < 0 ? 0 : Math.min(1.2, Math.hypot(ax - finger.x, ay - finger.y, az - finger.z));
+        finger = hit < 0 ? Qt.vector3d(0, -50, 0) : Qt.vector3d(ax, ay, az);
         // Coming in from outside is not a stroke.
         const stroke = moved < 1.2 ? moved * pilot.manual : 0;
         stir += (Math.min(1, stroke / Math.max(dt, 0.001) * 0.45) - stir) * (1 - Math.exp(-dt * 9));
         if (hit >= 0 && stroke > 0.002) {
+            const at = finger;
             owedHere += stroke * 150;
             while (owedHere >= 1) { owedHere -= 1; drop(hit, at, 1.5); }
             let b = 0;
             for (let k = 0; k < 8; ++k) {
-                const p = brushes[k], n = Math.hypot(p[0] - at.x, p[1] - at.y, p[2] - at.z);
+                const p = brushes[k], n = Math.hypot(p[0] - ax, p[1] - ay, p[2] - az);
                 if (n < 0.45) { b = k; break; }
                 if (p[3] < brushes[b][3]) b = k;
             }
-            const p = brushes[b], same = Math.hypot(p[0] - at.x, p[1] - at.y, p[2] - at.z) < 0.45;
-            brushes[b] = same ? [p[0], p[1], p[2], Math.min(1, p[3] + stroke * 0.5)] : [at.x, at.y, at.z, Math.min(0.5, stroke * 0.7)];
+            const p = brushes[b], same = Math.hypot(p[0] - ax, p[1] - ay, p[2] - az) < 0.45;
+            if (same) p[3] = Math.min(1, p[3] + stroke * 0.5);
+            else { p[0] = ax; p[1] = ay; p[2] = az; p[3] = Math.min(0.5, stroke * 0.7); }
+            brushLive = true;
         }
-        for (const p of brushes) p[3] *= Math.exp(-dt / 11);
-        const four = f => { const q = brushes.slice(f, f + 4); return Qt.matrix4x4(q[0][0], q[1][0], q[2][0], q[3][0], q[0][1], q[1][1], q[2][1], q[3][1], q[0][2], q[1][2], q[2][2], q[3][2], q[0][3], q[1][3], q[2][3], q[3][3]); };
-        brushA = four(0);
-        brushB = four(4);
+        if (brushLive) {
+            const decay = Math.exp(-dt / 11);
+            let any = false;
+            for (let k = 0; k < 8; ++k) {
+                brushes[k][3] *= decay;
+                if (brushes[k][3] > 1e-4) any = true;
+                else brushes[k][3] = 0;
+            }
+            const pack = o => Qt.matrix4x4(
+                brushes[o][0], brushes[o + 1][0], brushes[o + 2][0], brushes[o + 3][0],
+                brushes[o][1], brushes[o + 1][1], brushes[o + 2][1], brushes[o + 3][1],
+                brushes[o][2], brushes[o + 1][2], brushes[o + 2][2], brushes[o + 3][2],
+                brushes[o][3], brushes[o + 1][3], brushes[o + 2][3], brushes[o + 3][3]);
+            brushA = pack(0);
+            brushB = pack(4);
+            brushLive = any;
+        }
     }
     property real owedHere: 0
 
@@ -229,6 +257,11 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
+            if (scene.time >= scene.loop) {
+                scene.time -= scene.loop;
+                for (let n = 0; n < scene.most; ++n) scene.falls[n * 4 + 3] = Math.max(-1e5, scene.falls[n * 4 + 3] - scene.loop);
+                scene.dirty = true;
+            }
             // A gust now and then, more wind when the machine works.
             const gust = Math.pow(Math.max(0, Math.sin(scene.time * 0.21) * Math.sin(scene.time * 0.083 + 1)), 3);
             const want = 0.14 + gust * 0.9 + ambient.load.cpu * 0.25 + Math.max(0, pilot.boost) * 1.3 + ambient.audio.energy * 0.25;
@@ -288,13 +321,66 @@ Item {
     GovernedView {
         id: view
         // The first frame has no meshes yet.
-        opacity: Math.max(0, Math.min(1, (scene.time - 0.4) / 0.9))
+        opacity: Math.max(0, Math.min(1, (ambient.time - 0.4) / 0.9))
         Shape { id: hull; shape: Car.body() }
         Shape { id: fittings; shape: Car.parts() }
+        Shape { id: frontWheel; shape: Car.wheel(0.335, 0.255, 0.02) }
+        Shape { id: rearWheel; shape: Car.wheel(0.355, 0.335, 0.10) }
         Shape { id: wood; shape: scene.grown.wood }
         Shape { id: blossom; shape: scene.grown.bloom }
         Shape { id: farWood; shape: scene.sparse.wood }
         Shape { id: farBlossom; shape: scene.sparse.bloom }
+
+        // Shared materials to avoid duplicate uniform buffer updates and pipeline switches.
+        Lit { id: vaneMat; fragmentShader: "vane.frag" }
+        Painted { id: hullMat; body: 1 }
+        // Only the body skin and wheel spokes use discard; solid car parts keep hardware Early-Z/TBDR HSR.
+        Painted { id: fittingsMat; fragmentShader: "car-solid.frag" }
+        Painted { id: frontWheelMat; rim: 0.335 - 0.052 }
+        Painted { id: rearWheelMat; rim: 0.355 - 0.052 }
+        Lit {
+            id: flameMat
+            shadingMode: CustomMaterial.Unshaded
+            sourceBlend: CustomMaterial.One
+            destinationBlend: CustomMaterial.One
+            depthDrawMode: Material.NeverDepthDraw
+            vertexShader: "flame.vert"
+            fragmentShader: "flame.frag"
+        }
+        Lit { id: woodMat; vertexShader: "wood.vert"; fragmentShader: "wood.frag" }
+        Lit {
+            id: bloomMat
+            cullMode: Material.NoCulling
+            property real thick: 1.45
+            property vector4d hand: Qt.vector4d(scene.finger.x, scene.finger.y, scene.finger.z, scene.stir)
+            property matrix4x4 brushA: scene.brushA
+            property matrix4x4 brushB: scene.brushB
+            vertexShader: "bloom.vert"
+            fragmentShader: "bloom.frag"
+        }
+        // Grove trees 1..5 sit outside every shadow cone: Unshaded skips PCF shadow lookups.
+        // Grove tree 0's western crown catches tree 0's shadow in shot 2, so it keeps Shaded without brush/hand math.
+        Lit {
+            id: farShadedBloomMat
+            cullMode: Material.NoCulling
+            property real thick: 2.6
+            vertexShader: "far-shaded-bloom.vert"
+            fragmentShader: "bloom.frag"
+        }
+        Lit {
+            id: farWoodMat
+            shadingMode: CustomMaterial.Unshaded
+            vertexShader: "far-wood.vert"
+            fragmentShader: "far-wood.frag"
+        }
+        Lit {
+            id: farBloomMat
+            shadingMode: CustomMaterial.Unshaded
+            cullMode: Material.NoCulling
+            property real thick: 2.6
+            vertexShader: "far-bloom.vert"
+            fragmentShader: "far-bloom.frag"
+        }
 
         environment: Lens { colors: themed; quality: view.quality; glow: 0.55; vignetteStrength: 26; vignetteRadius: 0.30 }
 
@@ -333,9 +419,10 @@ Item {
         Model {
             source: "#Sphere"
             castsShadows: false
+            depthBias: 1e6
             materials: Lit {
                 shadingMode: CustomMaterial.Unshaded
-                cullMode: Material.NoCulling
+                cullMode: Material.FrontFaceCulling
                 depthDrawMode: Material.NeverDepthDraw
                 vertexShader: "sky.vert"
                 fragmentShader: "sky.frag"
@@ -353,6 +440,10 @@ Item {
             materials: Lit { cullMode: Material.NoCulling; property TextureInput mask: TextureInput { texture: LogoMask {} } fragmentShader: "villa.frag" }
         }
         Model {
+            geometry: Shape { shape: Villa.spray() }
+            materials: Lit { cullMode: Material.NoCulling; fragmentShader: "spray.frag" }
+        }
+        Model {
             geometry: Shape { shape: Villa.leaves([0.6, 1, 1.4][view.quality]) }
             materials: Lit { cullMode: Material.NoCulling; vertexShader: "leaf.vert"; fragmentShader: "leaf.frag" }
         }
@@ -364,21 +455,21 @@ Item {
         // The mark for a weathervane.
         Node {
             position: Qt.vector3d(-0.6, 6.02, -11.15)
-            Model { source: "#Cylinder"; y: 0.35; scale: Qt.vector3d(0.0004, 0.007, 0.0004); materials: Lit { fragmentShader: "vane.frag" } }
+            Model { source: "#Cylinder"; y: 0.35; scale: Qt.vector3d(0.0004, 0.007, 0.0004); materials: vaneMat }
             Model {
                 y: 1.02
                 scale: Qt.vector3d(0.042, 0.042, 0.042)
                 eulerRotation.y: 20 + Math.sin(scene.time * 0.5) * 22 + scene.wind * 40
                 geometry: LogoGeometry { depth: 1.2 }
-                materials: Lit { fragmentShader: "vane.frag" }
+                materials: vaneMat
             }
         }
 
         Node {
             position: scene.parked.plus(Qt.vector3d(0, Math.sin(scene.time * 71) * 0.0035 * scene.rev, 0))
             eulerRotation.y: -scene.heading * 180 / Math.PI
-            Model { geometry: hull; materials: Painted { body: 1 } }
-            Model { geometry: fittings; materials: Painted {} }
+            Model { geometry: hull; materials: hullMat }
+            Model { geometry: fittings; materials: fittingsMat }
             Repeater3D {
                 model: [[1.365, 0.868, 0.335, 1], [1.365, -0.868, 0.335, -1], [-1.365, 0.838, 0.355, 1], [-1.365, -0.838, 0.355, -1]]
                 Model {
@@ -387,8 +478,8 @@ Item {
                     readonly property real r: modelData[2]
                     position: Qt.vector3d(modelData[0], r, modelData[1])
                     eulerRotation: Qt.vector3d(0, (modelData[3] < 0 ? 180 : 0) + (modelData[0] > 0 ? pilot.steerX * -16 : 0), 0)
-                    geometry: Shape { shape: wheel.modelData[0] > 0 ? Car.wheel(wheel.r, 0.255, 0.02) : Car.wheel(wheel.r, 0.335, 0.10) }
-                    materials: Painted { rim: wheel.r - 0.052 }
+                    geometry: wheel.modelData[0] > 0 ? frontWheel : rearWheel
+                    materials: wheel.modelData[0] > 0 ? frontWheelMat : rearWheelMat
                 }
             }
             Repeater3D {
@@ -399,7 +490,7 @@ Item {
                     visible: scene.rev > 0.05
                     castsShadows: false
                     position: Qt.vector3d(-2.150, 0.608 + modelData[1] * 0.040, modelData[0] * 0.040)
-                    materials: Lit { shadingMode: CustomMaterial.Unshaded; sourceBlend: CustomMaterial.One; destinationBlend: CustomMaterial.One; depthDrawMode: Material.NeverDepthDraw; vertexShader: "flame.vert"; fragmentShader: "flame.frag" }
+                    materials: flameMat
                 }
             }
             Model {
@@ -425,20 +516,8 @@ Item {
                 position: Qt.vector3d(spot.x, 0, spot.z)
                 scale: Qt.vector3d(spot.size, spot.size, spot.size)
                 eulerRotation.y: spot.turn
-                Model { geometry: farWood; castsShadows: false; materials: Lit { vertexShader: "wood.vert"; fragmentShader: "wood.frag" } }
-                Model {
-                    geometry: farBlossom
-                    castsShadows: false
-                    materials: Lit {
-                        cullMode: Material.NoCulling
-                        property real thick: 2.6
-                        property vector4d hand: Qt.vector4d(0, -50, 0, 0)
-                        property matrix4x4 brushA: Qt.matrix4x4(0, 0, 0, 0, -50, -50, -50, -50, 0, 0, 0, 0, 0, 0, 0, 0)
-                        property matrix4x4 brushB: brushA
-                        vertexShader: "bloom.vert"
-                        fragmentShader: "bloom.frag"
-                    }
-                }
+                Model { geometry: farWood; castsShadows: false; materials: distant.index === 0 ? woodMat : farWoodMat }
+                Model { geometry: farBlossom; castsShadows: false; materials: distant.index === 0 ? farShadedBloomMat : farBloomMat }
             }
         }
         Repeater3D {
@@ -450,19 +529,8 @@ Item {
                 position: Qt.vector3d(spot.x, 0, spot.z)
                 scale: Qt.vector3d(spot.size, spot.size, spot.size)
                 eulerRotation.y: spot.turn
-                Model { geometry: wood; materials: Lit { vertexShader: "wood.vert"; fragmentShader: "wood.frag" } }
-                Model {
-                    geometry: blossom
-                    materials: Lit {
-                        cullMode: Material.NoCulling
-                        property real thick: 1.45
-                        property vector4d hand: Qt.vector4d(scene.finger.x, scene.finger.y, scene.finger.z, scene.stir)
-                        property matrix4x4 brushA: scene.brushA
-                        property matrix4x4 brushB: scene.brushB
-                        vertexShader: "bloom.vert"
-                        fragmentShader: "bloom.frag"
-                    }
-                }
+                Model { geometry: wood; materials: woodMat }
+                Model { geometry: blossom; materials: bloomMat }
             }
         }
         Model {

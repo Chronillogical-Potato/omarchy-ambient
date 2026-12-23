@@ -11,6 +11,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     property real pulse: 0
     property real spin: 0
     property real sinceMove: 0
@@ -147,6 +150,9 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
+            if (scene.time >= scene.loop) {
+                scene.time -= scene.loop;
+            }
             scene.keysAge += dt;
             scene.sinceMove += dt;
             scene.pulse *= Math.exp(-dt * 1.8);
@@ -204,7 +210,7 @@ Item {
         Node {
             z: -255
             y: 22
-            eulerRotation.y: scene.time * 16 + scene.pulse * 20
+            eulerRotation.y: scene.time * (279 * 360 / scene.loop) + scene.pulse * 20
             eulerRotation.x: Math.sin(scene.time * 0.4) * 14
             scale: Qt.vector3d(26, 26, 26).times(1 + scene.thump * 0.08)
             Model {

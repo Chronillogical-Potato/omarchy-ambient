@@ -25,7 +25,9 @@ float stripe(float x, float wide)
     return mix(smoothstep(wide + w, wide - w, d), wide * 2.0, smoothstep(0.35, 0.9, w));
 }
 
-void MAIN()
+const float LAP = 6283.1853;    // scene.loop: `time` starts over here
+// Noise does not come round like a wave does, so MAIN paints the last seconds of a lap twice and blends.
+vec3 paint(float time)
 {
     float k = trait.x, tall = trait.y, s = trait.z;
     vec3 deep = mix(mix(sky.rgb * 0.55, hueA.rgb, 0.10), mix(hueA.rgb, ink.rgb, 0.30), light);
@@ -45,24 +47,26 @@ void MAIN()
 
     // The great wave: stripes run up its face, and its edge breaks into claws.
     float big = smoothstep(4.0, 12.0, tall) * smoothstep(0.10, 0.30, k);
-    float up = calm.y * 0.135 + 0.35 * noise(vec2(s * 0.12, calm.y * 0.1));
-    vec3 face = mix(deep, mid, stripe(up, 0.24));
-    face = mix(face, pale, stripe(up + 0.5, 0.10));
-    face = mix(face, face * 0.75 + deep * 0.1, smoothstep(0.0, 9.0, s) * smoothstep(0.98, 0.6, k));
-    col = mix(col, face, big);
-    float claw = 0.5 + 0.5 * sin(calm.y * 1.15 + 2.5 * noise(vec2(calm.y * 0.35, time * 0.3)));
-    float curl = noise(vec2(calm.y * 0.8, s * 0.6 - time * 0.5));
-    float edge = s > 0.0 ? 1.8 + 5.4 * claw * (0.5 + curl) : -(2.5 + 5.0 * noise(vec2(calm.y * 0.5, 4.0 + time * 0.15)) + 3.5 * curl);
-    float in_ = s > 0.0 ? edge - s : s - edge;
     float fw = fwidth(s) + 0.05;
     float on = smoothstep(5.0, 11.0, tall);
-    col = mix(col, line, smoothstep(-fw - 0.45, -0.45, in_) * on);
-    col = mix(col, foam, smoothstep(-fw, fw * 0.2, in_) * on);
-    // Curls cut into the foam.
-    float cut = abs(noise(vec2(calm.y * 1.1, s * 0.9) + time * 0.12) - 0.5);
-    col = mix(col, mix(foam, pale, 0.8), smoothstep(0.045, 0.02, cut) * smoothstep(0.0, 0.8, in_) * on);
+    if (tall > 4.0) {
+        float up = calm.y * 0.135 + 0.35 * noise(vec2(s * 0.12, calm.y * 0.1));
+        vec3 face = mix(deep, mid, stripe(up, 0.24));
+        face = mix(face, pale, stripe(up + 0.5, 0.10));
+        face = mix(face, face * 0.75 + deep * 0.1, smoothstep(0.0, 9.0, s) * smoothstep(0.98, 0.6, k));
+        col = mix(col, face, big);
+        float claw = 0.5 + 0.5 * sin(calm.y * 1.15 + 2.5 * noise(vec2(calm.y * 0.35, time * 0.3)));
+        float curl = noise(vec2(calm.y * 0.8, s * 0.6 - time * 0.5));
+        float edge = s > 0.0 ? 1.8 + 5.4 * claw * (0.5 + curl) : -(2.5 + 5.0 * noise(vec2(calm.y * 0.5, 4.0 + time * 0.15)) + 3.5 * curl);
+        float in_ = s > 0.0 ? edge - s : s - edge;
+        col = mix(col, line, smoothstep(-fw - 0.45, -0.45, in_) * on);
+        col = mix(col, foam, smoothstep(-fw, fw * 0.2, in_) * on);
+        // Curls cut into the foam.
+        float cut = abs(noise(vec2(calm.y * 1.1, s * 0.9) + time * 0.12) - 0.5);
+        col = mix(col, mix(foam, pale, 0.8), smoothstep(0.045, 0.02, cut) * smoothstep(0.0, 0.8, in_) * on);
+    }
     // Where it has just broken, froth spreads on the water.
-    float froth = noise(calm * 0.55 + time * 0.2) + 0.35 * exp(-pow((calm.x - spill.x) * 0.045, 2.0)) - 0.5 + 0.55 * spill.y * exp(-pow((calm.x - spill.x) * 0.032, 2.0) - pow((calm.y - 8.0) * 0.03, 2.0));
+    float froth = noise(calm * 0.55 + time * 0.2) + 0.35 * exp(-(calm.x - spill.x) * (calm.x - spill.x) * 0.002025) - 0.5 + 0.55 * spill.y * exp(-(calm.x - spill.x) * (calm.x - spill.x) * 0.001024 - (calm.y - 8.0) * (calm.y - 8.0) * 0.0009);
     col = mix(col, foam, smoothstep(0.52, 0.56, froth) * step(0.01, spill.y) * (1.0 - on));
 
     // The sun, in dashes on the water below it.
@@ -73,5 +77,12 @@ void MAIN()
     col = mix(col, mix(hueE.rgb, hueD.rgb, 0.25) * mix(1.15, 1.0, light), path * 0.85 * (1.0 - big) * smoothstep(-20.0, -60.0, calm.y));
     vec3 dawn = mix(mix(sky.rgb, hueE.rgb, 0.34), mix(sky.rgb, hueE.rgb, 0.30), light);
     col = mix(col, dawn, trait.w * 0.9);
-    FRAGCOLOR = vec4(print_(col), 1.0);
+    return print_(col);
+}
+
+void MAIN()
+{
+    vec3 col = paint(time);
+    if (time > LAP - 6.0) col = mix(col, paint(time - LAP), smoothstep(LAP - 6.0, LAP, time));
+    FRAGCOLOR = vec4(col, 1.0);
 }

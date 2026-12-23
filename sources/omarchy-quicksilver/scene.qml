@@ -10,6 +10,9 @@ Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
+    readonly property real loop: 2000 * Math.PI
     // 0 the mark whole .. 1 all of it in drops.
     property real melt: 1
     property real meltSpeed: 0
@@ -17,7 +20,17 @@ Item {
     property real calm: 0
     property real splash: 0
     // x, y, z and radius of each drop, in cells of the mark.
-    property var drops: []
+    property vector4d drop0
+    property vector4d drop1
+    property vector4d drop2
+    property vector4d drop3
+    property vector4d drop4
+    property vector4d drop5
+    property vector4d drop6
+    property vector4d drop7
+    property vector4d drop8
+    property vector3d boxMin: Qt.vector3d(-9.8, -9.8, -3.1)
+    property vector3d boxMax: Qt.vector3d(9.8, 9.8, 3.1)
     property var _state: []
 
     readonly property real azimuth: Math.sin(time * 0.11) * 0.42 + pilot.steerX * 0.4 + pilot.orbitX * 0.017
@@ -55,8 +68,11 @@ Item {
     // Drops on springs: each one circles a place of its own, the first one
     // follows whoever is steering.
     function step(dt) {
-        const next = [], t = time;
-        for (let n = 0; n < _state.length; ++n) {
+        const t = time;
+        // Tight per-frame AABB covering the mark slab (-8.6..8.6, -8.6..8.6, -1.9..1.9) plus 1.3 smooth-min margin and all 9 drops.
+        let minX = -9.9, minY = -9.9, minZ = -3.2;
+        let maxX = 9.9, maxY = 9.9, maxZ = 3.2;
+        for (let n = 0; n < 9; ++n) {
             const d = _state[n];
             let gx, gy, gz, pull;
             if (n === 0) {
@@ -79,9 +95,26 @@ Item {
             d.y = Math.max(-9.4, d.y + d.vy * dt);
             d.z += d.vz * dt;
             const size = n === 0 ? 0.55 + pilot.manual * 0.65 + melt * 0.6 : 0.32 + melt * (1.15 + 0.5 * Math.sin(n * 5.3)) + ambient.audio.band(n * 2 - 1) * 0.75;
-            next.push(Qt.vector4d(d.x, d.y, d.z, size));
+            const pad = size + 1.6;
+            if (d.x - pad < minX) minX = d.x - pad;
+            if (d.y - pad < minY) minY = d.y - pad;
+            if (d.z - pad < minZ) minZ = d.z - pad;
+            if (d.x + pad > maxX) maxX = d.x + pad;
+            if (d.y + pad > maxY) maxY = d.y + pad;
+            if (d.z + pad > maxZ) maxZ = d.z + pad;
+            const v = Qt.vector4d(d.x, d.y, d.z, size);
+            if (n === 0) drop0 = v;
+            else if (n === 1) drop1 = v;
+            else if (n === 2) drop2 = v;
+            else if (n === 3) drop3 = v;
+            else if (n === 4) drop4 = v;
+            else if (n === 5) drop5 = v;
+            else if (n === 6) drop6 = v;
+            else if (n === 7) drop7 = v;
+            else drop8 = v;
         }
-        drops = next;
+        boxMin = Qt.vector3d(Math.max(-14, minX), Math.max(-14, minY), Math.max(-14, minZ));
+        boxMax = Qt.vector3d(Math.min(14, maxX), Math.min(14, maxY), Math.min(14, maxZ));
     }
 
     Connections {
@@ -101,6 +134,7 @@ Item {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
+            if (scene.time >= scene.loop) scene.time -= scene.loop;
             scene.calm += dt;
             // Left alone, it comes apart by itself now and then.
             const drift = scene.calm > 15 && scene.calm < 20 ? 0.75 : 0;
@@ -140,6 +174,7 @@ Item {
             materials: CustomMaterial {
                 shadingMode: CustomMaterial.Unshaded
                 cullMode: Material.FrontFaceCulling
+                depthDrawMode: Material.NeverDepthDraw
                 property real time: scene.time
                 property real light: themed.light
                 property real melt: scene.melt
@@ -149,15 +184,17 @@ Item {
                 property real treble: ambient.audio.treble
                 property int steps: [40, 56, 72][view.quality]
                 property int mirror: [0, 22, 34][view.quality]
-                property vector4d drop0: scene.drops[0]
-                property vector4d drop1: scene.drops[1]
-                property vector4d drop2: scene.drops[2]
-                property vector4d drop3: scene.drops[3]
-                property vector4d drop4: scene.drops[4]
-                property vector4d drop5: scene.drops[5]
-                property vector4d drop6: scene.drops[6]
-                property vector4d drop7: scene.drops[7]
-                property vector4d drop8: scene.drops[8]
+                property vector4d drop0: scene.drop0
+                property vector4d drop1: scene.drop1
+                property vector4d drop2: scene.drop2
+                property vector4d drop3: scene.drop3
+                property vector4d drop4: scene.drop4
+                property vector4d drop5: scene.drop5
+                property vector4d drop6: scene.drop6
+                property vector4d drop7: scene.drop7
+                property vector4d drop8: scene.drop8
+                property vector3d boxMin: scene.boxMin
+                property vector3d boxMax: scene.boxMax
                 property color sky: themed.background
                 property color ink: themed.foreground
                 property color hueA: themed.accent

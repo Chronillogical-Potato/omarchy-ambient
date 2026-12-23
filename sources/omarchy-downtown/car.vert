@@ -13,7 +13,7 @@ void MAIN()
     float high = step(0.95, hash(i + 0.83));
     float speed = 26.0 + 30.0 * hash(i + 0.71) + high * 50.0;
     float reach = east ? 1200.0 : 960.0;
-    float s = (fract(a * 7.0 + way * time * speed / reach) - 0.5) * reach;
+    float s = (fract(a * 7.0 + way * time * floor(speed / reach * 6283.1853 + 0.5) / 6283.1853) - 0.5) * reach;
     vec2 at = east ? vec2(s, road + way * 1.1) : vec2(road - way * 1.1, s);
     float y = mix(0.7, 74.0 + 30.0 * hash(i + 0.9), high);
 

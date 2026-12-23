@@ -44,7 +44,7 @@ void MAIN()
     float k, tall;
     vec3 at = sea(a, k, tall), e = sea(a + vec2(0.6, 0.0), k, tall), n = sea(a + vec2(0.0, 0.6), k, tall);
     vec3 x = normalize(e - at), z = normalize(n - at), y = normalize(cross(z, x));
-    float turn = hash(i + 0.8) * 6.28 + time * 0.1 * (hash(i + 0.9) - 0.5), c = cos(turn), s = sin(turn);
+    float turn = hash(i + 0.8) * 6.28 + time * floor(100.0 * (hash(i + 0.9) - 0.5) + 0.5) * 0.001, c = cos(turn), s = sin(turn);
     own = VERTEX * 0.02;
     vec3 q = own * vec3(1.45, 1.9, 1.45) * (1.0 - 0.12 * own.y);
     q = vec3(c * q.x + s * q.z, q.y + 1.5, c * q.z - s * q.x);

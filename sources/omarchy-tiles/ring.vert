@@ -28,7 +28,7 @@ void MAIN()
     float size = (1.4 + pow(hash(i + 0.2), 5.0) * 9.0) * (1.0 + loud * 1.1);
     // Nothing passes between the viewer and the windows.
     size *= max(smoothstep(-40.0, -110.0, p.z), smoothstep(1.0, 1.25, max(abs(p.x) / 235.0, abs(p.y - 10.0) / 150.0)));
-    float w = time * (0.5 + hash(i + 0.6)) + i, sw = sin(w), cw = cos(w);
+    float w = time * floor((0.5 + hash(i + 0.6)) * 1000.0 + 0.5) * 0.001 + i, sw = sin(w), cw = cos(w);
     vec3 v = VERTEX * 0.01 * size, n = NORMAL;
     v = vec3(v.x * cw - v.z * sw, v.y, v.x * sw + v.z * cw);
     v = vec3(v.x, v.y * cw - v.z * sw, v.y * sw + v.z * cw);

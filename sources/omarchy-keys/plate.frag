@@ -15,7 +15,7 @@ float ripples(vec2 at)
 }
 vec3 rainbow(vec2 at)
 {
-    float t = fract(at.x / 300.0 + at.y / 400.0 - time * 0.05) * 4.0;
+    float t = fract(at.x / 300.0 + at.y / 400.0 - time * 0.049974652) * 4.0;
     vec3 c = mix(hueA.rgb, hueC.rgb, smoothstep(0.0, 1.0, t));
     c = mix(c, hueB.rgb, smoothstep(1.0, 2.0, t));
     c = mix(c, hueD.rgb, smoothstep(2.0, 3.0, t));
@@ -29,12 +29,13 @@ void MAIN()
     float wave = ripples(at);
     vec3 body = mix(sky.rgb * 0.5, mix(sky.rgb, ink.rgb, 0.12), light);
     vec3 col;
+    float spread = 0.5 + 0.5 * sin(at.x * 0.035 - time * 6.0);
     if (face.y > 0.5) {
-        col = body * 0.5 + hue * (0.45 + wave * 2.2 + cheer + kick * 0.8) * mix(1.0, 0.7, light);
+        col = body * 0.5 + hue * (0.45 + wave * 2.2 + cheer * 0.45 * spread + kick * 0.45 * exp(-abs(at.x) * 0.009)) * mix(1.0, 0.7, light);
     } else {
         // A strip of light around the case.
         float strip = smoothstep(1.3, 0.5, abs(world.y + 7.0));
-        col = body * (0.7 + 0.3 * face.z) + hue * strip * (1.0 + wave * 2.0 + cheer * 2.0 + kick * 2.0);
+        col = body * (0.7 + 0.3 * face.z) + hue * strip * (1.0 + wave * 2.0 + cheer * 0.9 * spread + kick * 1.1 * exp(-abs(at.x) * 0.008));
         col = mix(col, mix(body * 0.9, hue, strip * 0.9), light);
     }
     FRAGCOLOR = vec4(col, 1.0);

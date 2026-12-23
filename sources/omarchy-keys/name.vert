@@ -57,10 +57,16 @@ void MAIN()
         t = 1.0;
         fly = g;
     }
-    float sweep = fract((cell.x + cell.y * 0.5) / 95.0 - time * 0.16);
-    heat = 0.45 + fly * 1.5 + 0.9 * exp(-sweep * 14.0) + cheer * (0.8 + sin(cell.x * 0.7 - time * 14.0) * 0.8) + exp(-max(age - 1.0, 0.0) * 3.0) * t;
-    heat += loud * 0.5 + kick * 0.25;
-    at += normalize(seat - vec3(0.0, 84.0, -150.0)) * cheer * cheer * (6.0 + 22.0 * seed);
+    if (alive <= 0.0) {
+        world = turned = hue = vec3(0.0);
+        heat = 0.0;
+        POSITION = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+    float sweep = fract((cell.x + cell.y * 0.5) / 95.0 - time * 0.159950718);
+    heat = 0.45 + fly * 1.5 + 0.9 * exp(-sweep * 14.0) + cheer * (0.35 + sin(cell.x * 0.35 - time * 10.0) * 0.35) + exp(-max(age - 1.0, 0.0) * 3.0) * t;
+    heat += loud * 0.45 + kick * 0.2;
+    at += normalize(seat - vec3(0.0, 84.0, -150.0)) * cheer * cheer * (4.0 + 14.0 * seed);
 
     float y = cell.y / 18.0;
     hue = mix(mix(hueB.rgb, hueA.rgb, smoothstep(0.0, 0.5, y)), hueC.rgb, smoothstep(0.5, 1.0, y));
