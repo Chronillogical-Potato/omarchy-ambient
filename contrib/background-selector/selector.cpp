@@ -5217,6 +5217,11 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
         return;
     }
 
+    if (args.size() == 2 && args[0] == "--newer") {
+        run_cmd({env.ambient, "update", "check", args[1]});
+        return;
+    }
+
     if (args.size() == 1 && args[0] == "--models") {
         run_cmd({env.ambient, "models"});
         return;

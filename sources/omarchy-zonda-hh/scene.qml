@@ -546,8 +546,8 @@ Item {
 
     GovernedView {
         id: view
-        // The first frame has no meshes yet.
-        opacity: Math.max(0, Math.min(1, (scene.age - 0.4) / 0.9))
+        // The first frames have no meshes yet.
+        opacity: Math.max(0, Math.min(1, (scene.age - 0.15) / 0.3))
         readonly property var skins: ambient.kept("skins", () => Car.skins())
         Shape { id: hull; shape: view.skins.whole }
         Shape { id: edges; shape: view.skins.cut }

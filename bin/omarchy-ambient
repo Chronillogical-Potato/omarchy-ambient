@@ -101,6 +101,11 @@ FREEZE_CONF=$CONFIG_DIR/freeze
 # How much detail the native scenes draw (omarchy-ambient quality): auto, high,
 # medium or low. A scene whose own settings name one keeps it.
 QUALITY_CONF=$CONFIG_DIR/quality
+# "off" (omarchy-ambient update notice off): the selector never asks GitHub
+# whether there is a newer release.
+UPDATE_NOTICE_CONF=$CONFIG_DIR/update-notice
+RELEASES_URL=${OMARCHY_AMBIENT_RELEASES_URL:-https://github.com/avillagran/omarchy-ambient/releases/latest}
+INSTALLER_URL=https://raw.githubusercontent.com/avillagran/omarchy-ambient/main/install.sh
 # "off" keeps the background when the theme selector switches themes.
 THEME_BACKGROUND_CONF=$CONFIG_DIR/theme-background
 # The theme a background was carried into, and that background, so Omarchy does
@@ -1658,6 +1663,74 @@ set_quality() {
     "$self" start "$id" "$choice"
   fi
   echo "$mode"
+}
+
+# Only what install.sh put here is this project's to update: a package follows
+# the system's updates and a checkout its own branch.
+self_installed() {
+  [[ -e $DATA_DIR/selector/copied-ambient && ${self%/*} == "$HOME/.local/bin" ]]
+}
+
+update_notice_choice() {
+  local val=
+  [[ -r $UPDATE_NOTICE_CONF ]] && read -r val <"$UPDATE_NOTICE_CONF"
+  case ${val,,} in
+    off | 0 | false | no) echo off ;;
+    *) echo on ;;
+  esac
+}
+
+# newer_release <version>: prints the latest release when it is newer. GitHub is
+# asked once a day at most, where its latest page leads and nothing else.
+newer_release() {
+  local have=$1 cache=${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient/latest-release latest= url
+  [[ $have =~ ^[0-9]+(\.[0-9]+)+$ && $(update_notice_choice) == on ]] && self_installed || return 0
+  if [[ -z $(find "$cache" -mmin -1440 2>/dev/null) ]]; then
+    ensure_dir "${cache%/*}"
+    url=$(curl -fsSI -m 10 -o /dev/null -w '%{redirect_url}' "$RELEASES_URL" 2>/dev/null) || url=
+    if [[ $url =~ /tag/v([0-9]+(\.[0-9]+)+)$ ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}" >"$cache"
+    else
+      # No answer: not again until tomorrow.
+      touch "$cache"
+    fi
+  fi
+  read -r latest <"$cache" 2>/dev/null
+  [[ $latest =~ ^[0-9]+(\.[0-9]+)+$ && $latest != "$have" ]] || return 0
+  [[ $(printf '%s\n' "$have" "$latest" | sort -V | tail -1) == "$latest" ]] && echo "$latest"
+  return 0
+}
+
+update_ambient() {
+  local script
+  case ${1:-} in
+    '')
+      self_installed || {
+        echo "Not installed by install.sh: update it with your system's packages, or its checkout with git." >&2
+        exit 1
+      }
+      script=$(mktemp -t omarchy-ambient-install.XXXXXX)
+      # Whole before any of it runs.
+      curl -fsSL --retry 3 "$INSTALLER_URL" -o "$script" || { rm -f "$script"; echo "Could not download the installer." >&2; exit 1; }
+      bash "$script"
+      local status=$?
+      rm -f "$script"
+      exit "$status"
+      ;;
+    check) newer_release "${2:-}" ;;
+    notice)
+      case ${2:-status} in
+        on | off)
+          mkdir -p "$CONFIG_DIR"
+          printf '%s\n' "$2" >"$UPDATE_NOTICE_CONF"
+          echo "$2"
+          ;;
+        status) update_notice_choice ;;
+        *) echo "Usage: omarchy-ambient update notice [on|off|status]" >&2; exit 1 ;;
+      esac
+      ;;
+    *) echo "Usage: omarchy-ambient update [check <version> | notice [on|off|status]]" >&2; exit 1 ;;
+  esac
 }
 
 freeze_choice() {
@@ -4722,7 +4795,7 @@ outro_cmd() {
   esac
 }
 
-usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | outro [on [speed]|off|status|speed|prepare|preview] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | freeze [on|off|toggle|status] | quality [auto|high|medium|low|status] | theme-background [on|off|toggle|status] | theme-set [--keep-background] <theme> | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | models | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
+usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | outro [on [speed]|off|status|speed|prepare|preview] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | freeze [on|off|toggle|status] | quality [auto|high|medium|low|status] | update [check <version> | notice [on|off|status]] | theme-background [on|off|toggle|status] | theme-set [--keep-background] <theme> | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | models | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
 
 case $1 in
   list)
@@ -4749,6 +4822,10 @@ case $1 in
     ;;
   always-animate)
     set_always_animate "${2:-status}"
+    ;;
+  update)
+    shift
+    update_ambient "$@"
     ;;
   quality)
     set_quality "${2:-status}"

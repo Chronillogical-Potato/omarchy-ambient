@@ -789,6 +789,83 @@ protected:
     void updateCurrentTime(int) override { emit frame(); }
 };
 
+// The frame rate in the lower left corner, as every other renderer shows it, while
+// the selector's F has left its mark (show-fps). Nothing is there otherwise.
+class FpsCounter : public QObject {
+public:
+    FpsCounter(QQmlEngine *engine, QQuickWindow *window) : QObject(window), m_engine(engine), m_window(window) {
+        m_flag = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QLatin1String("/omarchy-ttfx-layer/show-fps");
+        m_look.setInterval(500);
+        connect(&m_look, &QTimer::timeout, this, &FpsCounter::look);
+        m_look.start();
+        look();
+    }
+
+private:
+    void look() {
+        const bool wanted = QFile::exists(m_flag);
+        if (wanted == !m_shown.isNull()) return;
+        if (!wanted) {
+            delete m_shown;
+            return;
+        }
+        QQmlComponent component(m_engine);
+        component.setData(R"(
+import QtQuick
+Rectangle {
+    id: counter
+    property int frames: 0
+    property real span: 0
+    property string rate: "--"
+    x: 12
+    y: (parent?.height ?? 0) - height - 10
+    z: 1000000
+    width: label.implicitWidth + 16
+    height: label.implicitHeight + 6
+    radius: 4
+    color: Qt.rgba(8 / 255, 10 / 255, 14 / 255, 0.82)
+    border.color: Qt.rgba(1, 1, 1, 0.18)
+    Text {
+        id: label
+        anchors.centerIn: parent
+        color: "#eeeeee"
+        font { family: "monospace"; bold: true; pixelSize: 12 }
+        text: `FPS ${counter.rate} · limit ${ambient.fps > 0 ? ambient.fps : "auto"}`
+    }
+    Connections {
+        target: ambient
+        function onFpsChanged() { counter.frames = 0; counter.span = 0; }
+        function onDrawn(dt) {
+            // Hidden or paused, not slow.
+            if (dt > 1) { counter.frames = 0; counter.span = 0; return; }
+            counter.frames += 1;
+            counter.span += dt;
+            if (counter.span < 1) return;
+            counter.rate = String(Math.round(counter.frames / counter.span));
+            counter.frames = 0;
+            counter.span = 0;
+        }
+    }
+}
+)", QUrl());
+        auto *item = qobject_cast<QQuickItem *>(component.create());
+        if (!item) {
+            std::cerr << "omarchy-ambient-qml: " << component.errorString().toStdString() << '\n';
+            m_look.stop();
+            return;
+        }
+        item->setParent(this);
+        item->setParentItem(m_window->contentItem());
+        m_shown = item;
+    }
+
+    QQmlEngine *m_engine;
+    QQuickWindow *m_window;
+    QString m_flag;
+    QTimer m_look;
+    QPointer<QQuickItem> m_shown;
+};
+
 class AmbientContext : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantMap theme READ theme NOTIFY themeChanged)
@@ -1573,6 +1650,7 @@ int main(int argc, char *argv[]) {
     syncSize();
     const QScreen *shownOn = targetScreen ? targetScreen : window->screen();
     const QPoint origin = shownOn ? shownOn->geometry().topLeft() : QPoint();
+    if (!opt.previewMode) new FpsCounter(&engine, window);
     ambient.setSurface(window, opt.hasRect ? QRect(origin + QPoint(opt.rectX, opt.rectY), QSize(opt.rectW, opt.rectH))
                                            : QRect(origin, window->size()),
                        isWayland, isWayland && !opt.hasRect && !opt.previewMode &&

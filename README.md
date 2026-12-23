@@ -104,6 +104,8 @@ Elsewhere, install them for your user:
 curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-ambient/main/install.sh | bash
 ```
 
+Installed this way, `omarchy-ambient update` brings the latest release, and the selector shows a line when there is one: it asks GitHub at most once a day, only when you open it. `omarchy-ambient update notice off` turns that off. Packages update with the system.
+
 It needs Omarchy 4.0 or newer, on x86_64 or ARM64.
 It installs for your user under `~/.local`, without sudo, verifies the download,
 replaces OWE reversibly (with 1:1 `owe` CLI compatibility), and warms the

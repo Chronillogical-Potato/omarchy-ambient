@@ -748,6 +748,7 @@ Item {
       freezeRead.running = true
       qualityRead.running = true
       root.askModels()
+      newerRead.running = true
       currentBothProc.running = true
     } else {
       themeBackgroundRead.running = true
@@ -1054,6 +1055,13 @@ Item {
     id: qualityApplyTimer
     interval: 600
     onTriggered: Quickshell.execDetached([root.scriptPath("bin/select"),"--quality",root.quality])
+  }
+  // A newer release, when there is one (omarchy-ambient update check).
+  property string newer: ""
+  Process {
+    id: newerRead
+    command: [root.scriptPath("bin/select"),"--newer",root.pluginDir.split("/").pop().replace(/^v/, "")]
+    stdout: StdioCollector { onStreamFinished: root.newer=/^[0-9.]+$/.test(this.text.trim()) ? this.text.trim() : "" }
   }
   // The native scenes' models, made ahead of the first time one is picked. Done
   // already, the command ends at once.
@@ -1626,7 +1634,7 @@ Item {
       list.push({ text: "F fps " + (root.fpsCounter ? "on" : "off"), color: root.fpsCounter ? on : off })
       list.push({ text: "E energy " + (root.energySaver ? "on" : "off"), color: root.energySaver ? on : off })
       list.push({ text: "R freeze " + (root.freeze ? "on" : "off"), color: root.freeze ? on : off })
-      list.push({ text: "Q native quality " + root.quality, color: root.quality === "auto" ? off : on })
+      list.push({ text: "Q quality " + root.quality, color: root.quality === "auto" ? off : on })
     }
     if (root.amigaActive()) {
       list.push({ text: "L loop " + (root.amigaLoop ? "on" : "off"), color: root.amigaLoop ? on : off })
@@ -2396,27 +2404,47 @@ Item {
       }
     }
 
+    Text {
+      visible: hintsBar.visible && root.newer !== ""
+      anchors { horizontalCenter: parent.horizontalCenter; bottom: hintsBar.top; bottomMargin: 8 }
+      text: "omarchy-ambient " + root.newer + " is out: omarchy-ambient update"
+      color: Util.alpha(root.foreground, 0.7)
+      style: Text.Outline
+      styleColor: Util.alpha(root.dimColor, 0.7)
+      font.family: Style.fontFamily
+      font.pixelSize: Style.font.body
+    }
+
     // ---------------------------------------------------------- hints bar
     Rectangle {
+      id: hintsBar
       visible: root.opened && root.itemsLoaded
       anchors {
         horizontalCenter: parent.horizontalCenter
         bottom: parent.bottom; bottomMargin: 40
       }
-      width: Math.min(parent.width - 32, hintsRow.width + 36)
-      height: 36
+      width: hintsRow.width + 36
+      height: hintsRow.height + 18
       radius: 18
       clip: true
       color: Util.alpha(root.dimColor, 0.85)
       border.width: 1
       border.color: Util.alpha(root.foreground, 0.12)
 
-      Row {
+      // One line, or more where they do not fit in one.
+      Flow {
         id: hintsRow
+        readonly property real oneLine: {
+          let w = -spacing
+          for (let i = 0; i < hintsList.count; i++) w += (hintsList.itemAt(i)?.implicitWidth ?? 0) + spacing
+          return Math.ceil(w) + 1
+        }
         anchors.centerIn: parent
+        width: Math.min(root.panelW - 68, oneLine)
         spacing: root.panelW < 1400 ? 12 : 18
 
         Repeater {
+          id: hintsList
           model: root.hints
           delegate: Text {
             required property var modelData
