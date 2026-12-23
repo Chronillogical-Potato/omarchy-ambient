@@ -202,4 +202,24 @@ assert_eq "not freezing, it goes on while any part shows" "$(min_visible 5)" "mi
 assert_eq "a number of the user's own stays" "$(min_visible 12)" ""
 assert "a word it does not know is refused" bash -c "! '$AMBIENT' freeze maybe 2>/dev/null"
 
+assert_eq "the native scenes' quality is automatic until told otherwise" "$("$AMBIENT" quality)" "auto"
+assert_eq "omarchy-ambient quality fixes it" "$("$AMBIENT" quality medium)" "medium"
+assert_eq "and it is remembered" "$("$AMBIENT" quality)" "medium"
+assert "a quality it does not know is refused" bash -c "! '$AMBIENT' quality best 2>/dev/null"
+for id in plain fixed; do
+  mkdir -p "$XDG_CONFIG_HOME/omarchy/ambient/sources/$id"
+  printf 'name=%s\nquality=auto\n' "$id" >"$XDG_CONFIG_HOME/omarchy/ambient/sources/$id/source.conf"
+done
+echo quality=high >"$XDG_CONFIG_HOME/omarchy/ambient/fixed.conf"
+told() ( # <source>: the quality it is started with
+  eval "$(sed -n '/^export_source_env() {/,/^}/p; /^quality_choice() {/,/^}/p' "$AMBIENT")"
+  load_settings() { declare -gA OM_SET=(); local k v; while IFS='=' read -r k v; do OM_SET[$k]=$v; done < <(cat "$2/source.conf" "$XDG_CONFIG_HOME/omarchy/ambient/$1.conf" 2>/dev/null); }
+  ensure_dir() { mkdir -p "$1"; }
+  QUALITY_CONF=$XDG_CONFIG_HOME/omarchy/ambient/quality DATA_DIR=$scratch/data RESERVED_KEYS=" name " self=$AMBIENT layer_lib= OM_SCENE=
+  export_source_env "$1" "$XDG_CONFIG_HOME/omarchy/ambient/sources/$1"
+  echo "$OMARCHY_AMBIENT_SETTING_QUALITY"
+)
+assert_eq "a scene starts with the quality chosen for all" "$(told plain)" "medium"
+assert_eq "and one with its own keeps that" "$(told fixed)" "high"
+
 finish_tests

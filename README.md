@@ -73,7 +73,7 @@ Real 3D, drawn on the GPU by `omarchy-ambient-qml` and built around the Omarchy 
 | Boost, brake | wheel | RT, LT |
 | Next shape, workspace or fold | right click | LB, RB |
 
-`quality=low`, `medium` or `high` in `~/.config/omarchy/ambient/<id>.conf` fixes the detail, which otherwise adapts to hold the frame rate. For music they listen to what the speakers play, never to a microphone, and only while something plays; `audio=0` turns it off.
+Their detail is full, and lowered only where the frame rate does not hold. `Q` in the background selector, or `omarchy-ambient quality high`, `medium` or `low`, fixes it for all of them: `medium` and `low` take less graphics memory, which on Apple Silicon and integrated graphics is the system's own. `quality=` in `~/.config/omarchy/ambient/<id>.conf` does it for one scene. For music they listen to what the speakers play, never to a microphone, and only while something plays; `audio=0` turns it off.
 
 ### ASCII scenes in the theme's colors
 

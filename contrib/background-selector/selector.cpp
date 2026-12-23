@@ -4021,6 +4021,12 @@ bool freeze_enabled(const SelectorEnv& env) {
     return v == "on" || v == "1" || v == "true" || v == "yes";
 }
 
+std::string quality_choice(const SelectorEnv& env) {
+    auto txt = read_file_opt(env.config / "quality");
+    std::string v = txt ? to_lower(trim(*txt)) : "";
+    return v == "high" || v == "medium" || v == "low" ? v : "auto";
+}
+
 void open_carousel(const SelectorEnv& env, const std::string& method = "toggle", const std::string& arg = "") {
     // Probe without `-q` (and capture stdout so version isn't printed):
     // `omarchy-shell -q` exits 0 even on "Target not found.", which would
@@ -5198,6 +5204,16 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
 
     if (args.size() == 1 && args[0] == "--freeze-get") {
         std::cout << (freeze_enabled(env) ? "1\n" : "0\n");
+        return;
+    }
+
+    if (args.size() == 2 && args[0] == "--quality") {
+        run_cmd({env.ambient, "quality", args[1]});
+        return;
+    }
+
+    if (args.size() == 1 && args[0] == "--quality-get") {
+        std::cout << quality_choice(env) << '\n';
         return;
     }
 

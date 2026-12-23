@@ -98,6 +98,9 @@ ENERGY_SAVER_CONF=$CONFIG_DIR/energy-saver
 # "on" (omarchy-ambient freeze on) stops a background that windows leave only a
 # strip of. It otherwise keeps moving while any part of it shows.
 FREEZE_CONF=$CONFIG_DIR/freeze
+# How much detail the native scenes draw (omarchy-ambient quality): auto, high,
+# medium or low. A scene whose own settings name one keeps it.
+QUALITY_CONF=$CONFIG_DIR/quality
 # "off" keeps the background when the theme selector switches themes.
 THEME_BACKGROUND_CONF=$CONFIG_DIR/theme-background
 # The theme a background was carried into, and that background, so Omarchy does
@@ -1429,6 +1432,7 @@ export_source_env() {
       [[ -n $REPLY ]] && values[$key]=$REPLY
     done
   fi
+  [[ ${values[quality]:-} != auto ]] || values[quality]=$(quality_choice)
   for key in "${!values[@]}"; do
     [[ $RESERVED_KEYS == *" $key "* ]] || export "OMARCHY_AMBIENT_SETTING_${key^^}=${values[$key]}"
   done
@@ -1616,6 +1620,41 @@ set_energy_saver() {
   mv -f "$temp" "$ENERGY_SAVER_CONF"
   apply_plugin_energy_saver true
   if [[ $mode != "$cur" ]] && systemctl --user -q is-active "$UNIT" && read -r id choice 2>/dev/null <"$LIVE_FILE" && [[ -n $id ]]; then
+    "$self" start "$id" "$choice"
+  fi
+  echo "$mode"
+}
+
+quality_choice() {
+  local val=
+  [[ -r ${QUALITY_CONF:-} ]] && read -r val <"$QUALITY_CONF"
+  case ${val,,} in
+    high | medium | low) echo "${val,,}" ;;
+    *) echo auto ;;
+  esac
+}
+
+# A native scene that is running starts again to take the new choice.
+set_quality() {
+  local mode=${1:-status} cur temp id choice dir
+  cur=$(quality_choice)
+  case ${mode,,} in
+    status | --get | '')
+      echo "$cur"
+      return 0
+      ;;
+    auto | high | medium | low) mode=${mode,,} ;;
+    *)
+      echo "Usage: omarchy-ambient quality [auto|high|medium|low|status]" >&2
+      exit 1
+      ;;
+  esac
+  mkdir -p "$CONFIG_DIR"
+  temp=$(mktemp "$QUALITY_CONF.XXXXXX")
+  printf '%s\n' "$mode" >"$temp"
+  mv -f "$temp" "$QUALITY_CONF"
+  if [[ $mode != "$cur" ]] && systemctl --user -q is-active "$UNIT" && read -r id choice 2>/dev/null <"$LIVE_FILE" && [[ -n $id ]] &&
+    dir=$(source_dir "$id") && [[ $(setting "$id" "$dir" quality) == auto ]]; then
     "$self" start "$id" "$choice"
   fi
   echo "$mode"
@@ -4683,7 +4722,7 @@ outro_cmd() {
   esac
 }
 
-usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | outro [on [speed]|off|status|speed|prepare|preview] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | freeze [on|off|toggle|status] | theme-background [on|off|toggle|status] | theme-set [--keep-background] <theme> | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | models | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
+usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | outro [on [speed]|off|status|speed|prepare|preview] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | freeze [on|off|toggle|status] | quality [auto|high|medium|low|status] | theme-background [on|off|toggle|status] | theme-set [--keep-background] <theme> | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | models | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
 
 case $1 in
   list)
@@ -4710,6 +4749,9 @@ case $1 in
     ;;
   always-animate)
     set_always_animate "${2:-status}"
+    ;;
+  quality)
+    set_quality "${2:-status}"
     ;;
   freeze)
     set_freeze "${2:-status}"

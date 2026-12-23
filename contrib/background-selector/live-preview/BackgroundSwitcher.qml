@@ -746,6 +746,7 @@ Item {
       fpsCounterRead.running = true
       energySaverRead.running = true
       freezeRead.running = true
+      qualityRead.running = true
       root.askModels()
       currentBothProc.running = true
     } else {
@@ -1040,6 +1041,19 @@ Item {
   function toggleFreeze() {
     root.freeze=!root.freeze
     Quickshell.execDetached([root.scriptPath("bin/select"),"--freeze",root.freeze ? "on" : "off"])
+  }
+  // The detail of the native scenes. The running one starts again to take it, so
+  // it is told only once the key rests.
+  readonly property var qualities: ["auto", "high", "medium", "low"]
+  property string quality: "auto"
+  function nextQuality() {
+    root.quality=root.qualities[(root.qualities.indexOf(root.quality)+1)%root.qualities.length]
+    qualityApplyTimer.restart()
+  }
+  Timer {
+    id: qualityApplyTimer
+    interval: 600
+    onTriggered: Quickshell.execDetached([root.scriptPath("bin/select"),"--quality",root.quality])
   }
   // The native scenes' models, made ahead of the first time one is picked. Done
   // already, the command ends at once.
@@ -1385,6 +1399,14 @@ Item {
   }
 
   Process {
+    id: qualityRead
+    command: [root.scriptPath("bin/select"),"--quality-get"]
+    stdout: StdioCollector {
+      onStreamFinished: if (!qualityApplyTimer.running) root.quality=root.qualities.includes(this.text.trim()) ? this.text.trim() : "auto"
+    }
+  }
+
+  Process {
     id: freezeRead
     command: [root.scriptPath("bin/select"),"--freeze-get"]
     stdout: StdioCollector {
@@ -1563,6 +1585,7 @@ Item {
     if (key === Qt.Key_F) { if (!event.isAutoRepeat) root.toggleFpsCounter(); return true }
     if (key === Qt.Key_E) { if (!event.isAutoRepeat) root.toggleEnergySaver(); return true }
     if (key === Qt.Key_R) { if (!event.isAutoRepeat) root.toggleFreeze(); return true }
+    if (key === Qt.Key_Q) { if (!event.isAutoRepeat) root.nextQuality(); return true }
     if (root.amigaActive() && key === Qt.Key_L) { root.toggleAmigaLoop(); return true }
     if (root.amigaActive() && key === Qt.Key_M) { root.toggleAmigaMute(); return true }
     if (key === Qt.Key_Plus || key === Qt.Key_Equal || key === Qt.Key_Asterisk) {
@@ -1603,6 +1626,7 @@ Item {
       list.push({ text: "F fps " + (root.fpsCounter ? "on" : "off"), color: root.fpsCounter ? on : off })
       list.push({ text: "E energy " + (root.energySaver ? "on" : "off"), color: root.energySaver ? on : off })
       list.push({ text: "R freeze " + (root.freeze ? "on" : "off"), color: root.freeze ? on : off })
+      list.push({ text: "Q native quality " + root.quality, color: root.quality === "auto" ? off : on })
     }
     if (root.amigaActive()) {
       list.push({ text: "L loop " + (root.amigaLoop ? "on" : "off"), color: root.amigaLoop ? on : off })
