@@ -542,7 +542,8 @@ ln -s omarchy-ambient-select "$bindir/omarchy-ambient-background-select"
 enabled=false
 if plugins; then
   omarchy-shell -q shell rescanPlugins
-  for _ in {1..20}; do
+  # Longer when the shell was already scanning: this one waits its turn.
+  for _ in {1..60}; do
     plugin enable "$plugin_id" >/dev/null 2>&1 && { enabled=true; break; }
     sleep 0.25
   done
