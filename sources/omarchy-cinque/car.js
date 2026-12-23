@@ -34,10 +34,13 @@ var CAGE = [
     [-1.86, 0, .770, .26, .770, .47, .768, .57, .780, .69, .828, .80, .855, .895, .840, .988, .700, 1.0, .530, .985, .37, .960, .25],
     [-1.99, 0, .745, .26, .745, .47, .745, .57, .750, .69, .775, .80, .790, .885, .775, .960, .650, .968, .500, .950, .38, .930, .29],
     [-2.01, 0, .520, .26, .520, .47, .520, .57, .520, .69, .530, .80, .540, .870, .530, .930, .490, .940, .430, .925, .37, .910, .32],
-    [-1.92, 0, .290, .26, .290, .47, .290, .57, .290, .69, .295, .80, .300, .860, .305, .900, .315, .905, .325, .900, .33, .890, .33]
+    [-1.985, 0, .410, .26, .410, .47, .410, .57, .410, .69, .412, .80, .415, .860, .415, .900, .415, .910, .405, .900, .39, .890, .37],
+    [-1.940, 0, .310, .26, .310, .47, .310, .57, .310, .69, .312, .80, .315, .850, .318, .880, .325, .890, .330, .885, .33, .880, .33],
+    [-1.880, 0, .270, .26, .270, .47, .270, .57, .270, .69, .275, .80, .280, .840, .285, .870, .295, .880, .300, .875, .30, .870, .30]
 ];
 var HALF = 10;
 
+function smooth(a, b, x) { var t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
 function sheet() { return { positions: [], normals: [], uv0s: [], uv1s: [], indexes: [] }; }
 function put(m, p, n, kind, a, b) {
     m.positions.push(p); m.normals.push(n); m.uv0s.push(U(a || 0, b || 0)); m.uv1s.push(U(kind, 0));
@@ -209,7 +212,7 @@ function parts() {
         lathe(m, on(2.10, .191, .716), V(1, 0, s * .20).normalized(), [[.027, -.05], [.028, .028], [.022, .031]], 20, METAL);
         lathe(m, on(2.10, .191, .716), V(1, 0, s * .20).normalized(), [[.022, .026], [.013, .034], [.001, .037]], 20, LENS);
         // Mirrors: a carbon drop out on a thin bright stalk.
-        tube(m, [on(1.330, .800, .845), on(1.310, .840, .885), on(1.225, .930, 1.000)], .0085, 10, CHROME);
+        tube(m, [on(1.330, .800, .845), on(1.310, .840, .885), on(1.225, .930, 1.000)], .0085, 10, METAL);
         lathe(m, on(1.205, .952, 1.032), V(-.22, .10, s), [[.001, -.090], [.026, -.074], [.043, -.040], [.050, 0], [.044, .040], [.029, .074], [.012, .096], [.001, .102]], 26, MIRROR);
         // The dive plane on the wing's flank.
         patch(m, 16, 2, CARBON, function (u, v) {
@@ -222,37 +225,44 @@ function parts() {
             return on(-.625 - .27 * u - .05 * Math.sin(a) * (1 - u), .915 + .02 * u + Math.sin(a) * h, .815 - s * Math.cos(a) * w * s);
         });
         patch(m, 2, 18, CABIN, function (u, v) { var a = v * Math.PI; return on(-.640 - .05 * Math.sin(a), .915 + Math.sin(a) * .112 * (1 - u), .815 - Math.cos(a) * .052 * (1 - u)); });
-        // Tail lights, three one over another.
-        for (var k = 0; k < 3; ++k) {
-            var at = on(-1.985 + k * .004, .700 - k * .098, .80), out = V(-1, .05, s * .15);
-            lathe(m, at, out, [[.047, -.05], [.047, .012], [.040, .016]], 22, METAL);
-            lathe(m, at, out, [[.040, .010], [.024, .020], [.001, .023]], 22, TAIL);
-        }
+        // Three round lamps one over another on the carbon of the tail.
+        [[.709, .692, .030, TAIL], [.604, .720, .046, LAMP], [.488, .751, .050, TAIL]].forEach(function (l, k) {
+            var at = on(-1.955 - .012 * k, l[0], l[1]), out = V(-1, .02, s * .10), r = l[2];
+            lathe(m, at, out, [[r + .006, -.03], [r + .006, .010], [r, .013]], 26, METAL);
+            lathe(m, at, out, [[r, .008], [r * .7, .016], [.001, .020]], 26, l[3]);
+            if (k === 2) lathe(m, at, out, [[r * .52, .018], [r * .3, .024], [.001, .026]], 20, LAMP);
+        });
         // The wing's feet and ends.
-        block(m, CARBON, function (x, y, z) { return on(-1.80 - .05 * y + x * (.085 - .02 * y), .885 + y * .115, .165 + z * .010); });
+        [[-1.860, .985, -1.655, .845], [-1.955, .980, -1.870, .835]].forEach(function (f) {
+            block(m, CARBON, function (x, y, z) { var t = (1 - y) / 2; return on(f[0] + (f[2] - f[0]) * t + x * .016, f[1] + (f[3] - f[1]) * t, .170 + z * .006); });
+        });
         patch(m, 6, 8, MIRROR, function (u, v) { return on(-1.68 - .25 * v, .985 + .075 * (u - .35) + .02 * v, .875 + .018 * Math.sin(u * Math.PI) + .012 * u); });
         // Skirt under the doors, and the pipes in their round.
         block(m, CARBON, function (x, y, z) { return on(-.02 + x * .94, .100 + y * .016, .945 + z * .055); });
         [-1, 1].forEach(function (t) {
-            lathe(m, V(-1.985, .600 + t * .062, s * .062), V(-1, 0, 0), [[.052, -.12], [.056, .07], [.048, .075], [.045, -.10]], 24, PIPE);
+            lathe(m, V(-2.000, .623 + t * .041, s * .041), V(-1, 0, 0), [[.036, -.10], [.037, .050], [.031, .053], [.029, -.08]], 22, PIPE);
         });
+        // The diffuser: a dark box each side of the tunnel, with its fins, and a small wing outside.
+        block(m, CABIN, function (x, y, z) { return on(-1.86 + x * .17, .205 + y * (.080 - .012 * z), .415 + z * (.305 - .018 * y)); });
+        [.25, .42, .59].forEach(function (f) { block(m, CARBON, function (x, y, z) { return on(-1.96 + x * .09, .200 + y * .080, f + z * .004); }); });
+        block(m, CARBON, function (x, y, z) { return on(-1.87 + x * .15, .285 + y * .004, .415 + z * .305); });
+        block(m, CARBON, function (x, y, z) { return on(-1.93 + x * (.10 + .04 * z), .225 - .025 * z + y * .008, .815 + z * .085); });
         // The shoulder of bare carbon that climbs from the sill to the hoop.
         patch(m, 28, 14, CARBON, function (u, v) {
             var x = .60 - 1.24 * u, KNOT = [[.60, .770], [.34, .800], [.11, .840], [-.12, .885], [-.27, .940], [-.41, .905], [-.54, .810], [-.64, .740]], k = 0;
             while (k < KNOT.length - 2 && x < KNOT[k + 1][0]) ++k;
             var t = Math.max(0, Math.min(1, (KNOT[k][0] - x) / (KNOT[k][0] - KNOT[k + 1][0]))), top = KNOT[k][1] + (KNOT[k + 1][1] - KNOT[k][1]) * t * t * (3 - 2 * t);
             top = KNOT[k][1] + (KNOT[k + 1][1] - KNOT[k][1]) * (.6 * t + .4 * t * t * (3 - 2 * t));
-            var low = .735, turn = Math.min(1, v / .72), in_ = Math.max(0, (v - .72) / .28);
-            return on(x, low + (top - low) * Math.sin(turn * 1.5708) - in_ * .16, .715 - .195 * (1 - Math.cos(turn * 1.5708)) - .035 * in_);
+            var low = .715, turn = Math.min(1, v / .72), in_ = Math.max(0, (v - .72) / .28);
+            return on(x, low + (top - low) * Math.sin(turn * 1.5708) - in_ * .16, (.870 - .16 * smooth(.15, -.55, x)) - (.310 - .13 * smooth(.15, -.55, x)) * (1 - Math.cos(turn * 1.5708)) - .035 * in_);
         });
         // Seats and the padded hoops behind them.
         patch(m, 18, 12, SEAT, function (u, v) {
-            var w = (v - .5) * 2, y = u < .35 ? .42 + .05 * w * w : .42 + (u - .35) / .65 * .56, x = u < .35 ? .48 - u / .35 * .50 : -.02 - (u - .35) / .65 * .20;
-            return on(x + .08 * w * w * (u > .35 ? 1 : 0), y, .30 + w * (.215 - .10 * Math.max(0, u - .7) / .3));
+            var w = (v - .5) * 2, y = u < .35 ? .42 + .05 * w * w : .42 + (u - .35) / .65 * .37, x = u < .35 ? .48 - u / .35 * .50 : -.02 - (u - .35) / .65 * .20;
+            return on(x + .08 * w * w * (u > .35 ? 1 : 0), y, .325 + w * (.250 - .055 * Math.max(0, u - .8) / .2));
         });
-        egg(m, on(-.215, .985, .30), V(.040, .075, .095), SEAT);
+        tube(m, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(function (k) { var a = (k / 10 * 1.3 - .15) * Math.PI; return on(-.200 - .03 * Math.sin(a), .800 + .090 * Math.sin(a), .325 - Math.cos(a) * .108); }), .054, 14, SEAT);
         tube(m, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(function (k) { var a = k / 12 * Math.PI; return on(-.33 - .03 * Math.sin(a), .80 + .230 * Math.sin(a), .30 - Math.cos(a) * .160); }), .036, 12, CARBON);
-        for (var f = 0; f <= 3; ++f) if (f || s > 0) block(m, CARBON, function (x, y, z) { return V(-1.83 + x * .13, .215 + y * (.050 + x * -.028), f * .19 + z * .006); });
     });
     // The wing: a cambered blade.
     patch(m, 20, 24, CARBON, function (u, v) {
@@ -260,7 +270,7 @@ function parts() {
         return V(-1.80 - c * .135, 1.000 + t * .014 * (1.15 - c) - .022 * (1 - c * c) + (1 - c) * .016, z);
     });
     // Splitter, wrapped around the nose and lifted at its ends.
-    var edge = function (z, r) { return 2.395 - .30 * z * z - r; }, lift = function (z) { return .108 + .012 * Math.pow(Math.abs(z), 6); };
+    var edge = function (z, r) { return 2.368 - .28 * z * z - r; }, lift = function (z) { return .108 + .012 * Math.pow(Math.abs(z), 6); };
     patch(m, 2, 48, CARBON, function (u, v) { var z = (v - .5) * 1.93; return V(edge(z, .36 - .36 * u), lift(z), z); });
     patch(m, 1, 48, CARBON, function (u, v) { var z = (v - .5) * 1.93; return V(edge(z, .006 * u), lift(z) - .028 * u, z); });
     // Its ends run back along the wings to the wheels.
@@ -268,42 +278,54 @@ function parts() {
         block(m, CARBON, function (x, y, z) { var b = (1 - x) / 2; return V(2.115 - .43 * b, .112 + y * .016 + .012 * b, s * (.915 + .055 * b + z * (.030 + .012 * b))); });
         block(m, CARBON, function (x, y, z) { var b = (1 - x) / 2; return V(2.105 - .42 * b, .128 + .012 * b + y * .014, s * (.948 + .055 * b + z * .005)); });
     });
-    lathe(m, V(-1.975, .600, 0), V(-1, 0, 0), [[.150, -.05], [.155, .045], [.140, .055], [.135, -.05]], 32, METAL);
+    // The drum the four pipes come out of, the lip over the tail and its lamp, the tunnel.
+    lathe(m, V(-1.975, .602, 0), V(-1, 0, 0), [[.143, -.06], [.143, .020], [.128, .028], [.120, .006], [.104, .004], [.104, .016], [.098, .016], [.096, -.030], [.001, -.032]], 44, CABIN);
+    block(m, CARBON, function (x, y, z) { return V(-1.935 + x * .045 + .03 * z * z, .797 + y * .010 - x * .008, z * .550); });
+    block(m, TAIL, function (x, y, z) { return V(-1.992 + x * .006, .760 + y * .006, z * .150); });
+    patch(m, 1, 12, CARBON, function (u, v) { var w = (v - .5) * 2; return V(-1.965 + .25 * u, .325 - .125 * (1 - Math.abs(w)) * (1 - .5 * u), w * .125); });
     // The snorkel behind the seats: a mouth under a flat lip, and the hump it
     // runs into over the engine.
     patch(m, 24, 24, CARBON, function (u, v) {
-        var a = v * Math.PI, x = -.10 - u * 1.42, w = .20 + .30 * Math.sin(Math.min(1, u * 1.7) * 1.57) - .12 * u, top = 1.165 - .345 * Math.pow(u, 1.25), low = .80;
+        var a = v * Math.PI, x = -.24 - u * 1.28, w = .15 + .30 * Math.sin(Math.min(1, u * 1.7) * 1.57) - .12 * u, top = 1.165 - .345 * Math.pow(u, 1.25), low = .80;
         return V(x, low + (top - low) * Math.pow(Math.sin(a), .42), -Math.cos(a) * w * (1.25 - .25 * Math.sin(a)));
     });
-    patch(m, 8, 30, CARBON, function (u, v) {
-        var a = v * Math.PI * 2, r = [.02, .7, 1, 1.02, 1.0, .9, .6, .3, .02][Math.round(u * 8)], y = [.016, .016, .012, 0, -.012, -.014, -.014, -.014, -.014][Math.round(u * 8)];
-        return V(-.26 + Math.cos(a) * .460 * r, 1.170 + y - .012 * r * r + .012 * (1 - r * r), Math.sin(a) * .190 * r);
+    [0, 1].forEach(function (under) {
+        patch(m, 22, 16, CARBON, function (u, v) {
+            var w = (v - .5) * 2, x = .195 - .90 * u, half = .205 * Math.pow(Math.sin(Math.PI * Math.min(.5, .04 + u * 1.1)), .55) * (1 - .25 * smooth(.6, 1, u));
+            return V(x, 1.172 + .030 * Math.sin(Math.min(1, u * 2) * 1.57) - .185 * smooth(.35, 1, u) - .050 * w * w - under * .014 * (1 - w * w), w * half);
+        });
     });
-    patch(m, 4, 24, CABIN, function (u, v) { var w = (v - .5) * 2, y = .90 + u * .265; return V(-.088 + .012 * w * w, y, w * (.165 + .03 * u)); });
+    patch(m, 4, 24, CABIN, function (u, v) { var w = (v - .5) * 2, y = .90 + u * .265; return V(-.228 + .012 * w * w, y, w * (.135 + .03 * u)); });
     // Dark under the tail.
-    block(m, CABIN, function (x, y, z) { return V(-1.52 + x * .36, .275 + y * .045, z * .80); });
+    block(m, CABIN, function (x, y, z) { return V(-1.60 + x * .30, .290 + y * .060, z * .80); });
     // The tub, the dash and the wheel, on the left as it left the factory.
     block(m, CABIN, function (x, y, z) { return V(.45 + x * .82, .30 + y * .06, z * .62); });
     block(m, CABIN, function (x, y, z) { return V(-.36 + x * .02, .60 + y * .26, z * .54); });
-    patch(m, 14, 20, CABIN, function (u, v) { var w = (v - .5) * 2; return V(1.605 - .48 * w * w - u * (.90 - .25 * w * w), .748 + .045 * Math.abs(w) + .035 * Math.sin(u * 2.4) - (u > .85 ? (u - .85) * 1.6 : 0), w * .665); });
+    patch(m, 14, 20, CABIN, function (u, v) { var w = (v - .5) * 2; return V(1.480 - .47 * Math.pow(Math.abs(w), 2.83) - u * (.78 - .25 * w * w), .748 + .045 * Math.abs(w) + .035 * Math.sin(u * 2.4) - (u > .85 ? (u - .85) * 1.6 : 0), w * .640); });
     [-1, 1].forEach(function (s) { block(m, CABIN, function (x, y, z) { return V(.40 + x * .78, .55 + y * .22, s * .560 + z * .012); }); });
-    tube(m, Array.from({ length: 29 }, function (_, k) { var a = k / 28 * Math.PI * 2; return V(.62 + Math.sin(a) * .055, .815 + Math.sin(a) * .150, -.30 + Math.cos(a) * .160); }), .015, 8, SEAT);
+    tube(m, Array.from({ length: 29 }, function (_, k) { var a = k / 28 * Math.PI * 2; return V(.62 + Math.sin(a) * .055, .815 + Math.sin(a) * .150, -.30 + Math.cos(a) * .160); }), .015, 8, CABIN);
     block(m, METAL, function (x, y, z) { return V(.625 + x * .01, .815 + y * .018, -.30 + z * .145); });
     // The frame of the windscreen: thick pillars, a thin foot.
-    [0, 1].forEach(function (v) { tube(m, [0, .2, .4, .6, .8, 1].map(function (u) { return pane(u, v).plus(V(-.02, 0, 0)); }), .032, 12, CARBON); });
-    tube(m, Array.from({ length: 21 }, function (_, k) { return pane(1, k / 20).plus(V(-.012, 0, 0)); }), .020, 10, CARBON);
+    [0, 1].forEach(function (v) { tube(m, [0, .2, .4, .6, .8, 1].map(function (u) { return pane(u, v).plus(V(-.022, -.004, v ? .012 : -.012)); }), .040, 14, CARBON); });
+    tube(m, Array.from({ length: 21 }, function (_, k) { return pane(1, k / 20).plus(V(-.018, -.004, 0)); }), .028, 12, CARBON);
     // One wiper, parked across.
-    tube(m, [pane(.015, .47), pane(.09, .56).plus(V(.02, .012, 0)), pane(.30, .74).plus(V(.02, .014, 0))], .008, 6, CABIN);
-    tube(m, [pane(.10, .50).plus(V(.012, .010, 0)), pane(.24, .70).plus(V(.012, .010, 0)), pane(.47, .90).plus(V(.012, .010, 0))], .007, 6, CABIN);
+    tube(m, [pane(-.01, .53), pane(.05, .60).plus(V(.02, .020, 0)), pane(.22, .78).plus(V(.02, .022, 0))], .010, 8, CABIN);
+    tube(m, [pane(.03, .60).plus(V(.010, .010, 0)), pane(.22, .78).plus(V(.010, .012, 0)), pane(.42, .95).plus(V(.010, .010, 0))], .009, 6, CABIN);
     // The badge in its drop at the foot of the screen, and the washer over it.
     var tilt = V(.62, .78, 0);
-    egg(m, V(1.795, .690, 0), V(.030, .012, .056), BADGE, .67);
+    var foot = [1.47, 1.60, 1.73, 1.88].map(function (x) { return skin(x, 0); });
+    var ride = function (x) { var k = Math.max(0, Math.min(2.999, (x - 1.47) / .1367)), i = Math.floor(k); return foot[i] + (foot[i + 1] - foot[i]) * (k - i); };
+    patch(m, 14, 12, CARBON, function (u, v) {
+        var w = (v - .5) * 2, x = 1.470 + .405 * u, half = .078 * Math.pow(Math.max(0, 1 - Math.pow(u, 4.5)), .6);
+        return V(x, ride(x) + .016 * (1 - w * w * w * w) - .006, w * half);
+    });
+    egg(m, V(1.795, .702, 0), V(.030, .012, .056), BADGE, .67);
     return m;
 }
 // The windscreen: u from the cowl to the header, v across.
 function pane(u, v) {
-    var w = (v - .5) * 2, a = Math.abs(w), low = V(1.625 - .485 * Math.pow(a, 2.1), .760 + .042 * a, w * .672), high = V(.800 - .165 * a * a, 1.133 - .030 * a * a, w * .468);
-    return low.plus(high.minus(low).times(u)).plus(V(.045, .040, 0).times(Math.sin(u * Math.PI)));
+    var w = (v - .5) * 2, a = Math.abs(w), low = V(1.501 - .484 * Math.pow(a, 2.83), .761 + .025 * Math.pow(a, 1.5), w * .648), high = V(.496, 1.142 - .022 * a * a, w * .453);
+    return low.plus(high.minus(low).times(u)).plus(V(.012, .016, 0).times(Math.sin(u * Math.PI)));
 }
 function glass() {
     var m = sheet();

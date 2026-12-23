@@ -266,12 +266,15 @@ Item {
         // What is written on the car: the name on the screen's strip, and its own.
         Texture {
             id: lettering
-            sourceItem: Item {
-                width: 1024
-                height: 256
-                Rectangle { x: 6; y: 14; width: 1012; height: 100; radius: 50; color: "transparent"; border { color: "white"; width: 7 } }
-                Text { x: 0; width: 1024; height: 128; text: "PAGANI"; color: "white"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; font { pixelSize: 84; bold: true; italic: true; letterSpacing: 34 } }
-                Text { x: 512; y: 128; width: 512; height: 128; text: "Cinque"; color: "white"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; fontSizeMode: Text.Fit; font { pixelSize: 104; italic: true; family: "cursive" } }
+            sourceItem: Text {
+                width: 512
+                height: 128
+                text: "Cinque"
+                color: "white"
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                fontSizeMode: Text.Fit
+                font { pixelSize: 104; italic: true; family: "cursive" }
             }
         }
 
@@ -360,7 +363,7 @@ Item {
                     source: "#Sphere"
                     visible: scene.rev > 0.05
                     castsShadows: false
-                    position: Qt.vector3d(-2.06, 0.600 + modelData[1] * 0.062, modelData[0] * 0.062)
+                    position: Qt.vector3d(-2.085, 0.623 + modelData[1] * 0.041, modelData[0] * 0.041)
                     materials: Lit { shadingMode: CustomMaterial.Unshaded; sourceBlend: CustomMaterial.One; destinationBlend: CustomMaterial.One; depthDrawMode: Material.NeverDepthDraw; vertexShader: "flame.vert"; fragmentShader: "flame.frag" }
                 }
             }
@@ -372,7 +375,6 @@ Item {
                     sourceBlend: CustomMaterial.SrcAlpha
                     destinationBlend: CustomMaterial.OneMinusSrcAlpha
                     cullMode: Material.NoCulling
-                    property TextureInput marks: TextureInput { texture: lettering }
                     vertexShader: "glass.vert"
                     fragmentShader: "glass.frag"
                 }

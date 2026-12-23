@@ -95,8 +95,8 @@ void MAIN()
         // The arches, and the cockpit with its open top.
         if (length(p.xy - vec2(1.365, 0.335)) < 0.372 && side > 0.80) discard;
         if (length(p.xy - vec2(-1.365, 0.355)) < 0.398 && side > 0.80) discard;
-        float bow = side / 0.672;
-        if (p.y > 0.60 && p.x > -0.33 && side < mix(0.505, 0.655, smoothstep(0.55, 1.05, p.x)) && p.x < 1.615 - 0.485 * pow(bow, 2.1)) discard;
+        float bow = side / 0.648;
+        if (p.y > 0.60 && p.x > -0.33 && side < mix(0.505, 0.655, smoothstep(0.50, 1.00, p.x)) && p.x < 1.488 - 0.484 * pow(bow, 2.83)) discard;
     }
     if (int(kind.x + 0.5) == 3) {
         // Seven pairs of thin spokes.
@@ -120,7 +120,7 @@ void POST_PROCESS()
         gloss = 1.0;
         float black = 0.0;
         // The bonnet: narrow at the nose, out to the foot of the screen.
-        float hood = mix(mix(0.700, 0.585, smoothstep(1.32, 1.72, p.x)), 0.508, smoothstep(1.70, 2.20, p.x));
+        float hood = mix(mix(0.640 + 0.265 * smoothstep(1.27, 1.06, p.x), 0.585, smoothstep(1.32, 1.72, p.x)), 0.508, smoothstep(1.70, 2.20, p.x));
         // Where the pearl ends over the grille, and comes down ahead of the wheel.
         float brow = 0.272 - 0.120 * smoothstep(0.70, 0.90, side);
         float nose = step(1.75, p.x);
@@ -130,15 +130,17 @@ void POST_PROCESS()
         // The panel between the wheel and the end of the nose.
         float vent = inside(max(max(p.y - 0.292, 0.125 - p.y), p.x - (2.010 + (p.y - 0.18) * 1.15))) * step(1.70, p.x) * step(0.82, side);
         // Around the cockpit and over the engine.
-        float shelf = 0.705 + 0.090 * smoothstep(1.00, 0.45, p.x) - 0.110 * smoothstep(-0.05, -0.75, p.x);
-        black = max(black, inside(side - shelf) * step(p.x, 1.06) * step(0.66, p.y));
+        float shelf = 0.905 - 0.150 * smoothstep(0.20, -0.50, p.x) - 0.150 * smoothstep(-0.42, -1.00, p.x);
+        black = max(black, inside(side - shelf) * step(p.x, 1.06) * step(0.62, p.y));
         // The flank under the doors: from the front wheel up to the rear one.
         float hem = 0.352 + 0.066 * smoothstep(0.95, 0.0, p.x) + 0.062 * smoothstep(0.05, -1.0, p.x);
         float low = inside(p.y - hem) * step(-1.02, p.x) * step(p.x, 1.02) * step(0.5, side);
         black = max(black, low);
-        black = max(black, step(p.x, -2.0) * inside(p.y - 0.735));
+        // The tail is carbon from lamp to lamp, and under the wings behind the wheels.
+        float aft = step(p.x, -1.70), panel = step(p.x, -1.86) * inside(max(p.y - 0.757, side - mix(0.862, 0.812, smoothstep(0.60, 0.75, p.y))));
+        black = max(black, max(panel, aft * inside(p.y - 0.597)));
         black = max(black, inside(p.y - 0.125));
-        vec2 fibre = low > 0.5 || p.x < -2.0 ? p.xy : p.xz + p.yy * vec2(0.7, 0.2);
+        vec2 fibre = panel > 0.5 ? p.zy : low > 0.5 ? p.xy : p.xz + p.yy * vec2(0.7, 0.2);
         base = mix(base, carbon * (0.75 + 0.5 * weave(fibre)), black);
         base = mix(base, carbon * 1.6, vent);
         gloss = mix(1.0, mix(0.50, 0.13, light), black * (1.0 - low));
@@ -182,13 +184,25 @@ void POST_PROCESS()
         // The grille.
         float mouth = black * step(2.0, p.x) * inside(p.y - min(brow, 0.262)) * step(0.052, side) * step(0.120, p.y);
         vec2 mesh = abs(fract(vec2(p.z + p.y, p.z - p.y) * 40.0) - 0.5);
-        float hole = max(mouth, step(p.x, -2.05) * inside(abs(p.y - 0.60) - 0.09) * step(0.20, side) * step(side, 0.72));
+        float slot = clamp((side - 0.13) / 0.47, 0.0, 1.0);
+        float back = panel * inside(max(max(p.y - mix(0.690, 0.672, slot), mix(0.480, 0.528, slot) - p.y), side - 0.600));
+        float hole = max(mouth, back);
         base = mix(base, carbon * 0.8 * smoothstep(0.34, 0.46, max(mesh.x, mesh.y)), hole);
         gloss *= 1.0 - 0.9 * hole;
         // The inlet in the shelf by the engine.
-        vec2 g = vec2(max(abs(p.x + 0.70) - 0.150, 0.0), side - shelf + 0.075);
-        float inlet = inside(length(g) - 0.034) * step(0.7, p.y);
+        vec2 g = vec2(max(abs(p.x + 0.66) - 0.085, 0.0), max(abs(side - shelf + 0.105) - 0.035, 0.0));
+        float inlet = inside(length(g) - 0.018) * step(0.7, p.y);
         base *= 1.0 - inlet; gloss *= 1.0 - inlet;
+        // Behind the mesh, the blue dampers; under them its name again.
+        vec2 rod = vec2(side, p.y) - vec2(0.151, 0.646), way = vec2(0.188, -0.130);
+        float along = clamp(dot(rod, way) / dot(way, way), 0.0, 1.0);
+        base = mix(base, vec3(0.010, 0.085, 0.36), back * inside(length(rod - way * along) - 0.012) * (0.45 + 0.55 * smoothstep(0.42, 0.30, max(mesh.x, mesh.y))));
+        vec2 sign_ = vec2((p.z - 0.385) / 0.20, (p.y - 0.437) / 0.056);
+        if (panel > 0.5 && all(greaterThan(sign_, vec2(0.0))) && all(lessThan(sign_, vec2(1.0)))) base = mix(base, vec3(0.80), texture(marks, vec2(sign_.x, 1.0 - sign_.y)).a);
+        base *= 1.0 - 0.8 * panel * inside(max(side - 0.262, abs(p.y - 0.413) - 0.028));
+        // Louvres in the collar by the mirrors.
+        float slat = inside(max(abs(p.x - 1.05) - 0.075, abs(side - 0.80) - 0.060)) * step(0.7, p.y) * step(0.5, fract(p.x * 42.0));
+        base *= 1.0 - 0.9 * slat; gloss *= 1.0 - slat;
         // Seams: the door, the post ahead of the rear wheel, the lid.
         float seam = 0.0;
         seam = max(seam, line(p.x + 0.025, 0.0028) * step(hem, p.y) * step(shelf, side));
@@ -202,14 +216,14 @@ void POST_PROCESS()
         // Its name, small, behind the door.
         vec2 name = vec2((p.z > 0.0 ? p.x + 1.03 : -0.85 - p.x) / 0.18, (p.y - 0.500) / 0.045);
         if (all(greaterThan(name, vec2(0.0))) && all(lessThan(name, vec2(1.0))) && side > 0.8)
-            base = mix(base, vec3(0.03), texture(marks, vec2(0.5 + 0.5 * name.x, 1.0 - 0.5 * name.y)).a * 0.85);
+            base = mix(base, vec3(0.03), texture(marks, vec2(name.x, 1.0 - name.y)).a * 0.85);
         // The lips of the arches.
         float lip = min(length(p.xy - vec2(1.365, 0.335)) - 0.372, length(p.xy - vec2(-1.365, 0.355)) - 0.398);
         if (side > 0.80) base *= mix(0.30, 1.0, smoothstep(0.003, 0.010, lip));
         thin = 0.50 + 0.50 * smoothstep(0.10, 0.42, p.y);
         // Its inner side, seen through the cockpit.
         if (dot(turned, look) > 0.0) { base = vec3(0.012); gloss = 0.0; glow = vec3(0.0); }
-    } else if (k == 1) { base = carbon * (0.65 + 0.7 * weave(p.xz + p.yy * vec2(0.7, 0.2))); gloss = mix(0.14, 0.24, light) * smoothstep(0.02, 0.34, p.y); thin = 0.40 + 0.60 * smoothstep(0.10, 0.50, p.y); }
+    } else if (k == 1) { base = carbon * (0.65 + 0.7 * weave(p.xz + p.yy * vec2(0.7, 0.2))); gloss = mix(0.16, 0.30, light) * smoothstep(0.02, 0.34, p.y); thin = 0.40 + 0.60 * smoothstep(0.10, 0.50, p.y); }
     else if (k == 2) {
         base = vec3(0.026); rough = 0.5; gloss = 0.10;
         float r = spot.x / (rim + 0.052);
@@ -224,8 +238,8 @@ void POST_PROCESS()
         base = mix(base, red * 0.55, max(ring, step(r, 0.205) * step(0.125, r)));
         glow += red * ring * (0.04 + 0.7 * kick) * (1.0 - light);
     }
-    else if (k == 4) { base = vec3(0.014); gloss = 0.05; rough = 0.6; }
-    else if (k == 12) { base = vec3(0.018); gloss = 0.10; rough = 0.5; }
+    else if (k == 4) { base = vec3(0.007); gloss = 0.02; rough = 0.6; }
+    else if (k == 12) { base = vec3(0.43, 0.016, 0.020); gloss = 0.10; rough = 0.5; }
     else if (k == 5) { base = vec3(0.035); gloss = 0.7; rough = 0.06; }
     else if (k == 11) { base = vec3(0.30); gloss = 4.5; rough = 0.04; }
     else if (k == 13) { base = vec3(0.17, 0.055, 0.035); gloss = 0.8; glow += vec3(1.0, 0.42, 0.16) * (mix(0.22, 0.02, light) + rev * 0.6); }
@@ -246,7 +260,7 @@ void POST_PROCESS()
     }
     else if (k == 7) { base = red * 0.3; gloss = 0.8; glow += red * (mix(0.9, 0.30, light) + kick * 1.3 + rev); }
     else if (k == 8) { base = red * 0.45; gloss = 0.3; }
-    else if (k == 9) { base = vec3(0.42, 0.39, 0.36); gloss = 0.9; rough = 0.05; glow += vec3(1.0, 0.45, 0.15) * rev * 1.3 * smoothstep(0.05, 0.03, spot.x); }
+    else if (k == 9) { base = vec3(0.022); gloss = 0.22; rough = 0.25; glow += vec3(1.0, 0.45, 0.15) * rev * 1.3 * smoothstep(0.05, 0.03, spot.x); }
     else if (k == 10) { base = vec3(0.045) * (0.8 + 0.3 * sin(spot.x * 700.0)); gloss = 0.25; rough = 0.25; }
 
     // Neutral light, or the theme would dye the paint.

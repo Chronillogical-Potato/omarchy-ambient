@@ -46,15 +46,13 @@ void MAIN()
     float hot = pow(max(dot(r, sun), 0.0), 700.0) * 3.0;
     c = mix(c, vec3(dot(c, vec3(0.30, 0.59, 0.11))), 0.45);
     mirror *= mix(0.9, 0.55, light);
-    vec3 col = c * mirror * mix(1.5, 0.8, light) + sunshine() * hot + mix(vec3(0.012, 0.030, 0.036), vec3(0.006, 0.020, 0.027), light);
-    // The black strip along the top, with the maker's name in it, and the sticker.
-    float strip = smoothstep(0.835, 0.845, spot.x);
-    vec2 b = vec2((spot.y - 0.5) / 0.52 + 0.5, (spot.x - 0.855) / 0.120);
-    float word = all(greaterThan(b, vec2(0.0))) && all(lessThan(b, vec2(1.0))) ? texture(marks, vec2(1.0 - b.x, 0.5 * (1.0 - b.y))).a : 0.0;
-    col = mix(col, vec3(0.012) + c * mirror * 0.9, strip);
-    col = mix(col, vec3(0.80) * (sunshine() * 0.4 + shade(n)), word * strip);
-    vec2 t = vec2(spot.y - 0.905, spot.x - 0.800);
-    float tab = step(abs(t.x), 0.022) * step(abs(t.y), 0.018);
-    col = mix(col, vec3(0.80, 0.85, 0.12) * (sunshine() * 0.4 + shade(n)), tab);
-    FRAGCOLOR = vec4(col, clamp(mirror * 0.8 + mix(0.40, 0.90, light) + hot + strip + tab, 0.0, 1.0));
+    vec3 col = c * mirror * mix(1.5, 0.22, light) + sunshine() * hot + mix(vec3(0.010, 0.026, 0.031), vec3(0.002, 0.008, 0.010), light);
+    // The black seal around it, round in the corners.
+    vec2 away = vec2((0.5 - abs(spot.y - 0.5)) * mix(1.30, 0.91, spot.x), spot.x * 1.05);
+    vec2 turn = max(vec2(0.110) - away, vec2(0.0));
+    float seal = smoothstep(-0.003, 0.003, max(length(turn) - 0.092, max(0.018 - away.x, 0.018 - away.y)));
+    col = mix(col, vec3(0.010), seal);
+    // A darker tint along the top.
+    col *= mix(1.0, 0.45, smoothstep(0.80, 0.95, spot.x));
+    FRAGCOLOR = vec4(col, clamp(mirror * 0.8 + mix(0.46, 0.66, light) + hot + seal, 0.0, 1.0));
 }
