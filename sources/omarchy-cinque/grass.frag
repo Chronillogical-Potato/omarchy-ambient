@@ -46,5 +46,6 @@ void POST_PROCESS()
 {
     vec3 green = mix(mix(hueE.rgb, vec3(0.25, 0.45, 0.12), 0.5), hueD.rgb, 0.10 + 0.2 * spot.x) * (0.22 + 0.45 * spot.y);
     vec3 col = lit(green, world, vec3(0.0, 1.0, 0.0), SHARED.reach) * 1.25;
+    col = mix(vec3(dot(col, vec3(0.30, 0.59, 0.11))), col, hued);
     COLOR_SUM = vec4(col, 1.0);
 }

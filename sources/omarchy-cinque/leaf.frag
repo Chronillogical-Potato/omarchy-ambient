@@ -66,5 +66,6 @@ void POST_PROCESS()
     float id = fract(trait.x);
     vec3 green = mix(mix(hueE.rgb, vec3(0.16, 0.40, 0.12), 0.62) * 0.55, hueD.rgb * 0.7, 0.05 + 0.14 * id);
     vec3 col = green * (sunshine() * (0.35 + 0.65 * abs(dot(normalize(turned), sun))) * SHARED.reach + shade(turned) * (0.65 + 0.35 * trait.y) + lanterns(world, turned)) * (0.6 + 0.6 * id);
+    col = mix(vec3(dot(col, vec3(0.30, 0.59, 0.11))), col, hued);
     COLOR_SUM = vec4(col, 1.0);
 }

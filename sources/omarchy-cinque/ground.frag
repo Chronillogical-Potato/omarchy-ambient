@@ -162,5 +162,6 @@ void POST_PROCESS()
         }
     }
     col = mix(col, shore(), shoreMix);
+    col = mix(vec3(dot(col, vec3(0.30, 0.59, 0.11))), col, hued);
     COLOR_SUM = vec4(col, 1.0);
 }

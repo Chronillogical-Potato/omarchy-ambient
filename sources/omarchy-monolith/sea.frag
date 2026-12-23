@@ -20,8 +20,10 @@ void MAIN()
     vec3 r = reflect(-toEye, n);
     float fres = 0.22 + 0.78 * pow(1.0 - max(dot(n, toEye), 0.0), 3.0);
 
-    vec3 body = mix(sky.rgb * 0.55 + hueA.rgb * 0.012, mix(sky.rgb, ink.rgb, 0.08), light);
-    vec3 col = body + skyAt(r) * fres * (top ? 1.0 : 0.18);
+    vec3 body = mix(sky.rgb * 0.55 + hueA.rgb * 0.012, mix(sky.rgb, ink.rgb, 0.14), light);
+    vec3 darkSea = body + skyAt(r) * fres * (top ? 1.0 : 0.18);
+    vec3 lightSea = mix(body * 0.92, skyAt(r) * 0.95, fres * (top ? 0.55 : 0.12));
+    vec3 col = mix(darkSea, lightSea, light);
 
     // The mark's own reflection: this ray against its plane.
     vec3 ro = (markInverse * vec4(world, 1.0)).xyz;

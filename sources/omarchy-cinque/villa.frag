@@ -144,5 +144,6 @@ void POST_PROCESS()
     near *= 0.60 + 0.40 * smoothstep(0.0, 0.5, world.y);
     vec3 col = lit(base, world, n, SHARED.reach) * near + glow;
     if (k == 6) col += pow(max(dot(reflect(-look, n), sun), 0.0), 40.0) * sunshine() * 0.4 * SHARED.reach;
+    col = mix(vec3(dot(col, vec3(0.30, 0.59, 0.11))), col, hued);
     COLOR_SUM = vec4(col, 1.0);
 }

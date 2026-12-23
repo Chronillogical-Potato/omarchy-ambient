@@ -37,5 +37,6 @@ void MAIN()
     float rings = noise(vec2(own.x * 1.3 + own.z * 1.7, spot.y * 2.6)), knots = noise(own.xy * 3.0 + own.z);
     vec3 base = mix(mix(hueF.rgb, sky.rgb, 0.5) * 0.30, ink.rgb * 0.34, 0.45) * (0.55 + 0.6 * rings) * (0.8 + 0.4 * knots);
     vec3 col = base * (sunshine() * max(dot(n, sun), 0.0) + shade(n) + lanterns(world, n)) * (0.6 + 0.4 * smoothstep(0.0, 0.5, world.y));
+    col = mix(vec3(dot(col, vec3(0.30, 0.59, 0.11))), col, hued);
     FRAGCOLOR = vec4(col, 1.0);
 }

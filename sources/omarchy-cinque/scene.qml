@@ -238,6 +238,9 @@ Item {
     }
 
     ThemeColors { id: themed }
+    // 0 on a theme of greys alone: there the house and the garden lose the clay
+    // and the green of their own, and only the car keeps its paint.
+    readonly property real hued: Math.min(1, 5 * Math.max(themed.accent.hsvSaturation, themed.red.hsvSaturation, themed.yellow.hsvSaturation, themed.green.hsvSaturation))
     Rectangle { anchors.fill: parent; color: themed.background }
 
     Pilot {
@@ -298,6 +301,7 @@ Item {
         property color hueC: themed.cyan
         property color hueD: themed.yellow
         property color hueE: themed.green
+        property real hued: scene.hued
         property color hueF: themed.red
         vertexShader: "solid.vert"
     }

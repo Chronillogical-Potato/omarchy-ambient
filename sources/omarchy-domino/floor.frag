@@ -36,7 +36,7 @@ void MAIN()
     vec3 v = world - CAMERA_POSITION;
     float far = length(v);
     vec3 d = v / far, r = vec3(d.x, -d.y, d.z);
-    vec3 own = mix(mix(sky.rgb * 0.55, hueA.rgb, 0.05), mix(sky.rgb, ink.rgb, 0.05), light);
+    vec3 own = mix(mix(sky.rgb * 0.55, hueA.rgb, 0.05), mix(sky.rgb, ink.rgb, 0.11), light);
     float pool = exp(-dot(world.xz, world.xz) * 0.000028);
     vec3 col = own * mix(0.65 + 1.3 * pool, 0.80 + 0.10 * pool, light);
     // Rings run out over the lacquer with the bass.
@@ -47,5 +47,8 @@ void MAIN()
     float haze = 1.0 - exp(-far * far * 0.0000022);
     // Polished: what stands on it shows through, more so at a low angle.
     float cover = mix(mix(0.80, 0.90, light), 0.52, edge);
-    FRAGCOLOR = vec4(mix(col, room(d), max(haze, smoothstep(280.0, 700.0, length(world.xz)))), max(cover, haze));
+    float gone = max(haze, smoothstep(280.0, 700.0, length(world.xz)));
+    cover = max(cover, gone);
+    // The picture under it is added to this: on paper it must make room, or all comes out white.
+    FRAGCOLOR = vec4(mix(col, room(d), gone) * mix(1.0, cover, light), cover);
 }
