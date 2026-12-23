@@ -442,12 +442,18 @@ Every QML scene receives a root `ambient` object:
 | `ambient.resumed(pauseSeconds)` | Signal emitted on `SIGCONT` after occlusion pause |
 | `ambient.tick(dt)`, `ambient.time` | Signal emitted once per frame at the frame rate in force (up to 60 with `fps=auto`), with `dt` already clamped, and the seconds of scene time so far. Animate from it rather than from a `NumberAnimation`: it is what makes `fps`, the battery limit and recordings work |
 | `ambient.drawn(dt)` | Signal emitted once per frame that reached the screen, with the seconds since the one before. `tick` can stay on time while the GPU is late, so judge speed by this one |
-| `ambient.pointer` | `x`, `y` (-1..1 on this output, y up), `inside`, `idleSeconds`; signals `pressed(x, y, button)` and `wheel(steps)`. On Hyprland it also follows the pointer over windows; presses only arrive from the bare desktop |
+| `ambient.pointer` | `x`, `y` (-1..1 on this output, y up), `inside`, `idleSeconds`; signals `pressed(x, y, button)` and `wheel(steps)`. On Hyprland it also follows the pointer over windows; presses only arrive from the bare desktop, and `buttons` holds those still down |
+| `ambient.keys` | The keys of a game, while the desktop itself has the focus: `focused`, `held` and the signal `pressed(key)`: `w a s d up left down right space escape`, by their place on the keyboard. See below |
 | `ambient.gamepad` | The first game controller, hot-plugged: `connected`, `name`, `leftX`, `leftY`, `rightX`, `rightY` (-1..1, y up, dead zone applied), `leftTrigger`, `rightTrigger` (0..1), `held` (button names) and the signal `pressed(button)`: `a b x y l1 r1 l2 r2 l3 r3 select start up down left right`. Keyboards and mice are never opened |
 | `ambient.load.cpu` | How busy the CPU was over the last second, 0..1 |
-| `ambient.audio` | The music that is playing, all 0..1, smoothed and relative to how loud it has been lately: `level`, `bass`, `mid`, `treble`, `kick` (jumps on a beat and dies away), `energy` (the mood of the last seconds), `band(i)` for 16 bands from low to high, `spectrum` (the same as a `matrix4x4`: `spectrum[i / 4][i % 4]` in a shader), `playing`, and the signal `beat(strength)`. In silence everything is 0. It needs `pactl` and `parec` (`libpulse`) |
+| `ambient.audio` | The music that is playing, all 0..1, smoothed and relative to how loud it has been lately: `level`, `bass`, `mid`, `treble`, `kick` (comes up within a tenth of a second on a beat and dies away), `energy` (the mood of the last seconds), `band(i)` for 16 bands from low to high, `spectrum` (the same as a `matrix4x4`: `spectrum[i / 4][i % 4]` in a shader), `playing`, and the signal `beat(strength)`. In silence everything is 0. It needs `pactl` and `parec` (`libpulse`) |
 
-Pointer, controller, load and audio each start on first use, so a scene that does
+`ambient.keys` never takes the keyboard from a window. On Hyprland the surface
+accepts it only while no window is focused, and lets go as soon as one opens or
+gets the focus; other keys, and any chord with Ctrl, Alt or Super, are ignored.
+As a screensaver, in previews and on other compositors it stays silent.
+
+Pointer, keys, controller, load and audio each start on first use, so a scene that does
 not read them pays nothing.
 
 `ambient.audio` listens to the monitor of the default output, never to a
@@ -529,8 +535,11 @@ move, for every material that reads it.
 [`omarchy-atlantis`](../sources/omarchy-atlantis),
 [`omarchy-ukiyo`](../sources/omarchy-ukiyo),
 [`omarchy-sakura`](../sources/omarchy-sakura),
-[`omarchy-aquarium`](../sources/omarchy-aquarium) and
-[`omarchy-cinque`](../sources/omarchy-cinque) are built on it.
+[`omarchy-aquarium`](../sources/omarchy-aquarium),
+[`omarchy-cinque`](../sources/omarchy-cinque) and
+[`omarchy-zonda-hh`](../sources/omarchy-zonda-hh) are built on it.
+The shaders of `omarchy-zonda-hh` are generated: edit those in its `src` folder
+and run `python3 src/generate.py`. `make install` leaves `src` out.
 
 ### Posters and clips
 

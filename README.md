@@ -62,9 +62,9 @@ Real 3D, drawn on the GPU by `omarchy-ambient-qml` and built around the Omarchy 
 | ![Atlantis](sources/omarchy-atlantis/poster.jpg) | ![Aquarium 3D](sources/omarchy-aquarium/poster.jpg) | ![Downtown](sources/omarchy-downtown/poster.jpg) |
 | **Atlantis**: the mark alight in a drowned temple; the pointer carries a lantern the shoals come to or flee | **Aquarium 3D**: a planted tank where every fish swims on its own; hold still, move fast or feed them | **Downtown**: a city at night whose tallest blocks spell the mark; cause a blackout |
 | ![Super](sources/omarchy-keys/poster.jpg) | ![Quicksilver](sources/omarchy-quicksilver/poster.jpg) | ![Domino](sources/omarchy-domino/poster.jpg) |
-| **Super**: a keyboard that types the name; press any key | **Quicksilver**: the mark in liquid metal; melt it and it pulls itself together | **Domino**: big dominoes that topple one onto the next until they lie as the mark |
-| ![Cinque](sources/omarchy-cinque/poster.jpg) | | |
-| **Cinque**: a white roadster before a tiled house among cherry trees in bloom; brush the blossoms to send their petals down, click to rev it | | |
+| **Super**: a keyboard that types the name; click a key | **Quicksilver**: the mark in liquid metal; melt it and it pulls itself together | **Domino**: big dominoes that topple one onto the next until they lie as the mark |
+| ![Cinque](sources/omarchy-cinque/poster.jpg) | ![Zonda HH](sources/omarchy-zonda-hh/poster.jpg) | |
+| **Cinque**: a white roadster before a tiled house among cherry trees in bloom; brush the blossoms to send their petals down, click to rev it | **Zonda HH**: a blue racing car flat out on a neon circuit, through giant marks that turn to the music; pick its lane, click for nitro. On an empty workspace, hold WASD or the arrows and it becomes a game, with marks to collect and your longest drive to beat | |
 
 | | Pointer | Controller |
 |---|---|---|

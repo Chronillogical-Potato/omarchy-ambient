@@ -86,6 +86,8 @@ for dir in "$root"/sources/*/; do
     "$root/build/omarchy-ambient-svg" --check "$dir/scene.svg"
   fi
   cp -r "$dir" "$b/sources/"
+  # What a scene's shaders are generated from stays in the repository.
+  rm -rf "$b/sources/$(basename "$dir")/src"
 done
 cp -r "$here/posters" "$b/"
 mkdir -p "$b/hypr"
