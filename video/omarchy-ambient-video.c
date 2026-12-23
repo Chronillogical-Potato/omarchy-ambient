@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "../layer/fps_label.h"
 #include "drm_dpms.h"
 #include "source_res.h"
 // A still is decoded once around a crossfade: no decoder thread pool, and no
@@ -95,6 +96,7 @@ typedef struct VideoOutput {
     int32_t int_scale;
     int32_t refresh_mhz;
 
+    OmFpsLabel fps;
     struct wl_surface* surface;
     struct zwlr_layer_surface_v1* layer_surface;
     struct wp_fractional_scale_v1* frac_scale;
@@ -208,6 +210,8 @@ typedef struct App {
     struct wl_display* display;
     struct wl_registry* registry;
     struct wl_compositor* compositor;
+    struct wl_subcompositor* subcomp;
+    struct wl_shm* shm;
     struct zwlr_layer_shell_v1* layer_shell;
     struct wp_fractional_scale_manager_v1* frac_mgr;
     struct wp_viewporter* viewporter;
@@ -1374,6 +1378,7 @@ static void output_destroy(App* app, VideoOutput* out) {
         link = &(*link)->next;
     }
 
+    om_fps_label_drop(&out->fps);
     if (out->frame_cb) wl_callback_destroy(out->frame_cb);
     if (out->egl_surf != EGL_NO_SURFACE && app->egl_dpy != EGL_NO_DISPLAY) {
         if (app->current_surf == out->egl_surf) {
@@ -1547,6 +1552,10 @@ static void registry_global(void* data, struct wl_registry* reg, uint32_t id,
     App* app = (App*)data;
     if (strcmp(iface, wl_compositor_interface.name) == 0) {
         app->compositor = wl_registry_bind(reg, id, &wl_compositor_interface, ver < 4 ? ver : 4);
+    } else if (strcmp(iface, wl_subcompositor_interface.name) == 0) {
+        app->subcomp = wl_registry_bind(reg, id, &wl_subcompositor_interface, 1);
+    } else if (strcmp(iface, wl_shm_interface.name) == 0) {
+        app->shm = wl_registry_bind(reg, id, &wl_shm_interface, 1);
     } else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         app->layer_shell = wl_registry_bind(reg, id, &zwlr_layer_shell_v1_interface, ver < 4 ? ver : 4);
     } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0) {
@@ -2981,6 +2990,8 @@ static void render_pending_outputs(App* app, double now) {
         }
 
         output_set_opaque_region(out, is_opaque);
+        if (!app->is_preview)
+            om_fps_label_frame(&out->fps, app->compositor, app->subcomp, app->shm, out->surface, out->logical_h, now);
 
         EGLint dmg[MAX_DAMAGE_RECTS * 4];
         int n_dmg = build_output_damage_rects(app, out, dmg);

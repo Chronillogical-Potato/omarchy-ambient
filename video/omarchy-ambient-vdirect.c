@@ -80,6 +80,7 @@
 #include "viewporter-client.h"
 #include "wlr-layer-shell-unstable-v1-client.h"
 
+#include "../layer/fps_label.h"
 #include "drm_dpms.h"
 // Stills are decoded only around a crossfade: one thread, no pool, no
 // malloc arenas left behind.
@@ -145,6 +146,7 @@ typedef struct Output {
     int mode_w, mode_h;
     bool named, wl_done;
 
+    OmFpsLabel fps;
     struct wl_surface* surface;
     struct zwlr_layer_surface_v1* layer;
     struct wp_viewport* viewport;
@@ -1582,6 +1584,8 @@ static bool want_frame_cb(const App* app) {
 // The frame callback of the next commit (wl_surface_commit, or Path C's
 // eglSwapBuffers).
 static void request_frame_cb(Output* o) {
+    if (!o->app->preview)
+        om_fps_label_frame(&o->fps, o->app->comp, o->app->subcomp, o->app->shm, o->surface, o->lh, now_mono());
     if (o->frame_cb) wl_callback_destroy(o->frame_cb);
     o->frame_cb = NULL;
     if (want_frame_cb(o->app)) {
@@ -1776,6 +1780,8 @@ static void output_create_surfaces(App* app, Output* o) {
 static void output_destroy_surfaces(Output* o) {
     struct wl_buffer* prev_shown = o->shown;
     sub_destroy(o);
+    om_fps_label_drop(&o->fps);
+    o->fps.on = false;
     if (o->egl.win && o->app) om_vd_egl_win_destroy(&o->app->egl, &o->egl);
     if (o->frame_cb) wl_callback_destroy(o->frame_cb);
     o->frame_cb = NULL;

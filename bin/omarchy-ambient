@@ -4983,7 +4983,7 @@ case $1 in
   layer)
     shift
     [[ -r $layer_lib ]] || { echo "The layer library is not built; run make in $root" >&2; exit 1; }
-    LD_PRELOAD="$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}" exec "$@"
+    OMARCHY_AMBIENT_FPS_LABEL=1 LD_PRELOAD="$layer_lib${LD_PRELOAD:+:$LD_PRELOAD}" exec "$@"
     ;;
   # Draws the HTML scene of OMARCHY_AMBIENT_SOURCE_DIR, as run does for other
   # sources. With --poster it saves a frame instead, for the selector.

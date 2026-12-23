@@ -238,4 +238,13 @@ FAKE_GL_CHECK=1 run_background crystal-drift
 assert_eq "a renderer that cannot run here leaves the scene to WebKit" "$(cat "$web_calls")" "$(web_line "" crystal-drift)"
 exec 9>&-
 
+# The selector's F: whatever draws a background shows its frame rate.
+for renderer in gl svg jsgl web wpe qml video vdirect layer.so; do
+  built=$ROOT/build/omarchy-ambient-$renderer
+  [[ -e $built ]] || continue
+  assert "$renderer looks for the selector's show-fps" grep -aq show-fps "$built"
+done
+assert_eq "a program under omarchy-ambient layer gets the label" \
+  "$(OMARCHY_AMBIENT_FPS_LABEL='' "$AMBIENT" layer env 2>/dev/null | grep FPS_LABEL)" "OMARCHY_AMBIENT_FPS_LABEL=1"
+
 finish_tests

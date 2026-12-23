@@ -14,6 +14,9 @@
 //   OMARCHY_AMBIENT_RECT       x,y,width,height in logical pixels: a box at that
 //                              place on the output instead of all of it, as the
 //                              selector's live preview of an HTML scene is
+//   OMARCHY_AMBIENT_FPS_LABEL  1: the frame rate is shown over the program while the
+//                              selector's F is on (omarchy-ambient layer sets it;
+//                              the web host, which shows its own, does not)
 //
 // SDL 3 also exports every toplevel it creates through xdg-foreign, which a
 // layer surface cannot be, and the compositor then drops the connection. The
@@ -31,12 +34,15 @@
 // on an output it never saw. So the program's own output binds are recorded,
 // and a private bind is only used to learn which global carries the name.
 
+#define _GNU_SOURCE
+#include "fps_label.h"
 #include "layer-surface.h"
 #include "libwayland-shim.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <wayland-client.h>
 
 #define MAX_OUTPUTS 32
@@ -227,6 +233,75 @@ static struct geom_size_t rect_size(struct layer_surface_t* surface) {
     return (struct geom_size_t){rect.width, rect.height};
 }
 
+// The frame rate over a program that shows none: its frames are the commits of
+// its window. The objects are this library's own, on a queue of their own.
+static struct {
+    OmFpsLabel label;
+    struct layer_surface_t* layer;
+    struct wl_surface* parent;
+    struct wl_display* display;
+    struct wl_event_queue* queue;
+    struct wl_compositor* compositor;
+    struct wl_subcompositor* subcompositor;
+    struct wl_shm* shm;
+} fps;
+
+static void fps_global(void* data, struct wl_registry* registry, uint32_t id, const char* interface, uint32_t version) {
+    (void)data;
+    if (strcmp(interface, wl_compositor_interface.name) == 0 && version >= 3) {
+        fps.compositor = wl_registry_bind(registry, id, &wl_compositor_interface, 3);
+    } else if (strcmp(interface, wl_subcompositor_interface.name) == 0) {
+        fps.subcompositor = wl_registry_bind(registry, id, &wl_subcompositor_interface, 1);
+    } else if (strcmp(interface, wl_shm_interface.name) == 0) {
+        fps.shm = wl_registry_bind(registry, id, &wl_shm_interface, 1);
+    }
+}
+
+static const struct wl_registry_listener fps_listener = {.global = fps_global, .global_remove = registry_global_remove};
+
+static void fps_watch(struct wl_surface* parent, struct layer_surface_t* layer) {
+    fps.display = libwayland_shim_proxy_get_display((struct wl_proxy*)parent);
+    fps.queue = wl_display_create_queue(fps.display);
+    struct wl_display* wrapper = wl_proxy_create_wrapper(fps.display);
+    wl_proxy_set_queue((struct wl_proxy*)wrapper, fps.queue);
+    struct wl_registry* registry = wl_display_get_registry(wrapper);
+    wl_registry_add_listener(registry, &fps_listener, NULL);
+    wl_display_roundtrip_queue(fps.display, fps.queue);
+    wl_registry_destroy(registry);
+    wl_proxy_wrapper_destroy(wrapper);
+    fps.layer = layer;
+    fps.parent = parent;
+}
+
+// By its id: Mesa draws through a wrapper of the window's proxy.
+static bool fps_is_parent(struct wl_proxy* proxy) {
+    return fps.parent && wl_proxy_get_id(proxy) == wl_proxy_get_id((struct wl_proxy*)fps.parent);
+}
+
+static bool count_commit(void* data, struct wl_proxy* proxy, uint32_t opcode, const struct wl_interface* created_interface,
+                         uint32_t created_version, uint32_t flags, union wl_argument* args, struct wl_proxy** ret_proxy) {
+    (void)data, (void)opcode, (void)created_interface, (void)created_version, (void)flags, (void)args, (void)ret_proxy;
+    if (fps_is_parent(proxy)) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        wl_display_dispatch_queue_pending(fps.display, fps.queue);
+        om_fps_label_frame(&fps.label, fps.compositor, fps.subcompositor, fps.shm, fps.parent,
+                           fps.layer->last_layer_configured_size.height, (double)now.tv_sec + (double)now.tv_nsec / 1e9);
+    }
+    return false;
+}
+
+// The label goes before the window it is on.
+static bool forget_surface(void* data, struct wl_proxy* proxy, uint32_t opcode, const struct wl_interface* created_interface,
+                           uint32_t created_version, uint32_t flags, union wl_argument* args, struct wl_proxy** ret_proxy) {
+    (void)data, (void)opcode, (void)created_interface, (void)created_version, (void)flags, (void)args, (void)ret_proxy;
+    if (fps_is_parent(proxy)) {
+        fps.parent = NULL;
+        om_fps_label_drop(&fps.label);
+    }
+    return false;
+}
+
 static struct layer_surface_t* make_background(struct wl_surface* wl_surface) {
     // Only the program's first window becomes the background; any later one
     // (a dialog, a second window) stays an ordinary window.
@@ -253,6 +328,9 @@ static struct layer_surface_t* make_background(struct wl_surface* wl_surface) {
     const char* output = getenv("OMARCHY_AMBIENT_OUTPUT");
     if (output && *output) {
         layer_surface_set_output(self, find_output(libwayland_shim_proxy_get_display((struct wl_proxy*)wl_surface), output));
+    }
+    if (!rect.width && strcmp(env_or("OMARCHY_AMBIENT_FPS_LABEL", "0"), "1") == 0) {
+        fps_watch(wl_surface, self);
     }
     return self;
 }
@@ -284,5 +362,9 @@ __attribute__((constructor)) static void setup(void) {
                                          ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR, stub_object, NULL);
     libwayland_shim_install_request_hook(&zwp_text_input_manager_v3_interface, ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT,
                                          stub_object, NULL);
+    if (strcmp(env_or("OMARCHY_AMBIENT_FPS_LABEL", "0"), "1") == 0) {
+        libwayland_shim_install_request_hook(&wl_surface_interface, WL_SURFACE_COMMIT, count_commit, NULL);
+        libwayland_shim_install_request_hook(&wl_surface_interface, WL_SURFACE_DESTROY, forget_surface, NULL);
+    }
     libwayland_shim_install_request_hook(&wl_registry_interface, WL_REGISTRY_BIND, record_output_bind, NULL);
 }

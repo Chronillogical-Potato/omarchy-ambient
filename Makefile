@@ -37,7 +37,7 @@ GL_SOURCES := gl/omarchy-ambient-gl.c $(call protocol_glue,$(GL_XML))
 GL_DEPS := egl glesv2 wayland-client wayland-egl
 VIDEO_XML := $(SVG_XML)
 VIDEO_SOURCES := video/omarchy-ambient-video.c $(call protocol_glue,$(VIDEO_XML))
-VIDEO_HEADERS := video/drm_dpms.h video/source_res.h video/still_decode.h video/transcode.h
+VIDEO_HEADERS := layer/fps_label.h svg/fps_text.h video/drm_dpms.h video/source_res.h video/still_decode.h video/transcode.h
 VIDEO_DEPS := mpv libavformat libavcodec libswscale libavutil epoxy egl wayland-client wayland-egl
 HAVE_VIDEO := $(shell pkg-config --exists $(VIDEO_DEPS) 2>/dev/null && echo yes)
 # omarchy-ambient-vdirect links wayland-client, libva and libav* only: no
@@ -51,7 +51,7 @@ HAVE_VIDEO := $(shell pkg-config --exists $(VIDEO_DEPS) 2>/dev/null && echo yes)
 # linked statically from there instead of the system's shared libraries.
 VDIRECT_XML := $(SVG_XML) $(VDIRECT_EXTRA_XML)
 VDIRECT_SOURCES := video/omarchy-ambient-vdirect.c $(call protocol_glue,$(VDIRECT_XML))
-VDIRECT_HEADERS := video/drm_dpms.h video/still_decode.h video/tile_damage.h video/transcode.h video/vdirect_util.h \
+VDIRECT_HEADERS := layer/fps_label.h svg/fps_text.h video/drm_dpms.h video/still_decode.h video/tile_damage.h video/transcode.h video/vdirect_util.h \
 	video/vdirect_egl.h video/vdirect_shm.h video/vdirect_audio.h
 VDIRECT_SYS_DEPS := libva libva-drm wayland-client
 VDIRECT_AV_DEPS := libavformat libavcodec libswscale libswresample libavutil
@@ -161,16 +161,16 @@ $(BUILD)/%-client.h: | $(BUILD)
 $(BUILD)/%.c: | $(BUILD)
 	wayland-scanner private-code $(filter %/$*.xml,$(XML)) $@
 
-$(LAYER): $(SOURCES) $(call protocol_headers,$(LAYER_XML))
+$(LAYER): $(SOURCES) layer/fps_label.h svg/fps_text.h $(call protocol_headers,$(LAYER_XML))
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ $(SOURCES) $(LDLIBS)
 
 $(DISMISS): $(DISMISS_SOURCES) $(call protocol_headers,$(DISMISS_XML))
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(DISMISS_SOURCES) $(LDLIBS)
 
-$(SVG): $(SVG_SOURCES) svg/theme.h svg/layers.h svg/layer_cache.h svg/still_probe.h svg/still_webp.h svg/fps_hud.h video/drm_dpms.h $(call protocol_headers,$(SVG_XML))
+$(SVG): $(SVG_SOURCES) svg/theme.h svg/layers.h svg/layer_cache.h svg/still_probe.h svg/still_webp.h svg/fps_hud.h svg/fps_text.h video/drm_dpms.h $(call protocol_headers,$(SVG_XML))
 	$(CC) $(CFLAGS) -Wextra -Ivideo $(shell pkg-config --cflags $(SVG_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(SVG_SOURCES) $(shell pkg-config --libs $(SVG_DEPS)) -lm
 
-$(GL): $(GL_SOURCES) svg/theme.h svg/fps_hud.h video/drm_dpms.h $(call protocol_headers,$(GL_XML))
+$(GL): $(GL_SOURCES) svg/theme.h svg/fps_hud.h svg/fps_text.h video/drm_dpms.h $(call protocol_headers,$(GL_XML))
 	$(CC) $(CFLAGS) -Wextra -Isvg -Ivideo $(shell pkg-config --cflags $(GL_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(GL_SOURCES) $(shell pkg-config --libs $(GL_DEPS)) -lm
 
 ifeq ($(HAVE_VIDEO),yes)
@@ -220,7 +220,7 @@ jsgl:
 	@echo "No javascriptcoregtk-4.1/EGL/Cairo/libxml2 development files: omarchy-ambient-jsgl unavailable" >&2
 endif
 
-$(JSGL): $(JSGL_SOURCES) jsgl/jsgl.h svg/theme.h svg/fps_hud.h $(call protocol_headers,$(JSGL_XML)) | $(BUILD)
+$(JSGL): $(JSGL_SOURCES) jsgl/jsgl.h svg/theme.h svg/fps_hud.h svg/fps_text.h $(call protocol_headers,$(JSGL_XML)) | $(BUILD)
 	$(CC) $(CFLAGS) -Wextra -Wno-unused-parameter -Isvg $(VDIRECT_PW_CFLAGS) $(shell pkg-config --cflags $(JSGL_DEPS)) $(LDFLAGS) -Wl,--as-needed -o $@ $(JSGL_SOURCES) $(shell pkg-config --libs $(JSGL_DEPS)) -ldl -lpthread -lm
 	@if command -v readelf >/dev/null 2>&1 && readelf -d $@ | grep NEEDED | grep -Eq 'libwebkit|libgtk|libgdk|libgstreamer|libpipewire|libpulse|libpython'; then \
 		echo "$@ must not link WebKit, GTK, GStreamer, PipeWire, PulseAudio or Python:" >&2; \
