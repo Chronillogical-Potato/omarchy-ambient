@@ -4,13 +4,22 @@ VARYING vec2 spot;
 VARYING vec2 kind;
 VARYING vec3 own;
 
-float hash(float n) { return fract(sin(n * 12.9898 + 1.7) * 43758.5453); }
-float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// Whole numbers all the way: with sines two neighbours may not agree on a corner.
+uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
+float hash(float n) { return float(scramble(uint(int(floor(n * 256.0 + 0.5))) + 0x9e3779b9u) >> 8) / 16777216.0; }
+float hash2(vec2 p) { ivec2 i = ivec2(floor(p * 64.0 + 0.5)); return float(scramble(uint(i.x) + scramble(uint(i.y) + 0x3c6ef372u)) >> 8) / 16777216.0; }
 float noise(vec2 p)
 {
     vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
     return mix(mix(hash2(i), hash2(i + vec2(1, 0)), f.x), mix(hash2(i + vec2(0, 1)), hash2(i + vec2(1, 1)), f.x), f.y);
+}
+
+// Grass seen from too far for blades.
+vec3 turf(vec2 p)
+{
+    float mown = noise(p * 0.7) * 0.5 + noise(p * 5.0) * 0.3 + noise(p * 31.0) * 0.4;
+    return mix(mix(hueE.rgb, vec3(0.25, 0.45, 0.12), 0.5), hueD.rgb, 0.10 + 0.22 * noise(p * 0.23)) * (0.22 + 0.24 * mown);
 }
 
 // The hour: a bright afternoon on light themes, the last of dusk on dark ones.
@@ -23,6 +32,8 @@ vec3 heaven(vec3 d)
     vec3 day = mix(mix(sky.rgb, vec3(1.0, 0.95, 0.87), 0.55), mix(sky.rgb, mix(hueC.rgb, hueA.rgb, 0.4), 0.46), sqrt(up));
     return mix(dusk, day, light);
 }
+// The woods along the shore, seen from up here.
+vec3 shore() { return mix(mix(sky.rgb * 0.55, mix(hueE.rgb, vec3(0.10, 0.22, 0.14), 0.6), 0.20) * 0.80, mix(mix(hueE.rgb, vec3(0.20, 0.36, 0.16), 0.55), hueA.rgb, 0.18) * 0.52, light); }
 vec3 sunshine() { return mix(mix(mix(hueB.rgb, hueD.rgb, 0.55), vec3(1.0), 0.35) * 0.62, vec3(1.42, 1.22, 0.96), light); }
 vec3 shade(vec3 n)
 {
@@ -51,7 +62,13 @@ void AMBIENT_LIGHT() {}
 void SPECULAR_LIGHT() {}
 
 float line(float d, float wide) { float a = fwidth(d) + 1e-5; return 1.0 - smoothstep(wide, wide + a * 1.5, abs(d)); }
-void MAIN() { SHARED.reach = 1.0; BASE_COLOR = vec4(1.0); }
+void MAIN()
+{
+    SHARED.reach = 1.0;
+    // Falling water is threads with nothing between them.
+    if (int(kind.x + 0.5) == 13 && noise(vec2(atan(own.x - 10.2, own.z - 0.7) * 26.0, own.y * 3.5 + time * 5.5)) < 0.52) discard;
+    BASE_COLOR = vec4(1.0);
+}
 void POST_PROCESS()
 {
     vec3 n = normalize(turned), look = normalize(CAMERA_POSITION - world), glow = vec3(0.0);
@@ -108,6 +125,16 @@ void POST_PROCESS()
     else if (k == 7) base = mix(hueD.rgb * 0.66, white * 0.7, 0.45) * (0.85 + 0.25 * noise(world.xy * 8.0));
     else if (k == 8) { base = vec3(0.1); glow = flame() * mix(1.7 + kick * 1.4 + bass, 0.55, light); }
     else if (k == 10) base = mix(hueE.rgb, vec3(0.16, 0.40, 0.12), 0.62) * 0.10;
+    else if (k == 11) base = turf(world.xz);
+    else if (k == 12) {
+        // Rings run out from where the water falls in.
+        float r = length(world.xz - vec2(10.2, 0.7)), wave = sin((abs(r - 0.76) * 34.0) - time * 9.0) * exp(-abs(r - 0.76) * 3.5) + 0.8 * (noise(world.xz * 9.0 + time) - 0.5);
+        n = normalize(vec3(wave * 0.16, 1.0, wave * 0.12));
+        vec3 r3 = reflect(-look, n);
+        base = mix(hueC.rgb, hueA.rgb, 0.4) * 0.10;
+        glow = heaven(vec3(r3.x, abs(r3.y), r3.z)) * (0.20 + 0.75 * pow(1.0 - max(dot(look, n), 0.0), 3.0)) + sunshine() * pow(max(dot(r3, sun), 0.0), 60.0) * SHARED.reach;
+    }
+    else if (k == 13) { base = mix(vec3(0.75), hueC.rgb, 0.2); glow = heaven(vec3(look.x, 0.4, look.z)) * 0.25; }
     else base = vec3(0.02) + sky.rgb * 0.15;
     near *= 0.60 + 0.40 * smoothstep(0.0, 0.5, world.y);
     vec3 col = lit(base, world, n, SHARED.reach) * near + glow;

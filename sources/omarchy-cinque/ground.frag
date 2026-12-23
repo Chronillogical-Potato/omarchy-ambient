@@ -4,13 +4,22 @@ VARYING vec2 spot;
 VARYING vec2 kind;
 VARYING vec3 own;
 
-float hash(float n) { return fract(sin(n * 12.9898 + 1.7) * 43758.5453); }
-float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// Whole numbers all the way: with sines two neighbours may not agree on a corner.
+uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
+float hash(float n) { return float(scramble(uint(int(floor(n * 256.0 + 0.5))) + 0x9e3779b9u) >> 8) / 16777216.0; }
+float hash2(vec2 p) { ivec2 i = ivec2(floor(p * 64.0 + 0.5)); return float(scramble(uint(i.x) + scramble(uint(i.y) + 0x3c6ef372u)) >> 8) / 16777216.0; }
 float noise(vec2 p)
 {
     vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
     return mix(mix(hash2(i), hash2(i + vec2(1, 0)), f.x), mix(hash2(i + vec2(0, 1)), hash2(i + vec2(1, 1)), f.x), f.y);
+}
+
+// Grass seen from too far for blades.
+vec3 turf(vec2 p)
+{
+    float mown = noise(p * 0.7) * 0.5 + noise(p * 5.0) * 0.3 + noise(p * 31.0) * 0.4;
+    return mix(mix(hueE.rgb, vec3(0.25, 0.45, 0.12), 0.5), hueD.rgb, 0.10 + 0.22 * noise(p * 0.23)) * (0.22 + 0.24 * mown);
 }
 
 // The hour: a bright afternoon on light themes, the last of dusk on dark ones.
@@ -23,6 +32,8 @@ vec3 heaven(vec3 d)
     vec3 day = mix(mix(sky.rgb, vec3(1.0, 0.95, 0.87), 0.55), mix(sky.rgb, mix(hueC.rgb, hueA.rgb, 0.4), 0.46), sqrt(up));
     return mix(dusk, day, light);
 }
+// The woods along the shore, seen from up here.
+vec3 shore() { return mix(mix(sky.rgb * 0.55, mix(hueE.rgb, vec3(0.10, 0.22, 0.14), 0.6), 0.20) * 0.80, mix(mix(hueE.rgb, vec3(0.20, 0.36, 0.16), 0.55), hueA.rgb, 0.18) * 0.52, light); }
 vec3 sunshine() { return mix(mix(mix(hueB.rgb, hueD.rgb, 0.55), vec3(1.0), 0.35) * 0.62, vec3(1.42, 1.22, 0.96), light); }
 vec3 shade(vec3 n)
 {
@@ -104,6 +115,10 @@ void POST_PROCESS()
     // The stones are domed, so low light finds their edges.
     vec2 tilt = (vec2(fract(best / 0.088) - 0.5, 0.0).x * normalize(d + 1e-4)) * 0.42 * smoothstep(12.0, 3.0, away);
     n = normalize(vec3(tilt.x + (one - 0.5) * 0.10, 1.0, tilt.y + (fract(one * 7.0) - 0.5) * 0.10));
+    // The court ends at its wall; past it there is grass, and the drive.
+    float rough = 0.25 * (noise(p * 2.0) - 0.5), court = max(max(p.x - 14.5, -16.0 - p.x), p.y - 19.0), lawn = length(p - vec2(-21.5, 16.1)) - 23.72, drive = max(abs(p.y - 6.0) - 1.7 + rough, 14.0 - p.x);
+    float wild = smoothstep(-0.05, 0.05, max(min(court, drive), -lawn));
+    base = mix(base, turf(p), wild); n = normalize(mix(n, vec3(0.0, 1.0, 0.0), wild)); gap = max(gap, wild);
     base = litter(litter(base, p, 0.085, 0.0), p + 0.31, 0.066, 40.0);
     // The dark under the car, softer the higher the sill.
     vec2 c = vec2(dot(p - car.xy, car.zw), dot(p - car.xy, vec2(-car.w, car.z)));
@@ -120,7 +135,7 @@ void POST_PROCESS()
     vec2 q = vec2(c.x - 2.1, abs(c.y) - 0.72);
     float beam = q.x > 0.0 ? exp(-pow(q.y / (0.22 + q.x * 0.30), 2.0)) * smoothstep(0.0, 0.7, q.x) / (1.0 + q.x * q.x * 0.16) : 0.0;
     col += base * mix(ink.rgb, vec3(1.0, 0.95, 0.85), 0.7) * beam * (mix(0.85, 0.05, light) + rev * 1.1 + kick * 0.25 * (1.0 - light));
-    // Far off it goes to grass, then to haze.
-    col = mix(col, heaven(vec3(-look.x, 0.02, -look.z)), smoothstep(16.0, 46.0, away) * 0.85);
+    // Far off the slope goes over into the shore.
+    col = mix(col, shore(), smoothstep(24.0, 52.0, away));
     COLOR_SUM = vec4(col, 1.0);
 }

@@ -2,8 +2,10 @@ VARYING vec2 spot;
 VARYING vec4 tone;
 VARYING vec3 world;
 
-float hash(float n) { return fract(sin(n * 12.9898 + 1.7) * 43758.5453); }
-float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// Whole numbers all the way: with sines two neighbours may not agree on a corner.
+uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
+float hash(float n) { return float(scramble(uint(int(floor(n * 256.0 + 0.5))) + 0x9e3779b9u) >> 8) / 16777216.0; }
+float hash2(vec2 p) { ivec2 i = ivec2(floor(p * 64.0 + 0.5)); return float(scramble(uint(i.x) + scramble(uint(i.y) + 0x3c6ef372u)) >> 8) / 16777216.0; }
 float noise(vec2 p)
 {
     vec2 i = floor(p), f = fract(p);

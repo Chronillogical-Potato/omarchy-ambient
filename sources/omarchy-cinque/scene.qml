@@ -40,7 +40,13 @@ Item {
         { x: 5.7, z: -4.2, size: 0.112, turn: 25 }, { x: -5.6, z: -5.2, size: 0.090, turn: 200 },
         { x: -5.8, z: 0.6, size: 0.098, turn: 110 }, { x: 9.6, z: 6.4, size: 0.125, turn: 300 }
     ]
+    // More of them outside the wall, with fewer and larger flowers.
+    readonly property var grove: [
+        { x: 20.5, z: -3.0, size: 0.112, turn: 70 }, { x: 20.8, z: 14.6, size: 0.120, turn: 160 }, { x: -20.8, z: -2.2, size: 0.115, turn: 20 },
+        { x: -21.5, z: 6.8, size: 0.105, turn: 250 }, { x: 3.4, z: 24.0, size: 0.112, turn: 310 }, { x: -6.0, z: 24.5, size: 0.118, turn: 95 }
+    ]
     readonly property var grown: Tree.grow(0.9, 11)
+    readonly property var sparse: Tree.grow(0.2, 5)
     // The blossoms of each, in the world.
     property var buds: []
     property var shaken: [0, 0, 0, 0]
@@ -261,6 +267,8 @@ Item {
         Shape { id: fittings; shape: Car.parts() }
         Shape { id: wood; shape: scene.grown.wood }
         Shape { id: blossom; shape: scene.grown.bloom }
+        Shape { id: farWood; shape: scene.sparse.wood }
+        Shape { id: farBlossom; shape: scene.sparse.bloom }
 
         environment: Lens { colors: themed; quality: view.quality; glow: 0.55; vignetteStrength: 26; vignetteRadius: 0.30 }
 
@@ -382,6 +390,32 @@ Item {
             }
         }
 
+        Repeater3D {
+            model: [2, 4, 6][view.quality]
+            Node {
+                id: distant
+                required property int index
+                readonly property var spot: scene.grove[index]
+                position: Qt.vector3d(spot.x, 0, spot.z)
+                scale: Qt.vector3d(spot.size, spot.size, spot.size)
+                eulerRotation.y: spot.turn
+                Model { geometry: farWood; castsShadows: false; materials: Lit { property real shaken: 0; vertexShader: "wood.vert"; fragmentShader: "wood.frag" } }
+                Model {
+                    geometry: farBlossom
+                    castsShadows: false
+                    materials: Lit {
+                        cullMode: Material.NoCulling
+                        property real shaken: 0
+                        property real thick: 2.6
+                        property vector4d hand: Qt.vector4d(0, -50, 0, 0)
+                        property matrix4x4 brushA: Qt.matrix4x4(0, 0, 0, 0, -50, -50, -50, -50, 0, 0, 0, 0, 0, 0, 0, 0)
+                        property matrix4x4 brushB: brushA
+                        vertexShader: "bloom.vert"
+                        fragmentShader: "bloom.frag"
+                    }
+                }
+            }
+        }
         Repeater3D {
             model: scene.trees.length
             Node {
