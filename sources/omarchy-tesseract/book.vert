@@ -91,9 +91,12 @@ void MAIN()
     // Bass in the middle of a shelf, treble at its ends.
     float loud = heard(abs(cell.x - 7.0) / 7.0);
     breathe += lit * loud * 0.20;
-    float eyeDist = length(eye);
-    float farEnough = smoothstep(95.0, 175.0, eyeDist);
-    float out_ = (r3 * 0.05 + loud * loud * (0.06 + r3 * 0.34) + breathe + push * (0.25 + r2 * 0.4) + touched * (0.10 + r3 * 0.35)) * scale * farEnough;
+    float out_ = (r3 * 0.05 + loud * loud * (0.06 + r3 * 0.34) + breathe + push * (0.25 + r2 * 0.4) + touched * (0.10 + r3 * 0.35)) * scale;
+    // Books shrink away before they reach the lens: from where they stand out
+    // to, and from further off while a fold stretches them.
+    float grown = max(scale - 260.0, 0.0) * 0.45;
+    float farEnough = smoothstep(95.0 + grown, 175.0 + grown, min(length(eye), length(eye - n * out_)));
+    out_ *= farEnough;
 
     float deep = 0.105 * scale;
     vec3 q = VERTEX * 0.01;

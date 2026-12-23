@@ -68,7 +68,10 @@ void MAIN()
         shine = 1.9 + moving * 1.4 + kick * 1.8;
     }
     vec3 n;
-    float camNear = smoothstep(55.0, 130.0, min(distance(a, CAMERA_POSITION), distance(b, CAMERA_POSITION)));
+    // Thinned away where it would cross the lens: by its nearest point, not by its ends.
+    vec3 span = b - a;
+    vec3 nearest = a + span * clamp(dot(CAMERA_POSITION - a, span) / max(dot(span, span), 1e-4), 0.0, 1.0);
+    float camNear = smoothstep(40.0, 130.0, distance(nearest, CAMERA_POSITION) - thick);
     if (i >= 384) {
         float edgeWave = 0.4 + 0.6 * sin(length(a + b) * 0.015 - time * 2.5);
         shine = 1.9 + moving * 1.4 + kick * 0.9 * edgeWave;

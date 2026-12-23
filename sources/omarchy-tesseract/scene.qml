@@ -24,7 +24,8 @@ Item {
     property real turnB: 0
     property real turnC: 0
     property real rest: 0
-    readonly property real moving: Math.min(1, Math.abs(goal[0] - turnA) + Math.abs(goal[1] - turnB) + Math.abs(goal[2] - turnC))
+    // How much it is folding, 0 to 1. It comes up over a moment: the lights follow it.
+    property real moving: 0
 
     function fold(step) {
         const g = goal.slice();
@@ -80,6 +81,8 @@ Item {
             scene.turnA = ease(scene.turnA, scene.goal[0]);
             scene.turnB = ease(scene.turnB, scene.goal[1]);
             scene.turnC = ease(scene.turnC, scene.goal[2]);
+            const left = Math.min(1, Math.abs(scene.goal[0] - scene.turnA) + Math.abs(scene.goal[1] - scene.turnB) + Math.abs(scene.goal[2] - scene.turnC));
+            scene.moving += (left - scene.moving) * (1 - Math.exp(-dt * 4));
             // Only whole turns are taken off, so the wrap cannot be seen.
             if (Math.min(...scene.goal) >= 4) {
                 scene.goal = scene.goal.map(g => g - 4);
