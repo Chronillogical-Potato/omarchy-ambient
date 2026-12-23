@@ -64,7 +64,7 @@ Real 3D, drawn on the GPU by `omarchy-ambient-qml` and built around the Omarchy 
 | ![Super](sources/omarchy-keys/poster.jpg) | ![Quicksilver](sources/omarchy-quicksilver/poster.jpg) | ![Domino](sources/omarchy-domino/poster.jpg) |
 | **Super**: a keyboard that types the name; press any key | **Quicksilver**: the mark in liquid metal; melt it and it pulls itself together | **Domino**: big dominoes that topple one onto the next until they lie as the mark |
 | ![Cinque](sources/omarchy-cinque/poster.jpg) | | |
-| **Cinque**: a white roadster before a tiled house among cherry trees in bloom; brush the branches to shake their petals down, click to rev it | | |
+| **Cinque**: a white roadster before a tiled house among cherry trees in bloom; brush the blossoms to send their petals down, click to rev it | | |
 
 | | Pointer | Controller |
 |---|---|---|

@@ -49,7 +49,6 @@ Item {
     readonly property var sparse: Tree.grow(0.2, 5)
     // The blossoms of each, in the world.
     property var buds: []
-    property var shaken: [0, 0, 0, 0]
 
     // The hand: the point on a crown under the pointer, and how much it stirs there.
     property vector3d finger: Qt.vector3d(0, -50, 0)
@@ -102,11 +101,47 @@ Item {
         const w = () => (Math.random() - 0.5) * push;
         let_(all[best], all[best + 1], all[best + 2], w(), w() * 0.6, w(), time, 34);
     }
-    function shake(t, much) {
-        const s = shaken.slice();
-        s[t] = Math.min(1, s[t] + much);
-        shaken = s;
+    // The camera walks around the car, never over or through it: where it stands
+    // is an angle, a distance and a height about the car, and those are what
+    // change between two places. The angles all lie in front of the house, so
+    // the way from one to another is the open side of the court.
+    function about(p) {
+        const x = p.x - parked.x, z = p.z - parked.z;
+        return [Math.atan2(x, z), Math.hypot(x, z), p.y];
     }
+    // The longest nose is 2.4 m from the middle; the house, the trees and the
+    // fountain leave the long view only from the front.
+    readonly property real nearest: 3.3
+    function room(angle) {
+        const off = Math.abs(Math.atan2(Math.sin(angle), Math.cos(angle)));
+        const t = Math.max(0, Math.min(1, (off - 0.35) / 0.8));
+        return 12.6 - (12.6 - 5.5) * t * t * (3 - 2 * t);
+    }
+    property var stand: about(shots[0][0]).concat(shots[0][1].x, shots[0][1].y, shots[0][1].z, shots[0][2])
+    property var pace: [0, 0, 0, 0, 0, 0, 0]
+    property real lean: 0
+    property real rise: 0
+    property real close: 1
+    function walk(dt) {
+        const s = shots[shot], goal = about(s[0]).concat(s[1].x, s[1].y, s[1].z, s[2]);
+        // Sets off and arrives gently; a new place on the way only bends the walk.
+        const w = 1.35, e = Math.exp(-w * dt);
+        for (let i = 0; i < 7; ++i) {
+            const d = stand[i] - goal[i], c = pace[i] + w * d;
+            stand[i] = goal[i] + (d + c * dt) * e;
+            pace[i] = (pace[i] - w * c * dt) * e;
+        }
+        // On top of it, the hand and a slow sway.
+        const k = 1 - Math.exp(-dt * 1.1), swing = time * 0.11;
+        lean += ((pilot.steerX * 7 + pilot.orbitX * 0.35 + Math.sin(swing) * 3) * Math.PI / 180 - lean) * k;
+        rise += (pilot.steerY * 0.22 + Math.sin(swing * 1.3) * 0.08 + pilot.orbitY * 0.02 - rise) * k;
+        close += (1 - pilot.boost * 0.22 - close) * k;
+        const angle = stand[0] + lean, far = Math.max(nearest, Math.min(room(angle), stand[1] * close));
+        eye = Qt.vector3d(parked.x + Math.sin(angle) * far, Math.max(0.35, stand[2] + rise), parked.z + Math.cos(angle) * far);
+        target = Qt.vector3d(stand[3], stand[4], stand[5]);
+        field = stand[6];
+    }
+
     // Finds the crown under the pointer and what a stroke over it takes with it.
     function touch(dt) {
         const tall = Math.tan(field * Math.PI / 360), wide = tall * width / Math.max(1, height);
@@ -127,7 +162,6 @@ Item {
         stir += (Math.min(1, stroke / Math.max(dt, 0.001) * 0.45) - stir) * (1 - Math.exp(-dt * 9));
         if (hit >= 0 && stroke > 0.002) {
             owedHere += stroke * 150;
-            shake(hit, stroke * 0.22);
             while (owedHere >= 1) { owedHere -= 1; drop(hit, at, 1.5); }
             let b = 0;
             for (let k = 0; k < 8; ++k) {
@@ -157,7 +191,7 @@ Item {
             let_(x, y + 0.02, z, -2.4 + Math.random() * 1.2, 1.4 + Math.random() * 1.6, 0.6 + Math.random() * 2.2, time + Math.random() * 0.12, 20);
             next = keep;
         }
-        for (let t = 0; t < 3; ++t) { shake(t, 0.5); for (let k = 0; k < 26; ++k) drop(t, null, 0.8); }
+        for (let t = 0; t < 3; ++t) for (let k = 0; k < 26; ++k) drop(t, null, 0.8);
     }
 
     Component.onCompleted: {
@@ -200,21 +234,13 @@ Item {
             const want = 0.14 + gust * 0.9 + ambient.load.cpu * 0.25 + Math.max(0, pilot.boost) * 1.3 + ambient.audio.energy * 0.25;
             scene.wind += (want - scene.wind) * (1 - Math.exp(-dt * 0.8));
             scene.rev *= Math.exp(-dt * 1.7);
-            if (scene.shaken.some(s => s > 0.001)) scene.shaken = scene.shaken.map(s => s * Math.exp(-dt * 2.6));
             scene.owed += dt * (15 + scene.wind * 40);
             while (scene.owed >= 1) { scene.owed -= 1; scene.drop(Math.floor(Math.random() * 4), null, 0.2); }
 
             // Left alone it walks around by itself.
             scene.stay = pilot.manual > 0.4 ? 0 : scene.stay + dt;
             if (scene.stay > 24) { scene.stay = 0; scene.shot = (scene.shot + 1) % scene.shots.length; }
-            const s = scene.shots[scene.shot], k = 1 - Math.exp(-dt * 1.1);
-            const swing = scene.time * 0.11, a = (pilot.steerX * 7 + pilot.orbitX * 0.35 + Math.sin(swing) * 3) * Math.PI / 180;
-            const out = s[0].minus(s[1]), near = 1 - pilot.boost * 0.22;
-            const goal = s[1].plus(Qt.vector3d((out.x * Math.cos(a) + out.z * Math.sin(a)) * near, out.y + pilot.steerY * 0.22 + Math.sin(swing * 1.3) * 0.08 + pilot.orbitY * 0.02, (out.z * Math.cos(a) - out.x * Math.sin(a)) * near));
-            scene.eye = scene.eye.plus(goal.minus(scene.eye).times(k));
-            scene.eye.y = Math.max(0.35, scene.eye.y);
-            scene.target = scene.target.plus(s[1].minus(scene.target).times(k));
-            scene.field += (s[2] - scene.field) * k;
+            scene.walk(dt);
             camera.position = scene.eye;
             camera.lookAt(scene.target);
             scene.touch(dt);
@@ -399,13 +425,12 @@ Item {
                 position: Qt.vector3d(spot.x, 0, spot.z)
                 scale: Qt.vector3d(spot.size, spot.size, spot.size)
                 eulerRotation.y: spot.turn
-                Model { geometry: farWood; castsShadows: false; materials: Lit { property real shaken: 0; vertexShader: "wood.vert"; fragmentShader: "wood.frag" } }
+                Model { geometry: farWood; castsShadows: false; materials: Lit { vertexShader: "wood.vert"; fragmentShader: "wood.frag" } }
                 Model {
                     geometry: farBlossom
                     castsShadows: false
                     materials: Lit {
                         cullMode: Material.NoCulling
-                        property real shaken: 0
                         property real thick: 2.6
                         property vector4d hand: Qt.vector4d(0, -50, 0, 0)
                         property matrix4x4 brushA: Qt.matrix4x4(0, 0, 0, 0, -50, -50, -50, -50, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -425,12 +450,11 @@ Item {
                 position: Qt.vector3d(spot.x, 0, spot.z)
                 scale: Qt.vector3d(spot.size, spot.size, spot.size)
                 eulerRotation.y: spot.turn
-                Model { geometry: wood; materials: Lit { property real shaken: scene.shaken[tree.index]; vertexShader: "wood.vert"; fragmentShader: "wood.frag" } }
+                Model { geometry: wood; materials: Lit { vertexShader: "wood.vert"; fragmentShader: "wood.frag" } }
                 Model {
                     geometry: blossom
                     materials: Lit {
                         cullMode: Material.NoCulling
-                        property real shaken: scene.shaken[tree.index]
                         property real thick: 1.45
                         property vector4d hand: Qt.vector4d(scene.finger.x, scene.finger.y, scene.finger.z, scene.stir)
                         property matrix4x4 brushA: scene.brushA
