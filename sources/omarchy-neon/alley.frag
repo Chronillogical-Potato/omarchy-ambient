@@ -133,7 +133,7 @@ vec3 wall(vec2 p, vec3 v, float far, bool mirror)
 
     // Drain pipes and cables.
     float pipe = min(abs(p.x + 74.0), abs(p.x - 72.0));
-    if (pipe < 1.1) base = mix(sky.rgb, ink.rgb, 0.10) * (0.35 + 1.1 * sqrt(max(0.0, 1.0 - pipe * pipe / 1.21)));
+    if (pipe < 1.1) base = mix(sky.rgb, ink.rgb, mix(0.10, 0.45, light)) * (0.35 + 1.1 * sqrt(max(0.0, 1.0 - pipe * pipe / 1.21)));
     float cable = abs(p.y - (57.0 + 0.0011 * (p.x - 5.0) * (p.x - 5.0)));
     base *= 1.0 - 0.8 * smoothstep(0.35, 0.15, cable);
     base *= 1.0 - 0.6 * smoothstep(0.4, 0.2, abs(p.x - 34.0)) * step(56.0, p.y);

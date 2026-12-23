@@ -13,6 +13,8 @@ Item {
     // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
     // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
     readonly property real loop: 2000 * Math.PI
+    // An upright screen steps back and opens the lens until the sign fits across it.
+    readonly property real back: Math.max(1, Math.min(2.6, 1.45 * height / Math.max(1, width)))
     property real rain: 0.5
     // The short circuit: 1 when it goes, easing to 0 as the tubes strike again.
     property real fault: 0
@@ -129,8 +131,8 @@ Item {
                     id: camera
                     x: Math.sin(scene.time * 0.041) * 9
                     y: -4
-                    z: 122 - pilot.boost * 34
-                    fieldOfView: 48
+                    z: (122 - pilot.boost * 34) * Math.sqrt(scene.back)
+                    fieldOfView: Math.atan(Math.tan(24 * Math.PI / 180) * Math.sqrt(scene.back)) * 360 / Math.PI
                     clipNear: 1
                     clipFar: 3000
                 }

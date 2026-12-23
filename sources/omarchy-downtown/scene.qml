@@ -13,6 +13,8 @@ Item {
     // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
     // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
     readonly property real loop: 2000 * Math.PI
+    // An upright screen opens the lens until the mark fits across it; from further off it would be in the haze.
+    readonly property real back: Math.max(1, Math.min(2.6, 1.45 * height / Math.max(1, width)))
     property real busy: 0
     // The blackout: x, z, when it started.
     property vector3d outage: Qt.vector3d(0, 0, -100)
@@ -86,9 +88,9 @@ Item {
                 eulerRotation.x: -scene.elevation * 180 / Math.PI
                 PerspectiveCamera {
                     id: camera
-                    z: 640 - Math.max(0, pilot.boost) * 270 - pilot.boost * 40 + Math.sin(scene.time * 0.083) * 50
+                    z: 690 - Math.max(0, pilot.boost) * 270 - pilot.boost * 40 + Math.sin(scene.time * 0.083) * 50
                     eulerRotation.x: (1 - scene.elevation) * 5
-                    fieldOfView: 46 + pilot.boost * 10
+                    fieldOfView: Math.atan(Math.tan((23 + pilot.boost * 5) * Math.PI / 180) * scene.back) * 360 / Math.PI
                     clipNear: 5
                     clipFar: 9000
                 }

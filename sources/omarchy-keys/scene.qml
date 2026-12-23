@@ -15,6 +15,8 @@ Item {
     // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
     // sin(time * w) whose w has three decimals. What counts turns (fract, mod) uses rates of n / loop.
     readonly property real loop: 2000 * Math.PI
+    // An upright screen steps back until the name fits across it.
+    readonly property real back: Math.max(1, Math.min(2.6, 1.45 * height / Math.max(1, width)))
     // Letters already typed; -1..6, and the time each one left its key.
     property int typed: 0
     property var leaps: [-100, -100, -100, -100, -100, -100, -100]
@@ -173,7 +175,7 @@ Item {
                 eulerRotation.x: -27 + Math.sin(scene.time * 0.053 + 1) * 8 + pilot.steerY * 11 + pilot.orbitY * 0.5
                 PerspectiveCamera {
                     id: camera
-                    z: 262 - pilot.boost * 70 + scene.cheer * 10
+                    z: (262 - pilot.boost * 70 + scene.cheer * 10) * scene.back
                     fieldOfView: 44 + pilot.boost * 9
                     clipNear: 2
                     clipFar: 6000
