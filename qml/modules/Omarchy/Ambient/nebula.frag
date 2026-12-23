@@ -1,20 +1,27 @@
 VARYING vec3 dir;
 
-float hash(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
+// Whole numbers: a hash made of sines differs from pixel to pixel on Apple GPUs. A step along an axis adds its
+// own odd number, so the eight corners of a cell share all but the last mix.
+const uint X = 0x9e3779b1u, Y = 0x85ebca77u, Z = 0xc2b2ae3du;
+float mixed(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return float((x ^ (x >> 16)) >> 8) / 16777216.0; }
+uint at(vec3 whole) { ivec3 i = ivec3(whole); return uint(i.x) * X + uint(i.y) * Y + uint(i.z) * Z + 0x3c6ef372u; }
 float noise(vec3 p)
 {
     vec3 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    vec2 o = vec2(0.0, 1.0);
-    return mix(mix(mix(hash(i), hash(i + o.yxx), f.x), mix(hash(i + o.xyx), hash(i + o.yyx), f.x), f.y),
-               mix(mix(hash(i + o.xxy), hash(i + o.yxy), f.x), mix(hash(i + o.xyy), hash(i + o.yyy), f.x), f.y), f.z);
+    uint n = at(i);
+    return mix(mix(mix(mixed(n), mixed(n + X), f.x), mix(mixed(n + Y), mixed(n + X + Y), f.x), f.y),
+               mix(mix(mixed(n + Z), mixed(n + X + Z), f.x), mix(mixed(n + Y + Z), mixed(n + X + Y + Z), f.x), f.y), f.z);
 }
 float fbm(vec3 p) { return noise(p) * 0.53 + noise(p * 2.07) * 0.28 + noise(p * 4.1) * 0.14 + noise(p * 8.3) * 0.05; }
 
 void MAIN()
 {
     vec3 d = normalize(dir);
-    vec3 drift = vec3(time * 0.02, -time * 0.013, time * 0.017);
+    // A closed path at the pace it had, and stars that twinkle in steps of 0.005: whole again wherever a scene
+    // starts its clock over, if that is a multiple of 400 pi seconds of this `time`.
+    float around = time * 0.005;
+    vec3 drift = vec3(sin(around), 0.6 * sin(around * 2.0 + 1.0), cos(around)) * 5.8;
     float warp = fbm(d * 2.0 + drift);
     float cloud = smoothstep(0.42, 0.85, fbm(d * 2.6 + warp * 1.7 + drift));
     float vein = pow(1.0 - abs(fbm(d * 3.4 - warp * 1.3 - drift) * 2.0 - 1.0), 9.0);
@@ -31,9 +38,10 @@ void MAIN()
     float side = a.x > a.y && a.x > a.z ? sign(d.x) : (a.y > a.z ? 3.0 * sign(d.y) : 5.0 * sign(d.z));
     for (int i = 0; i < 2; ++i) {
         vec2 g = uv * (i == 0 ? 60.0 : 110.0);
-        float s = hash(vec3(floor(g), side + float(i) * 11.0));
-        float star = step(0.975, s) * smoothstep(0.32, 0.0, length(fract(g) - 0.5));
-        col += vec3(star) * (0.5 + 0.5 * sin(time * (1.0 + fract(s * 91.0) * 3.0) + s * 700.0)) * (i == 0 ? 1.5 : 0.8) * (1.0 - light);
+        float s = mixed(at(vec3(floor(g), side + float(i) * 11.0)));
+        if (s < 0.975) continue;
+        float star = smoothstep(0.32, 0.0, length(fract(g) - 0.5));
+        col += vec3(star) * (0.5 + 0.5 * sin(time * (1.0 + floor(fract(s * 91.0) * 600.0) * 0.005) + s * 700.0)) * (i == 0 ? 1.5 : 0.8) * (1.0 - light);
     }
     FRAGCOLOR = vec4(col, 1.0);
 }

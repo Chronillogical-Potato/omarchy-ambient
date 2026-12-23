@@ -11,10 +11,12 @@ Model {
     property real flash: 0
 
     source: "#Sphere"
+    depthBias: 1e6
     scale: Qt.vector3d(40, 40, 40)
     materials: CustomMaterial {
         shadingMode: CustomMaterial.Unshaded
         cullMode: Material.FrontFaceCulling
+        depthDrawMode: Material.NeverDepthDraw
         property real time: nebula.time
         property real light: nebula.colors.light
         property real blast: nebula.flash
