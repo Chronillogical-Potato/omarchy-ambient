@@ -245,6 +245,7 @@ Item {
         indexes: shape.indexes
     }
     component Painted: Lit {
+        property vector2d course: Qt.vector2d(Math.cos(scene.heading), Math.sin(scene.heading))
         property real body: 0
         property real rim: 0.26
         property TextureInput marks: TextureInput { texture: lettering }
@@ -363,7 +364,7 @@ Item {
                     source: "#Sphere"
                     visible: scene.rev > 0.05
                     castsShadows: false
-                    position: Qt.vector3d(-2.085, 0.623 + modelData[1] * 0.041, modelData[0] * 0.041)
+                    position: Qt.vector3d(-2.150, 0.608 + modelData[1] * 0.040, modelData[0] * 0.040)
                     materials: Lit { shadingMode: CustomMaterial.Unshaded; sourceBlend: CustomMaterial.One; destinationBlend: CustomMaterial.One; depthDrawMode: Material.NeverDepthDraw; vertexShader: "flame.vert"; fragmentShader: "flame.frag" }
                 }
             }
@@ -372,7 +373,7 @@ Item {
                 castsShadows: false
                 materials: Lit {
                     shadingMode: CustomMaterial.Unshaded
-                    sourceBlend: CustomMaterial.SrcAlpha
+                    sourceBlend: CustomMaterial.One
                     destinationBlend: CustomMaterial.OneMinusSrcAlpha
                     cullMode: Material.NoCulling
                     vertexShader: "glass.vert"

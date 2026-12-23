@@ -46,7 +46,7 @@ void MAIN()
     float hot = pow(max(dot(r, sun), 0.0), 700.0) * 3.0;
     c = mix(c, vec3(dot(c, vec3(0.30, 0.59, 0.11))), 0.45);
     mirror *= mix(0.9, 0.55, light);
-    vec3 col = c * mirror * mix(1.5, 0.22, light) + sunshine() * hot + mix(vec3(0.010, 0.026, 0.031), vec3(0.002, 0.008, 0.010), light);
+    vec3 col = c * mirror * mix(1.5, 0.45, light) + sunshine() * hot + mix(vec3(0.010, 0.026, 0.031), vec3(0.008, 0.030, 0.036), light);
     // The black seal around it, round in the corners.
     vec2 away = vec2((0.5 - abs(spot.y - 0.5)) * mix(1.30, 0.91, spot.x), spot.x * 1.05);
     vec2 turn = max(vec2(0.110) - away, vec2(0.0));
@@ -54,5 +54,7 @@ void MAIN()
     col = mix(col, vec3(0.010), seal);
     // A darker tint along the top.
     col *= mix(1.0, 0.45, smoothstep(0.80, 0.95, spot.x));
-    FRAGCOLOR = vec4(col, clamp(mirror * 0.8 + mix(0.46, 0.66, light) + hot + seal, 0.0, 1.0));
+    // Weighed here, so that what is behind the whole scene never shows through.
+    float veil = clamp(mirror * 0.8 + mix(0.30, 0.42, light) + hot + seal, 0.0, 1.0);
+    FRAGCOLOR = vec4(col * veil, veil);
 }
