@@ -225,6 +225,10 @@ Item {
         color: themed.red
         opacity: 0.92
         rotation: -1.5
+        antialiasing: true
+        layer.enabled: true
+        layer.smooth: true
+        layer.textureSize: Qt.size(width * 2, height * 2)
         anchors { horizontalCenter: signature.horizontalCenter; top: signature.bottom; topMargin: cell * 5 }
         Repeater {
             model: [[0, 0, 15, 1], [0, 0, 1, 15], [14, 0, 1, 15], [0, 14, 8, 1], [9, 14, 6, 1], [7, 0, 1, 3], [2, 2, 6, 1],

@@ -105,7 +105,7 @@ vec3 studio(vec3 d)
     float around = atan(d.x, d.z);
     vec3 dark = mix(sky.rgb * 0.25, sky.rgb * 1.4 + mix(hueA.rgb, ink.rgb, 0.4) * 0.30, smoothstep(-0.3, 0.9, d.y));
     vec3 pale = mix(ink.rgb * 0.35, vec3(1.15), smoothstep(-0.35, 0.12, d.y));
-    pale *= 1.0 - 0.75 * smoothstep(0.10, 0.03, abs(d.y - 0.34)) - 0.6 * smoothstep(0.08, 0.02, abs(d.y - 0.72));
+    pale *= 1.0 - 0.55 * smoothstep(0.18, 0.02, abs(d.y - 0.34)) - 0.45 * smoothstep(0.16, 0.02, abs(d.y - 0.72));
     vec3 c = mix(dark, pale, light);
     float top = smoothstep(0.55, 0.75, d.y) * (0.6 + 0.4 * sin(d.x * 9.0 + time * 0.3));
     float left = smoothstep(0.16, 0.05, abs(around - 1.1 - sin(time * 0.17) * 0.4)) * smoothstep(0.75, 0.55, abs(d.y - 0.1));

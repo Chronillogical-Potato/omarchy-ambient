@@ -217,6 +217,6 @@ Item {
         Garden {}
         Garden { flip: 1; visible: view.quality > 0 }
         // Another one nearer, of which only the outer branches are in the picture.
-        Garden { alone: true; place: Qt.vector4d(63, 4, 36, -1) }
+        Garden { alone: true; place: Qt.vector4d(Math.max(63, 36 * scene.width / Math.max(1, scene.height)), -2.5, 36, -1) }
     }
 }

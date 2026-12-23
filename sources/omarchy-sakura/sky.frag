@@ -41,13 +41,14 @@ vec3 heaven(vec3 v)
     float x = atan(v.x, -v.z);
     for (int i = 0; i < 3; ++i) {
         float f = float(i);
-        float h = 0.115 - f * 0.034 + noise(vec2(x * (4.0 + f * 2.0) + f * 9.0, f)) * (0.075 - f * 0.015) + noise(vec2(x * 60.0, f + 3.0)) * 0.006 + noise(vec2(x * 140.0, f)) * 0.003;
+        float h = 0.115 - f * 0.034 + noise(vec2(x * (4.0 + f * 2.0) + f * 9.0, f)) * (0.075 - f * 0.015) + noise(vec2(x * 42.0, f + 3.0)) * 0.004;
         vec3 wood = mix(sky.rgb * 0.45, mix(sky.rgb, hueE.rgb, 0.45), light);
         float tuft = noise(vec2(x * 95.0, v.y * 150.0) + f * 5.0) * 0.55 + noise(vec2(x * 210.0 + v.y * 60.0, v.y * 330.0) + f * 5.0) * 0.45;
         vec3 tone = mix(wood, mix(mix(sky.rgb, hueB.rgb, 0.45), mix(hueB.rgb, vec3(1.0), 0.55), light), smoothstep(0.38, 0.72, tuft) * 0.75);
         vec3 haze = mix(mix(sky.rgb, hueB.rgb, 0.26), mix(sky.rgb, hueB.rgb, 0.16), light);
         tone = mix(tone, haze, 0.72 - f * 0.20 + 0.25 * smoothstep(h, 0.0, v.y));
-        col = mix(col, tone, smoothstep(h + 0.0015, h - 0.0015, v.y));
+        float aa = max(fwidth(v.y - h) * 1.25, 0.0025);
+        col = mix(col, tone, smoothstep(h + aa, h - aa, v.y));
     }
     return col;
 }
