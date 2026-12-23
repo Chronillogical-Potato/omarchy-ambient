@@ -1,6 +1,8 @@
 VARYING vec3 at;
 
-float hash(float n) { return fract(sin(n * 12.9898 + 1.7) * 43758.5453); }
+// Whole numbers: a hash made of sines differs from pixel to pixel on Apple GPUs.
+uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
+float hash(float n) { return float(scramble(uint(int(floor(n * 256.0 + 0.5))) + 0x9e3779b9u) >> 8) / 16777216.0; }
 
 void MAIN()
 {
