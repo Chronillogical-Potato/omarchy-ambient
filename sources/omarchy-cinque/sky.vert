@@ -1,0 +1,7 @@
+VARYING vec3 way;
+
+void MAIN()
+{
+    way = VERTEX;
+    POSITION = VIEWPROJECTION_MATRIX * vec4(CAMERA_POSITION + VERTEX * 1.0, 1.0);
+}

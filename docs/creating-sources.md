@@ -528,8 +528,9 @@ move, for every material that reads it.
 [`omarchy-neon`](../sources/omarchy-neon),
 [`omarchy-atlantis`](../sources/omarchy-atlantis),
 [`omarchy-ukiyo`](../sources/omarchy-ukiyo),
-[`omarchy-sakura`](../sources/omarchy-sakura) and
-[`omarchy-aquarium`](../sources/omarchy-aquarium) are built on it.
+[`omarchy-sakura`](../sources/omarchy-sakura),
+[`omarchy-aquarium`](../sources/omarchy-aquarium) and
+[`omarchy-cinque`](../sources/omarchy-cinque) are built on it.
 
 ### Posters and clips
 

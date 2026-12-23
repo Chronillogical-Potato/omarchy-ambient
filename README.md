@@ -63,6 +63,8 @@ Real 3D, drawn on the GPU by `omarchy-ambient-qml` and built around the Omarchy 
 | **Atlantis**: the mark alight in a drowned temple; the pointer carries a lantern the shoals come to or flee | **Aquarium 3D**: a planted tank where every fish swims on its own; hold still, move fast or feed them | **Downtown**: a city at night whose tallest blocks spell the mark; cause a blackout |
 | ![Super](sources/omarchy-keys/poster.jpg) | ![Quicksilver](sources/omarchy-quicksilver/poster.jpg) | ![Domino](sources/omarchy-domino/poster.jpg) |
 | **Super**: a keyboard that types the name; press any key | **Quicksilver**: the mark in liquid metal; melt it and it pulls itself together | **Domino**: big dominoes that topple one onto the next until they lie as the mark |
+| ![Cinque](sources/omarchy-cinque/poster.jpg) | | |
+| **Cinque**: a white roadster before a tiled house among cherry trees in bloom; brush the branches to shake their petals down, click to rev it | | |
 
 | | Pointer | Controller |
 |---|---|---|
