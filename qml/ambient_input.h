@@ -184,6 +184,71 @@ private:
     std::chrono::steady_clock::time_point m_lastMove = std::chrono::steady_clock::now() - std::chrono::hours(1);
 };
 
+// How much of the background the windows leave to be seen, in percent, as Ambient's
+// Hyprland plugin tells it. Without the plugin it is never known.
+class AmbientSight : public QObject {
+    Q_OBJECT
+
+public:
+    AmbientSight(const QString &output, QObject *parent) : QObject(parent), m_output(output.toUtf8()) {
+        const QByteArray runtime = qgetenv("XDG_RUNTIME_DIR"), instance = qgetenv("HYPRLAND_INSTANCE_SIGNATURE");
+        if (runtime.isEmpty() || instance.isEmpty() || output.isEmpty()) return;
+        m_path = QString::fromLocal8Bit(runtime + "/hypr/" + instance);
+        connect(&m_events, &QLocalSocket::readyRead, this, &AmbientSight::hear);
+        connect(&m_events, &QLocalSocket::connected, this, &AmbientSight::look);
+        connect(&m_events, &QLocalSocket::disconnected, &m_retry, qOverload<>(&QTimer::start));
+        m_retry.setSingleShot(true);
+        m_retry.setInterval(2000);
+        connect(&m_retry, &QTimer::timeout, this, &AmbientSight::listen);
+        m_soon.setSingleShot(true);
+        m_soon.setInterval(60);
+        connect(&m_soon, &QTimer::timeout, this, &AmbientSight::look);
+        listen();
+    }
+
+signals:
+    void seen(double percent);
+
+private:
+    void listen() { m_events.connectToServer(m_path + QStringLiteral("/.socket2.sock")); }
+
+    void hear() {
+        m_line += m_events.readAll();
+        for (int end; (end = m_line.indexOf('\n')) >= 0; m_line.remove(0, end + 1)) {
+            const QByteArray line = m_line.left(end);
+            if ((line == "ambient_rects>>" + m_output || line.startsWith("ambient>>" + m_output + ',')) && !m_soon.isActive()) m_soon.start();
+        }
+    }
+
+    // Each line is `OUTPUT STATE PERCENT`.
+    void look() {
+        auto *socket = new QLocalSocket(this);
+        connect(socket, &QLocalSocket::connected, socket, [socket]() {
+            socket->write("ambient");
+            socket->flush();
+        });
+        connect(socket, &QLocalSocket::disconnected, this, [this, socket]() {
+            const QList<QByteArray> lines = socket->readAll().split('\n');
+            socket->deleteLater();
+            for (const QByteArray &line : lines) {
+                const QList<QByteArray> words = line.simplified().split(' ');
+                bool number = false;
+                const double percent = words.size() == 3 ? words[2].toDouble(&number) : 0;
+                if (number && words[0] == m_output) emit seen(percent);
+            }
+        });
+        connect(socket, &QLocalSocket::errorOccurred, socket, [socket](QLocalSocket::LocalSocketError e) {
+            if (e != QLocalSocket::PeerClosedError) socket->deleteLater();
+        });
+        socket->connectToServer(m_path + QStringLiteral("/.socket.sock"));
+    }
+
+    QByteArray m_output, m_line;
+    QString m_path;
+    QLocalSocket m_events;
+    QTimer m_retry, m_soon;
+};
+
 // The keys of a game, while the desktop itself has the focus.
 //
 // A background never takes the keyboard from a window: the surface only accepts

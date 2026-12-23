@@ -745,6 +745,8 @@ Item {
       if (!explicitTarget && !root.requestedTab && !screensaver) pickingForRead.running = true
       fpsCounterRead.running = true
       energySaverRead.running = true
+      freezeRead.running = true
+      root.askModels()
       currentBothProc.running = true
     } else {
       themeBackgroundRead.running = true
@@ -1032,6 +1034,20 @@ Item {
   function toggleEnergySaver() {
     root.energySaver=!root.energySaver
     Quickshell.execDetached([root.scriptPath("bin/select"),"--energy-saver",root.energySaver ? "on" : "off"])
+  }
+  // Whether a background stops when windows leave only a strip of it.
+  property bool freeze: false
+  function toggleFreeze() {
+    root.freeze=!root.freeze
+    Quickshell.execDetached([root.scriptPath("bin/select"),"--freeze",root.freeze ? "on" : "off"])
+  }
+  // The native scenes' models, made ahead of the first time one is picked. Done
+  // already, the command ends at once.
+  property bool modelsAsked: false
+  function askModels() {
+    if (root.modelsAsked) return
+    root.modelsAsked=true
+    Quickshell.execDetached([root.scriptPath("bin/select"),"--models"])
   }
   // Whether applying a theme brings its background along.
   property bool themeBackground: true
@@ -1369,6 +1385,14 @@ Item {
   }
 
   Process {
+    id: freezeRead
+    command: [root.scriptPath("bin/select"),"--freeze-get"]
+    stdout: StdioCollector {
+      onStreamFinished: root.freeze=this.text.trim()==="1"
+    }
+  }
+
+  Process {
     id: energySaverRead
     command: [root.scriptPath("bin/select"),"--energy-saver-get"]
     stdout: StdioCollector {
@@ -1538,6 +1562,7 @@ Item {
     if (key >= Qt.Key_1 && key <= Qt.Key_9) { root.switchCategory(key - Qt.Key_1); return true }
     if (key === Qt.Key_F) { if (!event.isAutoRepeat) root.toggleFpsCounter(); return true }
     if (key === Qt.Key_E) { if (!event.isAutoRepeat) root.toggleEnergySaver(); return true }
+    if (key === Qt.Key_R) { if (!event.isAutoRepeat) root.toggleFreeze(); return true }
     if (root.amigaActive() && key === Qt.Key_L) { root.toggleAmigaLoop(); return true }
     if (root.amigaActive() && key === Qt.Key_M) { root.toggleAmigaMute(); return true }
     if (key === Qt.Key_Plus || key === Qt.Key_Equal || key === Qt.Key_Asterisk) {
@@ -1577,6 +1602,7 @@ Item {
     if (root.backgroundsMode) {
       list.push({ text: "F fps " + (root.fpsCounter ? "on" : "off"), color: root.fpsCounter ? on : off })
       list.push({ text: "E energy " + (root.energySaver ? "on" : "off"), color: root.energySaver ? on : off })
+      list.push({ text: "R freeze " + (root.freeze ? "on" : "off"), color: root.freeze ? on : off })
     }
     if (root.amigaActive()) {
       list.push({ text: "L loop " + (root.amigaLoop ? "on" : "off"), color: root.amigaLoop ? on : off })

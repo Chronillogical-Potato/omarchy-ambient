@@ -536,6 +536,57 @@ for line in inside clear forward smooth curious flees swims calms eats "thins ou
   assert "fish in a flock: $line" grep -qF "flock $line true" "$scratch/flock.log"
 done
 
+# ------------------------------------------------------------ ambient.kept
+mkdir -p "$scratch/keeps"
+cat >"$scratch/keeps/scene.qml" <<'QML'
+import QtQuick
+Item {
+    readonly property var thing: ambient.kept("thing", () => {
+        console.log("kept made");
+        return { positions: [Qt.vector3d(1.5, -2, 3), Qt.vector3d(0, 0.25, 1e6)], uv0s: [Qt.vector2d(0, 1)], indexes: [7, 0, 4000000000],
+            normals: [], name: "ñandú", at: Qt.vector2d(3, 4), mixed: [1, "two", true, null, [0.1]] };
+    })
+    Component.onCompleted: {
+        const t = thing, p = t.positions;
+        console.log("kept read", p.length, p[0].x, p[0].y, p[1].y, p[1].z, t.uv0s[0].y, t.indexes[0], t.indexes[1], t.indexes[2],
+            t.normals.length, t.name, t.at.y, JSON.stringify(t.mixed));
+    }
+}
+QML
+keeps() { # what the scene says when it runs
+  QT_FORCE_STDERR_LOGGING=1 QT_QPA_PLATFORM=offscreen timeout 60 "$QML_BIN" "$@" "$scratch/keeps/scene.qml" 2>&1 | grep -o 'kept .*'
+}
+kept_read='kept read 2 1.5 -2 0.25 1000000 1 7 0 4000000000 0 ñandú 4 [1,"two",true,null,[0.1]]'
+models=$XDG_CACHE_HOME/omarchy-ambient-qml/models/keeps
+model() { compgen -G "$models/thing.*.model"; }
+assert_eq "a model is made by another process and read whole" "$(keeps --poster "$scratch/keeps.png")" "kept made
+$kept_read
+$kept_read"
+assert_eq "and only read from then on" "$(keeps --poster "$scratch/keeps.png")" "$kept_read"
+first=$(model)
+truncate -s 60 "$first"
+assert_eq "a damaged model is made again" "$(keeps --poster "$scratch/keeps.png" | tail -1)" "$kept_read"
+assert_eq "and is whole again" "$(keeps --poster "$scratch/keeps.png")" "$kept_read"
+echo "// changed" >>"$scratch/keeps/scene.qml"
+keeps --models >/dev/null
+assert "a change to the scene makes its models again, and drops the old ones" \
+  bash -c '[[ $(wc -l <<<"$1") == 1 && $1 != "$2" ]]' _ "$(model)" "$first"
+# A file where the folder goes: not even root could write there.
+rm -f "$(model)" && rmdir "$models" && : >"$models"
+assert_eq "with nowhere to keep it, the scene makes it itself" "$(keeps --poster "$scratch/keeps.png")" "kept made
+$kept_read"
+rm -f "$models"
+# On its own, without the bundled scenes.
+mkdir -p "$scratch/solo/bin" "$scratch/solo/config/omarchy/ambient/sources"
+cp "$AMBIENT" "$scratch/solo/bin/"
+cp -r "$scratch/keeps" "$scratch/solo/config/omarchy/ambient/sources/keeps"
+ahead() { XDG_CONFIG_HOME=$scratch/solo/config OMARCHY_AMBIENT_QML_BIN=$1 "$scratch/solo/bin/omarchy-ambient" models; }
+ahead /bin/false
+assert "a scene whose models fail is tried again" test ! -e "$XDG_CACHE_HOME/omarchy-ambient-qml/models.made"
+ahead "$QML_BIN"
+assert "omarchy-ambient models makes them ahead of time" test -s "$(model)"
+assert_eq "so the scene never has to" "$(keeps --poster "$scratch/keeps.png")" "$kept_read"
+
 # ------------------------------------------------------------ The bundled Quick 3D scenes
 for conf in "$ROOT"/sources/*/scene.qml; do
   dir=${conf%/scene.qml}

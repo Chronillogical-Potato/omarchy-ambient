@@ -117,8 +117,9 @@ ones.
 - **Draw behind the windows, on the given output.** See the next section.
 - **Don't take input.** A background never gets keyboard focus.
 - **Expect to be frozen.** With `pause=stop`, the whole process group gets
-  SIGSTOP when the output is off or shows a fullscreen window, when the
-  session is locked, and on battery when it is set to `off`, then SIGCONT
+  SIGSTOP when the output is off or shows a fullscreen window, when windows
+  cover all of it (or all but a strip, with `omarchy-ambient freeze on`), when
+  the session is locked, and on battery when it is set to `off`, then SIGCONT
   when it is seen again. Most
   programs need nothing for this. Programs that measure time should cope with
   a sudden jump.
@@ -436,9 +437,10 @@ Every QML scene receives a root `ambient` object:
 | `ambient.theme` | Live map from `colors.toml`: `background`, `foreground`, `accent`, `cursor`, `color0`..`color15`, `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `mode` (`"dark"` / `"light"`). Updates live via `themeChanged` |
 | `ambient.settings` | Extra `key=value` entries from `source.conf` and `~/.config/omarchy/ambient/<id>.conf` (lowercased keys) |
 | `ambient.output`, `ambient.placement` | Target output name and `"background"` / `"screensaver"` |
-| `ambient.fps`, `ambient.onBattery` | Effective FPS limit (`0` = auto) and battery state |
+| `ambient.fps`, `ambient.onBattery` | Effective FPS limit (`0` = auto) and battery state. With the energy saver on it is 10 while windows leave less than 5 % of the background to be seen |
 | `ambient.width`, `ambient.height`, `ambient.scale` | Surface geometry and device pixel ratio |
 | `ambient.clampDelta(dt)`, `ambient.maxDelta` | Clamps frame delta time (default `0.1` s) so animations do not jump |
+| `ambient.kept(name, make)` | What the function `make` returns, worked out once and read from the cache since. See below |
 | `ambient.resumed(pauseSeconds)` | Signal emitted on `SIGCONT` after occlusion pause |
 | `ambient.tick(dt)`, `ambient.time` | Signal emitted once per frame at the frame rate in force (up to 60 with `fps=auto`), with `dt` already clamped, and the seconds of scene time so far. Animate from it rather than from a `NumberAnimation`: it is what makes `fps`, the battery limit and recordings work |
 | `ambient.drawn(dt)` | Signal emitted once per frame that reached the screen, with the seconds since the one before. `tick` can stay on time while the GPU is late, so judge speed by this one |
@@ -447,6 +449,24 @@ Every QML scene receives a root `ambient` object:
 | `ambient.gamepad` | The first game controller, hot-plugged: `connected`, `name`, `leftX`, `leftY`, `rightX`, `rightY` (-1..1, y up, dead zone applied), `leftTrigger`, `rightTrigger` (0..1), `held` (button names) and the signal `pressed(button)`: `a b x y l1 r1 l2 r2 l3 r3 select start up down left right`. Keyboards and mice are never opened |
 | `ambient.load.cpu` | How busy the CPU was over the last second, 0..1 |
 | `ambient.audio` | The music that is playing, all 0..1, smoothed and relative to how loud it has been lately: `level`, `bass`, `mid`, `treble`, `kick` (comes up within a tenth of a second on a beat and dies away), `energy` (the mood of the last seconds), `band(i)` for 16 bands from low to high, `spectrum` (the same as a `matrix4x4`: `spectrum[i / 4][i % 4]` in a shader), `playing`, and the signal `beat(strength)`. In silence everything is 0. It needs `pactl` and `parec` (`libpulse`) |
+
+A shape built point by point in JavaScript takes seconds, and leaves the engine
+with hundreds of megabytes it does not give back. `ambient.kept` has another
+process build it, the first time the scene runs, and keeps the result in
+`~/.cache/omarchy-ambient-qml/models`:
+
+```qml
+readonly property var body: ambient.kept("body", () => Car.body())
+```
+
+`make` may return numbers, strings, booleans, 2D, 3D and 4D vectors, and arrays
+and objects of them, and may not depend on the theme, the settings or anything
+else that changes while the name stays the same: put it in the name if it does, as
+in `"leaves-" + view.quality`. The lists `positions`, `normals`, `uv0s`, `uv1s`
+and `indexes` come back as lists of their own type, ready for a `ProceduralMesh`
+and read like arrays. A change to any script or `.qml` file of the scene makes
+its models again. `omarchy-ambient models` makes those of every scene ahead of
+time; the installer and the selector run it in the background.
 
 `ambient.keys` never takes the keyboard from a window. On Hyprland the surface
 accepts it only while no window is focused, and lets go as soon as one opens or

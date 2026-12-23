@@ -95,6 +95,9 @@ BATTERY_CONF=$CONFIG_DIR/battery.conf
 # Energy saver (on by default): lowers FPS when unfocused/behind windows or on battery.
 # Set to "off" (omarchy-ambient energy-saver off) for full FPS at all times.
 ENERGY_SAVER_CONF=$CONFIG_DIR/energy-saver
+# "on" (omarchy-ambient freeze on) stops a background that windows leave only a
+# strip of. It otherwise keeps moving while any part of it shows.
+FREEZE_CONF=$CONFIG_DIR/freeze
 # "off" keeps the background when the theme selector switches themes.
 THEME_BACKGROUND_CONF=$CONFIG_DIR/theme-background
 # The theme a background was carried into, and that background, so Omarchy does
@@ -488,7 +491,7 @@ qml_bin() {
 # and only when nothing else wants the processor, no scene makes anyone wait the
 # first time. Done already for these scenes and this runner, it ends at once.
 make_models() {
-  local bin id dir scene sum cache=${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient-qml scenes=()
+  local bin id dir scene sum all=true cache=${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient-qml scenes=()
   bin=$(qml_bin) || return 0
   while read -r id; do
     dir=$(source_dir "$id") || continue
@@ -510,9 +513,11 @@ make_models() {
   [[ $(cat "$cache/models.made" 2>/dev/null) == "$sum" ]] && return 0
   renice -n 19 -p $BASHPID >/dev/null 2>&1
   for scene in "${scenes[@]}"; do
-    timeout 120 "$bin" --models --scene "$scene" </dev/null >/dev/null 2>&1 7>&-
+    timeout 120 "$bin" --models --scene "$scene" </dev/null >/dev/null 2>&1 7>&- || all=false
   done
-  printf '%s\n' "$sum" >"$cache/models.made"
+  # One that fails for want of a package is tried again.
+  $all && printf '%s\n' "$sum" >"$cache/models.made"
+  return 0
 }
 
 # qml_command <id> <dir> <output> [preview-rect]: fills qml_run with the
@@ -1616,6 +1621,54 @@ set_energy_saver() {
   echo "$mode"
 }
 
+freeze_choice() {
+  local val=
+  [[ -r ${FREEZE_CONF:-} ]] && read -r val <"$FREEZE_CONF"
+  case ${val,,} in
+    on | 1 | true | yes) echo on ;;
+    *) echo off ;;
+  esac
+}
+
+# The plugin calls an output covered when less than min_visible percent of it
+# shows the background, and with 0 only when nothing does. Another number is
+# the user's own.
+apply_plugin_freeze() {
+  local want=0 now
+  [[ $(freeze_choice) == off ]] || want=5
+  now=$(hyprctl getoption plugin:ambient:min_visible -j 2>/dev/null) || return 0
+  [[ $now =~ \"int\":\ *([0-9]+) ]] || return 0
+  now=${BASH_REMATCH[1]}
+  [[ $now == [05] && $now != "$want" ]] || return 0
+  hyprctl eval "hl.config({ plugin = { ambient = { min_visible = $want } } })" >/dev/null 2>&1 ||
+    hyprctl keyword plugin:ambient:min_visible "$want" >/dev/null 2>&1 || true
+}
+
+set_freeze() {
+  local mode=${1:-status} temp
+  case ${mode,,} in
+    status | --get | '')
+      freeze_choice
+      return 0
+      ;;
+    toggle)
+      if [[ $(freeze_choice) == on ]]; then mode=off; else mode=on; fi
+      ;;
+    on | true | 1) mode=on ;;
+    off | false | 0) mode=off ;;
+    *)
+      echo "Usage: omarchy-ambient freeze [on|off|toggle|status]" >&2
+      exit 1
+      ;;
+  esac
+  mkdir -p "$CONFIG_DIR"
+  temp=$(mktemp "$FREEZE_CONF.XXXXXX")
+  printf '%s\n' "$mode" >"$temp"
+  mv -f "$temp" "$FREEZE_CONF"
+  apply_plugin_freeze
+  echo "$mode"
+}
+
 # A running background starts again to take the new choice: the scene reads
 # it once, when it starts.
 set_battery_mode() {
@@ -1833,19 +1886,20 @@ visible_outputs() {
     return
   fi
 
-  # Without the plugin: tiled windows hide an output when together they reach
+  # Without the plugin a fullscreen window hides an output. Told to freeze, so do
+  # tiled windows that together reach
   # its work area's edges but for the layout's own gaps and borders (their
   # bounding box is within 40 px of it each way) and fill that box (85 % of
   # it, so the gaps between them count as covered and a small pseudotiled
   # window, or a wide gaps_out, does not).
-  hyprctl -j --batch "monitors; workspaces; clients" | jq -rs '
+  hyprctl -j --batch "monitors; workspaces; clients" | jq -rs --arg freeze "$(freeze_choice)" '
     (.[0] // []) as $monitors | (.[1] // []) as $workspaces | (.[2] // []) as $clients
     | def ws_key:
         if (.id? != null and .id != 0) then ("id:" + (.id | tostring))
         elif ((.address? // "") | length) > 0 then ("addr:" + .address)
         else null end;
       def tiled_covers($wskey; $mw; $mh):
-        if $wskey == null then false
+        if $freeze != "on" or $wskey == null then false
         else
           [ $clients[]
             | select(((.workspace // {}) | ws_key) == $wskey and (.mapped != false) and (.hidden != true) and (.floating != true))
@@ -2349,6 +2403,7 @@ supervise() {
   if load_hyprland_plugin; then
     compositor=true
     apply_plugin_energy_saver || true
+    apply_plugin_freeze || true
     sync_ambient_state || true
   fi
 
@@ -2436,6 +2491,7 @@ supervise() {
         configreloaded\>\>*)
           if $compositor; then
             apply_plugin_energy_saver || true
+            apply_plugin_freeze || true
             sync_ambient_state || true
           fi
           ;;
@@ -3489,6 +3545,7 @@ status_verbose() {
   on_battery && on_battery=yes
   local es_line=
   energy_saver_off && es_line=$'energy_saver=off\n'
+  [[ $(freeze_choice) == off ]] || es_line+=$'freeze=on\n'
   printf 'source=%s\nchoice=%s\nengine=%s\ncompositor=%s\n%sbattery_mode=%s\n%son_battery=%s\n' \
     "$id" "$choice" "$engine" "$compositor" "$skipped" "$(battery_mode "$id" "$dir")" "$es_line" "$on_battery"
 
@@ -4626,7 +4683,7 @@ outro_cmd() {
   esac
 }
 
-usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | outro [on [speed]|off|status|speed|prepare|preview] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | theme-background [on|off|toggle|status] | theme-set [--keep-background] <theme> | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | models | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
+usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | outro [on [speed]|off|status|speed|prepare|preview] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | freeze [on|off|toggle|status] | theme-background [on|off|toggle|status] | theme-set [--keep-background] <theme> | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | models | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
 
 case $1 in
   list)
@@ -4653,6 +4710,9 @@ case $1 in
     ;;
   always-animate)
     set_always_animate "${2:-status}"
+    ;;
+  freeze)
+    set_freeze "${2:-status}"
     ;;
   models)
     make_models

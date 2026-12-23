@@ -24,6 +24,8 @@ View3D {
         target: ambient
         enabled: view.wanted === "auto" && view.quality > 0
         function onResumed(pause) { view._warmup = 2; }
+        // The frames counted so far were asked for at another rate.
+        function onFpsChanged() { view._frames = 0; view._span = 0; }
         // Frames that reached the screen, not ticks: see AmbientContext::setSurface.
         function onDrawn(dt) {
             // Hidden or paused, not slow.

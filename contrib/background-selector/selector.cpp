@@ -4014,6 +4014,13 @@ bool energy_saver_enabled(const SelectorEnv& env) {
     return !(v == "off" || v == "0" || v == "false" || v == "no");
 }
 
+bool freeze_enabled(const SelectorEnv& env) {
+    auto txt = read_file_opt(env.config / "freeze");
+    if (!txt) return false;
+    std::string v = to_lower(trim(*txt));
+    return v == "on" || v == "1" || v == "true" || v == "yes";
+}
+
 void open_carousel(const SelectorEnv& env, const std::string& method = "toggle", const std::string& arg = "") {
     // Probe without `-q` (and capture stdout so version isn't printed):
     // `omarchy-shell -q` exits 0 even on "Target not found.", which would
@@ -5181,6 +5188,16 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
 
     if ((args.size() == 1 || args.size() == 2) && args[0] == "--energy-saver") {
         run_cmd({env.ambient, "energy-saver", (args.size() == 2) ? args[1] : "toggle"});
+        return;
+    }
+
+    if ((args.size() == 1 || args.size() == 2) && args[0] == "--freeze") {
+        run_cmd({env.ambient, "freeze", (args.size() == 2) ? args[1] : "toggle"});
+        return;
+    }
+
+    if (args.size() == 1 && args[0] == "--freeze-get") {
+        std::cout << (freeze_enabled(env) ? "1\n" : "0\n");
         return;
     }
 

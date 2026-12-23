@@ -10,9 +10,9 @@ A live background is stopped with SIGSTOP whenever nobody can see it. Without th
 - the output shows a fullscreen window;
 - the session is locked.
 
-On a tiling desktop, windows usually cover the background edge to edge without being fullscreen. From `hyprctl clients` Ambient can only estimate that: it stops the scene when the tiled windows of the showing workspace reach the edges of the output's work area but for the layout's own gaps and borders (their bounding box is within 40 px of it each way) and fill at least 85 % of that box. Floating windows, bars, layers and translucency are beyond it, and Hyprland keeps redrawing the blur behind translucent windows over the scene.
+On a tiling desktop, windows usually cover the background edge to edge without being fullscreen, and leave only the gaps. A scene keeps moving in them, unless you choose to freeze it there: `omarchy-ambient freeze on`, or `R` in the selector. From `hyprctl clients` Ambient can only estimate when that is: it then stops the scene when the tiled windows of the showing workspace reach the edges of the output's work area but for the layout's own gaps and borders (their bounding box is within 40 px of it each way) and fill at least 85 % of that box. Floating windows, bars, layers and translucency are beyond it, and Hyprland keeps redrawing the blur behind translucent windows over the scene.
 
-The plugin runs inside Hyprland, which knows the answer exactly. It subtracts the windows on the workspaces that are showing, and the bars above them, and reports how much of each output is left. When less than `min_visible` percent shows (5 by default), Ambient stops the scene. Its last frame stays on screen, so the strip in the gaps looks the same.
+The plugin runs inside Hyprland, which knows the answer exactly. It subtracts the windows on the workspaces that are showing, and the bars above them, and reports how much of each output is left. When less than `min_visible` percent shows, Ambient stops the scene, and its last frame stays on screen. Ambient sets `min_visible` to 0 (stop only when nothing shows), or to the plugin's own 5 with `omarchy-ambient freeze on`; any other number you set stays.
 
 While a scene runs, the plugin also saves Hyprland work. Without it, every frame of a background makes Hyprland damage the whole output and mark the blur behind translucent windows and bars stale. A 120 Hz scene behind a blurred window then makes Hyprland redraw and blur the whole output 120 times a second. The plugin limits each frame's damage to the parts no opaque window hides (`clip_damage`), and lets the blur be recomputed at most `blur_fps` times a second (15 by default). It recomputes the blur only when the part of the frame that changed lands near a window that reads Hyprland's precomputed blur. A change far from every blurred window, or one hidden under opaque windows, makes no recompute.
 
@@ -71,7 +71,7 @@ The settings live in the plugin:
 hl.config({ plugin = { ambient = { min_visible = 5, see_through = false, clip_damage = true, blur_fps = 15, blur_fps_rest = 3, occlude_opacity = 95 } } })
 ```
 
-- `min_visible = 0` keeps a scene running whenever any part of it shows.
+- `min_visible = 0` keeps a scene running whenever any part of it shows. It follows `omarchy-ambient freeze` unless you set a number other than 0 and 5.
 - `see_through = true` lets translucent windows leave the background showing.
 - `clip_damage = false` lets each frame of a background damage the whole output, as Hyprland does by default.
 - `blur_fps` is the most times a second that a background may make Hyprland recompute the blur behind translucent surfaces, from 0 to 240 (15 by default). `0` recomputes it on every frame, as Hyprland does by default.

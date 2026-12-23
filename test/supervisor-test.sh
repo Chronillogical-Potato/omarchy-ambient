@@ -121,6 +121,7 @@ echo "background>>background" >&9
 assert "supervisor exits cleanly" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
 rm -f "$scratch/ambient.txt"
 
+"$AMBIENT" freeze on >/dev/null
 # The same without the plugin: a background started from a tiled terminal is
 # covered from its first moment, and still has to paint a first frame before
 # SIGSTOP, or the gaps between the windows keep the old wallpaper.
@@ -268,6 +269,7 @@ mv "$scratch/stubs/hyprctl.real" "$scratch/stubs/hyprctl"
 echo "background>>background" >&9
 assert "supervisor exits cleanly after tiled fallback checks" eventually bash -c "! kill -0 $supervisor 2>/dev/null"
 rm -f "$scratch/clients.json"
+"$AMBIENT" freeze off >/dev/null
 
 # status --verbose, for people; the plain status stays the one line the
 # selector reads.

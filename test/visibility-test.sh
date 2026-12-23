@@ -5,7 +5,7 @@
 
 source "$(dirname "$0")/lib.sh"
 
-eval "$(sed -n '/^on_battery() {/,/^}/p; /^screensaver_running() {/,/^}/p; /^compositor_view() {/,/^}/p; /^load_hyprland_plugin() {/,/^}/p; /^visible_outputs() {/,/^}/p' "$AMBIENT")"
+eval "$(sed -n '/^on_battery() {/,/^}/p; /^screensaver_running() {/,/^}/p; /^compositor_view() {/,/^}/p; /^load_hyprland_plugin() {/,/^}/p; /^visible_outputs() {/,/^}/p; /^freeze_choice() {/,/^}/p; /^apply_plugin_freeze() {/,/^}/p' "$AMBIENT")"
 POWER_SUPPLIES=$OMARCHY_AMBIENT_POWER_SUPPLIES
 SCREENSAVER_LOCK=$XDG_RUNTIME_DIR/screensaver
 battery_mode=off placement=background
@@ -117,6 +117,7 @@ rm "$scratch/ambient.txt"
 # DP-1  logical work area = 1920 x (1080 - 28) = 1920 x 1052 at 1280,28
 placement=background
 battery_mode=20fps
+FREEZE_CONF=$XDG_CONFIG_HOME/omarchy/ambient/freeze
 edp='{"name":"eDP-1","width":2560,"height":1600,"scale":2,"reserved":[0,30,0,0],"dpmsStatus":true,"activeWorkspace":{"id":1}}'
 dp='{"name":"DP-1","x":1280,"width":1920,"height":1080,"scale":1,"reserved":[0,28,0,0],"dpmsStatus":true,"activeWorkspace":{"id":2}}'
 monitors "[$edp,$dp]"
@@ -128,6 +129,10 @@ floating() { tiled "$@" | sed 's/"floating":false/"floating":true/'; }
 # 2 x 621 x 746 = 926532 of 985600: 94.0 % of the work area, which the gaps
 # and borders alone keep under the 95 % a plain sum of areas would ask for.
 clients "[$(tiled 1 12 42 621 746),$(tiled 1 647 42 621 746)]"
+assert_eq "a background keeps moving in the gaps between tiled windows" "$(visible)" "eDP-1 DP-1 "
+assert_eq "omarchy-ambient freeze is off until told otherwise" "$("$AMBIENT" freeze)" "off"
+assert_eq "omarchy-ambient freeze toggle turns it on" "$("$AMBIENT" freeze toggle)" "on"
+assert_eq "and it is remembered" "$(freeze_choice)" "on"
 assert_eq "two tiled windows hide their output, gaps and borders or not" "$(visible)" "DP-1 "
 
 # 4 x 941 x 507 = 1908348 of 2019840: 94.48 %.
@@ -182,5 +187,19 @@ assert_eq "rotated monitor (transform % 2 == 1) swaps width/height for work area
 monitors "[$edp,$dp]"
 rm -f "$scratch/clients.json"
 assert_eq "a hyprctl that answers without clients hides nothing" "$(visible)" "eDP-1 DP-1 "
+
+# The plugin decides by its min_visible, which follows the choice.
+min_visible() { # <what the plugin has>: what it is told
+  : >"$scratch/told"
+  stub hyprctl 'case "$*" in getoption*) echo "{\"option\": \"plugin:ambient:min_visible\", \"int\": '"$1"', \"set\": false }" ;; eval*) echo "$*" >>"'"$scratch"'/told" ;; esac'
+  apply_plugin_freeze
+  grep -o "min_visible = [0-9]*" "$scratch/told"
+}
+assert_eq "freezing, the plugin already stops at its 5 percent" "$(min_visible 5)" ""
+assert_eq "freezing again, it is told so" "$(min_visible 0)" "min_visible = 5"
+"$AMBIENT" freeze off >/dev/null
+assert_eq "not freezing, it goes on while any part shows" "$(min_visible 5)" "min_visible = 0"
+assert_eq "a number of the user's own stays" "$(min_visible 12)" ""
+assert "a word it does not know is refused" bash -c "! '$AMBIENT' freeze maybe 2>/dev/null"
 
 finish_tests

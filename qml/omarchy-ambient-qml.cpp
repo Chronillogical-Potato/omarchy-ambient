@@ -903,6 +903,11 @@ public:
         m_freeKeyboard = freeKeyboard;
         attachPointer();
         attachKeys();
+        // With the energy saver, a strip between windows does not need every frame.
+        if (live && !m_sight && m_placement == QLatin1String("background") && qgetenv("OMARCHY_AMBIENT_ENERGY_SAVER") != "0") {
+            m_sight = new AmbientSight(m_output, this);
+            connect(m_sight, &AmbientSight::seen, this, [this](double percent) { setStrip(percent < STRIP_PERCENT); });
+        }
         // From the render thread. `tick` cannot tell that the GPU is late: where a
         // timer paces it, it stays on time while the frames do not.
         if (live && window) {
@@ -934,10 +939,9 @@ public:
     }
 
     int fps() const {
-        if (m_onBattery && m_batteryMode == QLatin1String("20fps")) {
-            if (m_baseFps == 0 || m_baseFps > 20) return 20;
-        }
-        return m_baseFps;
+        int most = m_strip ? STRIP_FPS : 0;
+        if (most == 0 && m_onBattery && m_batteryMode == QLatin1String("20fps")) most = 20;
+        return most > 0 && (m_baseFps == 0 || m_baseFps > most) ? most : m_baseFps;
     }
 
     // See ModelStore: what `make` gives, made once and read from the cache since.
@@ -1024,6 +1028,15 @@ private slots:
     }
 
 private:
+    static constexpr int STRIP_FPS = 10;
+    static constexpr double STRIP_PERCENT = 5;
+
+    void setStrip(bool strip) {
+        const int before = fps();
+        m_strip = strip;
+        if (fps() != before) emit fpsChanged();
+    }
+
     void attachPointer() {
         if (m_pointer && m_window && m_live) m_pointer->attach(m_window, m_globalRect, true);
     }
@@ -1107,6 +1120,8 @@ private:
 
     AmbientPointer *m_pointer = nullptr;
     AmbientKeys *m_keys = nullptr;
+    AmbientSight *m_sight = nullptr;
+    bool m_strip = false;
     AmbientGamepad *m_gamepad = nullptr;
     AmbientLoad *m_load = nullptr;
     AmbientAudio *m_audio = nullptr;

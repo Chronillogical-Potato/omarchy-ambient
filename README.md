@@ -402,6 +402,18 @@ omarchy-ambient screensaver --get         # the selected one, or "text"
 omarchy-ambient screensaver --set text    # back to Omarchy's own
 ```
 
+### Behind windows
+
+```sh
+omarchy-ambient freeze on                 # stop while windows leave only the gaps
+omarchy-ambient freeze off                # keep moving in the gaps (the default)
+```
+
+`R` in the background selector does the same. Where nothing of a background can
+be seen (a fullscreen window, the lock screen, a screen that is off) it always
+stops, and with the energy saver on (`E`) native scenes draw 10 frames a second
+in the gaps.
+
 ### On battery
 
 ```sh
