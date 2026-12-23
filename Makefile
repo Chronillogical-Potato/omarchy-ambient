@@ -266,7 +266,7 @@ $(QML_MOC): $(QML_SRC) | $(BUILD)
 $(QML_HDR_MOC): $(BUILD)/moc_%.cpp: qml/%.h | $(BUILD)
 	$(QT_LIBEXEC)/moc $(shell pkg-config --cflags $(QML_MODULES) 2>/dev/null) -p ../qml $< -o $@
 
-$(QML_BIN): $(QML_SRC) $(QML_HDR) $(QML_MOC) $(QML_HDR_MOC) | $(BUILD)
+$(QML_BIN): $(QML_SRC) $(QML_HDR) qml/model_store.h $(QML_MOC) $(QML_HDR_MOC) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -std=c++17 -fPIC -Wall -Wextra -Wno-unused-parameter -I$(BUILD) $(shell pkg-config --cflags $(QML_MODULES)) $(QML_SRC) -o $@ $(LDFLAGS) -Wl,--as-needed $(shell pkg-config --libs $(QML_MODULES)) -lLayerShellQtInterface
 	@if command -v readelf >/dev/null 2>&1 && readelf -d $@ | grep NEEDED | grep -Eq 'Qt6Quick3D|libpython'; then \
 		echo "$@ must not link Qt6Quick3D or Python:" >&2; \

@@ -48,8 +48,8 @@ Item {
         { x: 20.5, z: -3.0, size: 0.112, turn: 70 }, { x: 20.8, z: 14.6, size: 0.120, turn: 160 }, { x: -20.8, z: -2.2, size: 0.115, turn: 20 },
         { x: -21.5, z: 6.8, size: 0.105, turn: 250 }, { x: 3.4, z: 24.0, size: 0.112, turn: 310 }, { x: -6.0, z: 24.5, size: 0.118, turn: 95 }
     ]
-    readonly property var grown: Tree.grow(0.9, 11)
-    readonly property var sparse: Tree.grow(0.2, 5)
+    readonly property var grown: ambient.kept("tree", () => Tree.grow(0.9, 11))
+    readonly property var sparse: ambient.kept("tree-far", () => Tree.grow(0.2, 5))
     // The blossoms of each, in the world.
     property var buds: []
 
@@ -229,7 +229,7 @@ Item {
             for (let i = 0, k = 0; i < from.length; i += 4) { const p = from[i]; out[k++] = t.x + p.x * c + p.z * s; out[k++] = p.y * t.size; out[k++] = t.z + p.z * c - p.x * s; }
             return out;
         });
-        roof = Car.roofline(hull.shape);
+        roof = ambient.kept("roof", () => Car.roofline(hull.shape));
         // It has been going on for a while when the scene opens.
         for (let k = 0; k < 900; ++k) {
             const t = k % 4, all = buds[t], i = Math.floor(Math.random() * all.length / 3) * 3;
@@ -326,10 +326,10 @@ Item {
         id: view
         // The first frame has no meshes yet.
         opacity: Math.max(0, Math.min(1, (ambient.time - 0.4) / 0.9))
-        Shape { id: hull; shape: Car.body() }
-        Shape { id: fittings; shape: Car.parts() }
-        Shape { id: frontWheel; shape: Car.wheel(0.335, 0.255, 0.02) }
-        Shape { id: rearWheel; shape: Car.wheel(0.355, 0.335, 0.10) }
+        Shape { id: hull; shape: ambient.kept("body", () => Car.body()) }
+        Shape { id: fittings; shape: ambient.kept("parts", () => Car.parts()) }
+        Shape { id: frontWheel; shape: ambient.kept("wheel-front", () => Car.wheel(0.335, 0.255, 0.02)) }
+        Shape { id: rearWheel; shape: ambient.kept("wheel-rear", () => Car.wheel(0.355, 0.335, 0.10)) }
         Shape { id: wood; shape: scene.grown.wood }
         Shape { id: blossom; shape: scene.grown.bloom }
         Shape { id: farWood; shape: scene.sparse.wood }
@@ -440,19 +440,19 @@ Item {
             materials: Lit { property vector4d car: Qt.vector4d(scene.parked.x, scene.parked.z, Math.cos(scene.heading), Math.sin(scene.heading)); fragmentShader: "ground.frag" }
         }
         Model {
-            geometry: Shape { shape: Villa.build() }
+            geometry: Shape { shape: ambient.kept("villa", () => Villa.build()) }
             materials: Lit { cullMode: Material.NoCulling; property TextureInput mask: TextureInput { texture: LogoMask {} } fragmentShader: "villa.frag" }
         }
         Model {
-            geometry: Shape { shape: Villa.spray() }
+            geometry: Shape { shape: ambient.kept("spray", () => Villa.spray()) }
             materials: Lit { cullMode: Material.NoCulling; fragmentShader: "spray.frag" }
         }
         Model {
-            geometry: Shape { shape: Villa.leaves([0.6, 1, 1.4][view.quality]) }
+            geometry: Shape { shape: ambient.kept("leaves-" + view.quality, () => Villa.leaves([0.6, 1, 1.4][view.quality])) }
             materials: Lit { cullMode: Material.NoCulling; vertexShader: "leaf.vert"; fragmentShader: "leaf.frag" }
         }
         Model {
-            geometry: Shape { shape: Villa.lawn([0.5, 1, 1.6][view.quality]) }
+            geometry: Shape { shape: ambient.kept("lawn-" + view.quality, () => Villa.lawn([0.5, 1, 1.6][view.quality])) }
             castsShadows: false
             materials: Lit { cullMode: Material.NoCulling; vertexShader: "grass.vert"; fragmentShader: "grass.frag" }
         }
@@ -498,7 +498,7 @@ Item {
                 }
             }
             Model {
-                geometry: Shape { shape: Car.glass() }
+                geometry: Shape { shape: ambient.kept("glass", () => Car.glass()) }
                 castsShadows: false
                 materials: Lit {
                     shadingMode: CustomMaterial.Unshaded

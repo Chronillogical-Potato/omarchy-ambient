@@ -35,7 +35,7 @@ Item {
         [-3.4, -5.5, 2.5, 1.9, 0], [-6.2, -3.4, 1.6, 1.2, 1], [12.0, -6.0, 2.7, 2.3, 2], [14.2, -4.0, 1.7, 1.2, 3],
         [-1.6, -8.6, 1.5, 1.3, 4], [8.2, -3.6, 1.3, 0.9, 5], [-15.6, -2.4, 2.1, 1.5, 6], [18.0, -7.0, 2.4, 2.6, 7], [0.9, -5.2, 0.75, 0.5, 8]
     ]
-    readonly property var tree: Garden.tree([0.6, 1, 1.5][view.quality])
+    readonly property var tree: ambient.kept("tree-" + view.quality, () => Garden.tree([0.6, 1, 1.5][view.quality]))
     readonly property vector3d trunk: Qt.vector3d(-11, Garden.ground(-11, -6) - 0.5, -6)
 
     function drop() { shoal.feed(Qt.vector3d(finger.x, Math.min(8.4, finger.y), finger.z), 7); }
@@ -128,7 +128,7 @@ Item {
         // Height and radius of the eye.
         property vector2d eye: Qt.vector2d(0.05, 0.075)
         readonly property int first: { let n = 0; for (let k = 0; k < kind; ++k) n += shoal.groups[k].count; return n; }
-        geometry: Shape { shape: Fish.build(sort.figure) }
+        geometry: Shape { shape: ambient.kept("fish-" + sort.kind, () => Fish.build(sort.figure)) }
         instancing: Copies { instanceCount: shoal.groups[sort.kind].count }
         materials: Wet {
             cullMode: Material.NoCulling
@@ -176,25 +176,25 @@ Item {
             materials: Wet { cullMode: Material.FrontFaceCulling; depthDrawMode: Material.NeverDepthDraw; vertexShader: "open.vert"; fragmentShader: "open.frag" }
         }
         Model {
-            geometry: Shape { shape: Garden.sheet() }
+            geometry: Shape { shape: ambient.kept("sand", () => Garden.sheet()) }
             materials: Wet { cullMode: Material.NoCulling; vertexShader: "ground.vert"; fragmentShader: "ground.frag" }
         }
         Model {
-            geometry: Shape { shape: Garden.tuft() }
+            geometry: Shape { shape: ambient.kept("tuft", () => Garden.tuft()) }
             instancing: Copies { instanceCount: [3500, 8000, 14000][view.quality] }
             materials: Wet { cullMode: Material.NoCulling; vertexShader: "grass.vert"; fragmentShader: "grass.frag" }
         }
         Model {
-            geometry: Shape { shape: Garden.ribbon(16) }
+            geometry: Shape { shape: ambient.kept("ribbon", () => Garden.ribbon(16)) }
             instancing: Copies { instanceCount: [110, 200, 300][view.quality] }
             materials: Wet { cullMode: Material.NoCulling; property int kind: 0; vertexShader: "plant.vert"; fragmentShader: "plant.frag" }
         }
         Model {
-            geometry: Shape { shape: Garden.stem() }
+            geometry: Shape { shape: ambient.kept("stem", () => Garden.stem()) }
             instancing: Copies { instanceCount: [110, 200, 300][view.quality] }
             materials: Wet { cullMode: Material.NoCulling; property int kind: 1; vertexShader: "plant.vert"; fragmentShader: "plant.frag" }
         }
-        Shape { id: boulder; shape: Garden.ball() }
+        Shape { id: boulder; shape: ambient.kept("boulder", () => Garden.ball()) }
         Repeater3D {
             model: scene.stones
             Model {

@@ -41,7 +41,7 @@ Item {
         wind = 1.6;
     }
 
-    Component.onCompleted: tree = Tree.grow(1.9)
+    Component.onCompleted: tree = ambient.kept("tree", () => Tree.grow(1.9))
 
     ThemeColors { id: themed }
 

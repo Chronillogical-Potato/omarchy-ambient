@@ -320,7 +320,7 @@ uninstall() {
   unbind_shortcut
   rm -rf "${config:?}/omarchy/plugins/$plugin_id" "$selector" "${cache:?}/omarchy/ambient-selector" "${cache:?}/omarchy-ttfx-layer"
   if ! $ambient_stays; then
-    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient"
+    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient" "${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient-qml"
     rmdir "$data/omarchy-ambient/vibes" "$data/omarchy-ambient/video" "$data/omarchy-ambient/ttfx" "$data/omarchy-ambient/screensaver" "$data/omarchy-ambient" 2>/dev/null || true
   fi
   rm -f "$bindir/omarchy-ambient-select" "$bindir/omarchy-ambient-background-select"
@@ -568,6 +568,8 @@ if $first || [[ $("$bindir/omarchy-ambient" installed 2>/dev/null) == menu=yes* 
   "$bindir/omarchy-ambient" install >/dev/null 2>&1 || say "Could not add the menu rows: run omarchy-ambient install."
 fi
 "$bindir/omarchy-ambient-select" --warm-cache >/dev/null 2>&1 || true
+# In the background: a scene picked before its models are made makes them itself.
+setsid "$bindir/omarchy-ambient" models </dev/null >/dev/null 2>&1 &
 
 say ""
 say "Installed $(<"$b/VERSION")."

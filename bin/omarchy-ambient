@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # omarchy:summary=Run a live program (screensaver, Amiga demo, game...) as the background or the screensaver
-# omarchy:args=list [background|screensaver] | start <source> [choice] | stop | enable | disable | owe-takeover [on|off|status] | status [--verbose] | run <source> [choice] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|off | --available] | selector [enable | disable] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]
+# omarchy:args=list [background|screensaver] | start <source> [choice] | stop | enable | disable | owe-takeover [on|off|status] | status [--verbose] | run <source> [choice] | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|off | --available] | selector [enable | disable] | install | remove | installed | check <source-dir> | models | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]
 # omarchy:examples=omarchy-ambient start screensaver
 
 # A live background is a program drawing behind the windows instead of a still
@@ -481,6 +481,38 @@ qml_bin() {
     [[ -n $candidate && -x $candidate ]] && echo "$candidate" && return 0
   done
   return 1
+}
+
+# The native scenes keep the models they work out in the cache (ambient.kept in
+# docs/creating-sources.md): made here ahead of time, one scene after the other
+# and only when nothing else wants the processor, no scene makes anyone wait the
+# first time. Done already for these scenes and this runner, it ends at once.
+make_models() {
+  local bin id dir scene sum cache=${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient-qml scenes=()
+  bin=$(qml_bin) || return 0
+  while read -r id; do
+    dir=$(source_dir "$id") || continue
+    for scene in "$dir/scene.qml" "$dir/main.qml" "$dir/$id.qml"; do
+      [[ -f $scene ]] || continue
+      grep -qE 'ambient\.kept|LogoGeometry' "${scene%/*}"/*.qml && scenes+=("$scene")
+      break
+    done
+  done < <(source_ids)
+  ((${#scenes[@]} > 0)) || return 0
+  sum=$(
+    for dir in "${bin%/*}/qml-modules/Omarchy/Ambient" "${bin%/*}/../qml/modules/Omarchy/Ambient" "${scenes[@]%/*}"; do
+      printf '%s\n' "$dir"/*.qml "$dir"/*.js
+    done | cat - <(printf '%s\n' "$bin") | xargs -d '\n' stat -Lc '%n %s %Y' 2>/dev/null | sha256sum
+  )
+  ensure_dir "$cache"
+  exec 7>"$cache/models.lock"
+  flock -n 7 || return 0
+  [[ $(cat "$cache/models.made" 2>/dev/null) == "$sum" ]] && return 0
+  renice -n 19 -p $BASHPID >/dev/null 2>&1
+  for scene in "${scenes[@]}"; do
+    timeout 120 "$bin" --models --scene "$scene" </dev/null >/dev/null 2>&1 7>&-
+  done
+  printf '%s\n' "$sum" >"$cache/models.made"
 }
 
 # qml_command <id> <dir> <output> [preview-rect]: fills qml_run with the
@@ -4594,7 +4626,7 @@ outro_cmd() {
   esac
 }
 
-usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | outro [on [speed]|off|status|speed|prepare|preview] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | theme-background [on|off|toggle|status] | theme-set [--keep-background] <theme> | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
+usage="Usage: omarchy-ambient list [background|screensaver] | start <source> [choice] | set-background|set <file> | next | current | refresh | stop | pause | resume | restore | enable | disable | owe-takeover [on|off|status] | outro [on [speed]|off|status|speed|prepare|preview] | status [--verbose|--json] | config | render-status | render <json> | intro ... | warm | run <source> [choice] | always-animate [on|off|status] | energy-saver [on|off|toggle|status] | theme-background [on|off|toggle|status] | theme-set [--keep-background] <theme> | screensaver [--get | --set <source> | <source> [choice]] | battery [--get | --set full|20fps|poster|off | --available] | install | remove | installed | check <source-dir> | models | layer <command...> | web [--poster <file> [seconds]] | preview <source> <output> <x,y,width,height> [skew]"
 
 case $1 in
   list)
@@ -4621,6 +4653,9 @@ case $1 in
     ;;
   always-animate)
     set_always_animate "${2:-status}"
+    ;;
+  models)
+    make_models
     ;;
   energy-saver)
     set_energy_saver "${2:-status}"

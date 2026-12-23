@@ -1,5 +1,6 @@
 #include "ambient_input.h"
 #include "flock.h"
+#include "model_store.h"
 
 #include <QAbstractAnimation>
 #include <QColor>
@@ -45,6 +46,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <malloc.h>
 #include <memory>
 #include <string>
 #include <sys/stat.h>
@@ -554,6 +556,7 @@ struct Options {
     int sizeH = 0;
     bool checkMode = false;
     bool printPackages = false;
+    bool modelsMode = false;
     bool previewMode = false;
 };
 
@@ -589,6 +592,7 @@ void printUsage() {
               << "  --on-battery <mode>       Battery policy (full | 20fps | off | poster)\n"
               << "  --check [scene.qml]       Verify runtime and scene QML module imports\n"
               << "  --print-packages          With --check, print missing Arch packages on stdout\n"
+              << "  --models                  Make the models the scene keeps in the cache and exit\n"
               << "  --poster <out.png>        Render an offscreen frame to PNG and exit\n"
               << "  --poster-ms <ms>          Settle delay before grabbing poster (default: 150)\n"
               << "  --frames <N>              Write N raw RGBA frames to stdout, --fps apart, starting\n"
@@ -628,6 +632,8 @@ bool parseArgs(int argc, char *argv[], Options &opt) {
             std::exit(0);
         } else if (arg == QLatin1String("--scene")) {
             if (!nextVal(opt.scenePath)) return false;
+        } else if (arg == QLatin1String("--models")) {
+            opt.modelsMode = true;
         } else if (arg == QLatin1String("--output")) {
             if (!nextVal(opt.output)) return false;
         } else if (arg == QLatin1String("--layer")) {
@@ -934,6 +940,13 @@ public:
         return m_baseFps;
     }
 
+    // See ModelStore: what `make` gives, made once and read from the cache since.
+    void openModels(QJSEngine *engine, const QString &scene, const QString &modules, bool making) {
+        m_engine = engine;
+        m_models.open(scene, modules, making);
+    }
+    Q_INVOKABLE QJSValue kept(const QString &name, const QJSValue &make) { return m_models.kept(m_engine, name, make); }
+
     Q_INVOKABLE double clampDelta(double dt) const {
         if (std::isnan(dt) || dt < 0.0) return 0.0;
         return std::min(dt, m_maxDelta);
@@ -1097,6 +1110,8 @@ private:
     AmbientGamepad *m_gamepad = nullptr;
     AmbientLoad *m_load = nullptr;
     AmbientAudio *m_audio = nullptr;
+    ModelStore m_models;
+    QJSEngine *m_engine = nullptr;
     QPointer<QQuickWindow> m_window;
     QRect m_globalRect;
     bool m_live = false;
@@ -1268,7 +1283,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    const bool posterMode = !opt.posterPath.isEmpty() || opt.frames > 0;
+    const bool posterMode = !opt.modelsMode && (!opt.posterPath.isEmpty() || opt.frames > 0);
+    if (opt.modelsMode) qputenv("QT_QPA_PLATFORM", "offscreen");
     if (posterMode && qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
         // Qt's offscreen platform only has the software renderer, which leaves a
         // View3D empty. In a session, draw on the GPU into a texture instead;
@@ -1337,6 +1353,7 @@ int main(int argc, char *argv[]) {
     engine.addImportPath(QFileInfo(resolvedScene).absolutePath());
     const QString sharedModules = sharedModuleDir();
     if (!sharedModules.isEmpty()) engine.addImportPath(sharedModules);
+    ambient.openModels(&engine, resolvedScene, sharedModules, opt.modelsMode);
     engine.rootContext()->setContextProperty(QStringLiteral("ambient"), &ambient);
 
     QQmlComponent component(&engine, QUrl::fromLocalFile(resolvedScene));
@@ -1354,6 +1371,27 @@ int main(int argc, char *argv[]) {
         }
         return 1;
     }
+
+    // The scene has asked for its models by now, and nothing is to be drawn: only those
+    // of the other qualities are left (GovernedView), for when it steps down.
+    if (opt.modelsMode) {
+        QList<QObject *> all = rootObj->findChildren<QObject *>();
+        all.prepend(rootObj.get());
+        for (QObject *view : std::as_const(all)) {
+            if (!QByteArrayView(view->metaObject()->className()).startsWith("GovernedView")) continue;
+            const int now = view->property("quality").toInt();
+            for (int quality = 0; quality < 3; ++quality)
+                if (quality != now) view->setProperty("quality", quality);
+        }
+        return 0;
+    }
+
+    // What loading left behind goes back to the system: neither the engine nor the
+    // allocator would do it by themselves in a scene that makes little garbage.
+    QTimer::singleShot(3000, &engine, [&engine]() {
+        engine.collectGarbage();
+        ::malloc_trim(0);
+    });
 
     std::unique_ptr<QQuickWindow> ownedWindow;
     QQuickWindow *window = qobject_cast<QQuickWindow *>(rootObj.get());

@@ -5184,6 +5184,11 @@ void run_cli(SelectorEnv& env, std::vector<std::string> args) {
         return;
     }
 
+    if (args.size() == 1 && args[0] == "--models") {
+        run_cmd({env.ambient, "models"});
+        return;
+    }
+
     if (args.size() == 1 && args[0] == "--energy-saver-get") {
         std::cout << (energy_saver_enabled(env) ? "1\n" : "0\n");
         return;

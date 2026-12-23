@@ -26,7 +26,7 @@ Item {
     // The lantern hangs in the water: it follows the hand with some weight.
     property vector3d lamp: Qt.vector3d(20, 14, 8)
     property vector3d drift: Qt.vector3d(0, 0, 0)
-    readonly property var ruins: Ruins.build()
+    readonly property var ruins: ambient.kept("ruins", () => Ruins.build())
 
     function carry(dt) {
         const tall = Math.tan(camera.fieldOfView * Math.PI / 360), at = camera.scenePosition;
@@ -187,17 +187,17 @@ Item {
             materials: Wet { property int kind: 1; property TextureInput field: TextureInput { texture: LogoSdf {} } vertexShader: "stone.vert"; fragmentShader: "stone.frag" }
         }
         Model {
-            geometry: Shape { shape: Ruins.ribbon(16) }
+            geometry: Shape { shape: ambient.kept("ribbon", () => Ruins.ribbon(16)) }
             instancing: Copies { instanceCount: [90, 180, 260][view.quality] }
             materials: Wet { cullMode: Material.NoCulling; vertexShader: "kelp.vert"; fragmentShader: "kelp.frag" }
         }
         Model {
-            geometry: Shape { shape: Fish.build({ deep: 0.24, peak: 0.60, thick: 0.50, tail: 0.50, fork: 0.65, dorsal: [0.05, -0.25, 0.15, 0.18], fine: 8 }) }
+            geometry: Shape { shape: ambient.kept("fish", () => Fish.build({ deep: 0.24, peak: 0.60, thick: 0.50, tail: 0.50, fork: 0.65, dorsal: [0.05, -0.25, 0.15, 0.18], fine: 8 })) }
             instancing: Copies { instanceCount: shoal.groups[0].count }
             materials: Swimmer {}
         }
         Model {
-            geometry: Shape { shape: Ruins.manta() }
+            geometry: Shape { shape: ambient.kept("manta", () => Ruins.manta()) }
             instancing: Copies { instanceCount: shoal.groups[1].count }
             materials: Swimmer { kind: 1; first: shoal.groups[0].count }
         }

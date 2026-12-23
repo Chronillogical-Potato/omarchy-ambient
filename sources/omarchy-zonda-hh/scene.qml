@@ -548,14 +548,14 @@ Item {
         id: view
         // The first frame has no meshes yet.
         opacity: Math.max(0, Math.min(1, (scene.age - 0.4) / 0.9))
-        readonly property var skins: Car.skins()
+        readonly property var skins: ambient.kept("skins", () => Car.skins())
         Shape { id: hull; shape: view.skins.whole }
         Shape { id: edges; shape: view.skins.cut }
-        Shape { id: fittings; shape: Car.parts() }
-        Shape { id: beside; shape: Track.road(true) }
-        Shape { id: ahead; shape: Track.road(false) }
-        Shape { id: front; shape: Car.wheel(0.335, 0.255, 0.02) }
-        Shape { id: rear; shape: Car.wheel(0.355, 0.335, 0.10) }
+        Shape { id: fittings; shape: ambient.kept("parts", () => Car.parts()) }
+        Shape { id: beside; shape: ambient.kept("road-near", () => Track.road(true)) }
+        Shape { id: ahead; shape: ambient.kept("road-far", () => Track.road(false)) }
+        Shape { id: front; shape: ambient.kept("wheel-front", () => Car.wheel(0.335, 0.255, 0.02)) }
+        Shape { id: rear; shape: ambient.kept("wheel-rear", () => Car.wheel(0.355, 0.335, 0.10)) }
 
         environment: Lens { colors: themed; quality: view.quality; glow: 0.88 + 0.10 * scene.beat; vignetteStrength: 26; vignetteRadius: 0.36 }
 
@@ -606,7 +606,7 @@ Item {
             }
         }
         Model {
-            geometry: Shape { shape: Track.walls() }
+            geometry: Shape { shape: ambient.kept("walls", () => Track.walls()) }
             castsShadows: false
             materials: Lit { shadingMode: CustomMaterial.Unshaded; cullMode: Material.NoCulling; property real curve: scene.swing[2]; vertexShader: "road.vert"; fragmentShader: "wall.frag" }
         }
@@ -683,7 +683,7 @@ Item {
                     }
                 }
                 Model {
-                    geometry: Shape { shape: Car.glass() }
+                    geometry: Shape { shape: ambient.kept("glass", () => Car.glass()) }
                     castsShadows: false
                     materials: Glow { vertexShader: "glass.vert"; fragmentShader: "glass.frag" }
                 }
@@ -691,7 +691,7 @@ Item {
         }
 
         Model {
-            geometry: Shape { shape: Track.trails() }
+            geometry: Shape { shape: ambient.kept("trails", () => Track.trails()) }
             castsShadows: false
             materials: Glow { property matrix4x4 past: scene.past; vertexShader: "trail.vert"; fragmentShader: "trail.frag" }
         }

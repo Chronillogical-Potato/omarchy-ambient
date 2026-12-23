@@ -17,7 +17,8 @@ ProceduralMesh {
     property bool plain: false
 
     Component.onCompleted: {
-        const g = plain ? Logo.slab(mark, depth) : Logo.build(mark, depth, bevel, split);
+        const g = ambient.kept(["logo", mark, depth, plain ? "plain" : bevel, split ? "split" : "whole"].join("-"),
+                               () => plain ? Logo.slab(mark, depth) : Logo.build(mark, depth, bevel, split));
         positions = g.positions;
         normals = g.normals;
         uv0s = g.uv0s;
