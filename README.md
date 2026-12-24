@@ -83,6 +83,33 @@ Real 3D, drawn on the GPU by `omarchy-ambient-qml` and built around the Omarchy 
 
 Their detail is full, and lowered only where the frame rate does not hold. `Q` in the background selector, or `omarchy-ambient quality high`, `medium` or `low`, fixes it for all of them: `medium` and `low` take less graphics memory, which on Apple Silicon and integrated graphics is the system's own. `quality=` in `~/.config/omarchy/ambient/<id>.conf` does it for one scene. On the GPUs of the M1, M2 and M3 they are drawn with Vulkan if its driver (`vulkan-aurora` on Omarchy, there from the start) is installed, and with OpenGL everywhere else; `graphics=opengl` or `graphics=vulkan` in the same file fixes it. For music they listen to what the speakers play, never to a microphone, and only while something plays; `audio=0` turns it off.
 
+Zonda HH in four Omarchy themes, and as it runs on the desktop of a MacBook Pro M3 Pro. A theme changes everything but the color of the car:
+
+![Zonda HH in Tokyo Night, Retro 82, Gruvbox and Catppuccin Latte](docs/media/zonda-hh-themes.jpg)
+
+![Zonda HH as the background of a MacBook Pro M3 Pro](docs/media/zonda-hh-m3-pro.jpg)
+
+#### On Apple Silicon (`v0.9.13`)
+
+![Frame rate and memory of Zonda HH and Cinque on seven Macs, 0.9.12 against 0.9.13](docs/benchmarks/v0913-native-3d-apple.png)
+
+The two heaviest scenes on seven models of the Omarchy Mac Lab, 0.9.12 → 0.9.13 on the same Mac in the same session, full screen, asked for 60 fps with automatic detail. Zonda HH: average of seconds 6 to 40 of a later start. Cinque: the last 10 of the first 30 seconds of its first start ever, shaders compiled on the way.
+
+| Mac | Job | Zonda HH, fps | Zonda HH, memory | Cinque, fps | Cinque, memory |
+|---|---|---|---|---|---|
+| MacBook Pro 13, M1 | `j1225-054116-e3c7` | 58 → 60 | 143 → 92 MB | 60 → 60 | 260 → 167 MB |
+| MacBook Pro 14, M1 Pro | `j1225-054105-5328` | 59 → 59 | 112 → 92 MB | 63 → 49 | 267 → 156 MB |
+| MacBook Pro 14, M2 Pro | `j1225-054116-76c4` | 59 → 59 | 115 → 92 MB | 57 → 49 | 267 → 157 MB |
+| MacBook Pro 16, M2 Max | `j1225-054106-89f4` | 59 → 59 | 113 → 92 MB | 80 → 57 | 268 → 156 MB |
+| MacBook Air 13, M3 | `j1225-054111-ffaf` | 52 → 54 | 133 → 94 MB | 47 → 40 | 301 → 169 MB |
+| MacBook Pro 14, M3 Pro | `j1225-054112-caae` | 59 → 59 | 117 → 95 MB | 64 → 58 | 247 → 160 MB |
+| MacBook Neo, A18 Pro | `j1225-060944-df1b` | 37 → 48 | 145 → 130 MB | 60 → 28 | 291 → 280 MB |
+
+- The memory is what Vulkan saves on the M1, M2 and M3. The A18 Pro holds its frame rate better with OpenGL, so it stays there.
+- Cinque draws fewer frames than before on most of them because it keeps its detail, which 0.9.12 gave up in those first seconds; `omarchy-ambient quality low` gives it up from the start.
+- The Neo has no fan, and heat sets its pace: between 30 and 60 fps in both versions, and no two runs are alike. In this one Cinque compiled its simpler shaders at second 27, where 0.9.12 had done it at second 11.
+- The M3 Air's driver keeps its GPU at 618 MHz, which holds both scenes below 60 fps.
+
 ### ASCII scenes in the theme's colors
 
 With `omarchy-ttfx-layer` 0.5.4 or newer, every ASCII scene (Neon City, Event Horizon, the Sand Clocks, Matrix…) is drawn in the current theme's colors and eases into a new one live; a light theme turns it into ink on paper. `colors=original` in `~/.config/omarchy/ambient/<id>.conf` keeps the colors a scene was written in.
