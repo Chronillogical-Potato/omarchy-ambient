@@ -556,8 +556,9 @@ move, for every material that reads it.
 [`omarchy-ukiyo`](../sources/omarchy-ukiyo),
 [`omarchy-sakura`](../sources/omarchy-sakura),
 [`omarchy-aquarium`](../sources/omarchy-aquarium),
-[`omarchy-cinque`](../sources/omarchy-cinque) and
-[`omarchy-zonda-hh`](../sources/omarchy-zonda-hh) are built on it.
+[`omarchy-cinque`](../sources/omarchy-cinque),
+[`omarchy-zonda-hh`](../sources/omarchy-zonda-hh) and
+[`omarchy-yggdrasil`](../sources/omarchy-yggdrasil) are built on it.
 The shaders of `omarchy-zonda-hh` are generated: edit those in its `src` folder
 and run `python3 src/generate.py`. `make install` leaves `src` out.
 
