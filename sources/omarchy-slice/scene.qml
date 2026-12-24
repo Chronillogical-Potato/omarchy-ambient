@@ -122,6 +122,7 @@ Item {
                     property real grain: 2 / Math.max(1, view.explicitTextureHeight > 0 ? view.explicitTextureHeight : scene.height)
                     property real reach: Math.hypot(aspect, 1)
                     property matrix4x4 spectrum: ambient.audio.spectrum
+                    property real quiet: ambient.audio.playing || ambient.audio.level > 0 || ambient.audio.kick > 0 ? 0 : 1
                     property real kick: ambient.audio.kick
                     property matrix4x4 turn: scene.turn
                     property vector4d cut: scene.cut

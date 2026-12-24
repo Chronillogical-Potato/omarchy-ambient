@@ -97,12 +97,14 @@ Item {
                     shadingMode: CustomMaterial.Unshaded
                     cullMode: Material.NoCulling
                     depthDrawMode: Material.NeverDepthDraw
-                    sourceBlend: CustomMaterial.SrcAlpha
-                    destinationBlend: CustomMaterial.OneMinusSrcAlpha
+                    // The one that comes covers all of it.
+                    sourceBlend: sheet.fresh ? CustomMaterial.NoBlend : CustomMaterial.SrcAlpha
+                    destinationBlend: sheet.fresh ? CustomMaterial.NoBlend : CustomMaterial.OneMinusSrcAlpha
                     property real time: scene.time
                     property real aspect: scene.width / Math.max(1, scene.height)
                     property real grain: 2 / Math.max(1, view.explicitTextureHeight > 0 ? view.explicitTextureHeight : scene.height)
                     property matrix4x4 spectrum: ambient.audio.spectrum
+                    property real quiet: ambient.audio.playing || ambient.audio.level > 0 || ambient.audio.kick > 0 ? 0 : 1
                     property real kick: ambient.audio.kick
                     property real bass: ambient.audio.bass
                     property real fall: scene.fall

@@ -33,9 +33,18 @@ Item {
     // What a theme lays: sides of a tile and how many meet at a corner, the shape of the plane, the stuff.
     function kind(palette, step) {
         const s = palette.seed, k = (palette.pick(6) + step) % 6, tile = [[4, 5], [6, 4], [8, 3], [5, 4], [4, 6], [7, 3]][k];
+        const sides = tile[0], inner = Math.acosh(Math.cos(Math.PI / tile[1]) / Math.sin(Math.PI / sides));
+        // The ways its sides face, two to a vector, and the turns half as far back: see facing() in plane.frag.
+        const pairs = back => [0, 2, 4, 6].map(j => {
+            const a = [j, j + 1].map(i => i < sides ? (i <= sides / 2 ? i : i - sides) * 2 * Math.PI / sides * back : 0);
+            return Qt.vector4d(Math.cos(a[0]), Math.sin(a[0]), Math.cos(a[1]), Math.sin(a[1]));
+        });
         return {
-            sides: tile[0],
-            inner: Math.acosh(Math.cos(Math.PI / tile[1]) / Math.sin(Math.PI / tile[0])),
+            sides: sides,
+            inner: inner,
+            tile: Qt.vector4d(Math.tanh(inner), Math.cosh(inner), Math.sinh(inner), Math.tanh(inner * 0.5)),
+            facing: pairs(1),
+            half_: pairs(-0.5),
             style: (Math.floor(s * 24) + step) % 4,
             model: (Math.floor(s * 96) + step * 3) % 4,
             first: (Math.floor(s * 997) + step) % 6
@@ -107,13 +116,15 @@ Item {
                     shadingMode: CustomMaterial.Unshaded
                     cullMode: Material.NoCulling
                     depthDrawMode: Material.NeverDepthDraw
-                    sourceBlend: CustomMaterial.SrcAlpha
-                    destinationBlend: CustomMaterial.OneMinusSrcAlpha
+                    // The one that comes covers all of it.
+                    sourceBlend: sheet.fresh ? CustomMaterial.NoBlend : CustomMaterial.SrcAlpha
+                    destinationBlend: sheet.fresh ? CustomMaterial.NoBlend : CustomMaterial.OneMinusSrcAlpha
                     property real time: scene.time
                     property real aspect: scene.width / Math.max(1, scene.height)
                     property real grain: 2 / Math.max(1, view.explicitTextureHeight > 0 ? view.explicitTextureHeight : scene.height)
                     property real reach: Math.hypot(aspect, 1)
                     property matrix4x4 spectrum: ambient.audio.spectrum
+                    property real quiet: ambient.audio.playing || ambient.audio.level > 0 || ambient.audio.kick > 0 ? 0 : 1
                     property real kick: ambient.audio.kick
                     property real bass: ambient.audio.bass
                     property vector4d view: scene.view_
@@ -123,6 +134,15 @@ Item {
                     property real leaving: sheet.fresh ? -1 : shift.progress
                     property real sides: sheet.kind?.sides ?? 4
                     property real inner: sheet.kind?.inner ?? 1
+                    property vector4d tile: sheet.kind?.tile ?? Qt.vector4d(1, 1, 1, 1)
+                    property vector4d side01: sheet.kind?.facing[0] ?? Qt.vector4d(1, 0, 1, 0)
+                    property vector4d side23: sheet.kind?.facing[1] ?? Qt.vector4d(1, 0, 1, 0)
+                    property vector4d side45: sheet.kind?.facing[2] ?? Qt.vector4d(1, 0, 1, 0)
+                    property vector4d side67: sheet.kind?.facing[3] ?? Qt.vector4d(1, 0, 1, 0)
+                    property vector4d half01: sheet.kind?.half_[0] ?? Qt.vector4d(1, 0, 1, 0)
+                    property vector4d half23: sheet.kind?.half_[1] ?? Qt.vector4d(1, 0, 1, 0)
+                    property vector4d half45: sheet.kind?.half_[2] ?? Qt.vector4d(1, 0, 1, 0)
+                    property vector4d half67: sheet.kind?.half_[3] ?? Qt.vector4d(1, 0, 1, 0)
                     property real style: sheet.kind?.style ?? 0
                     property real model: sheet.kind?.model ?? 0
                     property real first: sheet.kind?.first ?? 0
