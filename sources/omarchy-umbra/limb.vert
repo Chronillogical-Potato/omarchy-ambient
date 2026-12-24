@@ -47,7 +47,7 @@ vec4 globe(int k)
     y += sin(time * 0.21 + n) * 1.2 - ahead * ahead / 9000.0;
     return vec4(x, y, -ahead, size);
 }
-const int LINKS = 26, STALKS = 72, PILLARS = 10;
+const int LINKS = 26, STALKS = 72, PILLARS = 12;
 // The tendrils: some tie one world to another, some grow from the ground and curl, and
 // the great ones hold up the dark. t goes from one end (0) to the other (1).
 vec3 path(int i, float t)

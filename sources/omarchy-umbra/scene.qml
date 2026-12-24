@@ -203,7 +203,7 @@ Item {
         }
         Model {
             geometry: Shape { parts: scene.flesh.bead }
-            instancing: Copies { instanceCount: 60 + 72 }
+            instancing: Copies { instanceCount: 26 * 3 + 72 }
             materials: Ball { part: 1 }
         }
         Model {
@@ -218,7 +218,7 @@ Item {
         }
         Model {
             geometry: Shape { parts: scene.flesh.pillar }
-            instancing: Copies { instanceCount: 10 }
+            instancing: Copies { instanceCount: 12 }
             materials: Limb { skip: 26 + 72 }
         }
         Model {

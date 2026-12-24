@@ -61,7 +61,7 @@ void MAIN()
     float y = a * 6.2832 + time * floor(20.0 + 60.0 * b) * 0.001, tip = (c - 0.5) * 1.0 + sin(time * 0.3 + b * 9.0) * 0.12;
     mat3 turn = mat3(cos(y), 0.0, sin(y), 0.0, 1.0, 0.0, -sin(y), 0.0, cos(y)) * mat3(1.0, 0.0, 0.0, 0.0, cos(tip), sin(tip), 0.0, -sin(tip), cos(tip));
     mat2 q = spin(turned * smoothstep(20.0, 900.0, z) + roll);
-    vec3 at = vec3(cos(t) * far * 1.25, sin(t) * far * 0.72 + sin(time * 0.4 + k) * 1.2, -z);
+    vec3 at = vec3(cos(t) * far * 1.25, sin(t) * far * 0.72 + sin(time * 0.4 + id) * 1.2, -z);
     world = at + turn * v;
     world.xy = q * world.xy;
     normal_ = turn * NORMAL;

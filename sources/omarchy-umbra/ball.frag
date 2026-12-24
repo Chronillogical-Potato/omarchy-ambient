@@ -61,13 +61,13 @@ vec3 shine(vec3 body, vec3 n, vec3 v, vec3 at, vec3 own, vec3 other, float wet)
 }
 // The wave of light that leaves the eye.
 float struck(vec3 at) { float f = (distance(at, eyeAt) - wave * 190.0) * 0.045; return exp(-f * f) * exp(-wave * 0.55); }
-// Far things go into the sky that is behind them.
-vec3 aired(vec3 c, vec3 at, vec4 seen)
+// Far things go into the sky that is behind them, and wholly by `reach`: past it they come and go.
+vec3 aired(vec3 c, vec3 at, vec4 seen, float reach)
 {
     vec2 q = seen.xy / seen.w * 0.5 + 0.5;
     vec3 far = texture(picture, vec2(q.x, 1.0 - q.y)).rgb;
     float d = distance(at, CAMERA_POSITION);
-    return mix(c, far * far, 1.0 - exp(-pow(d / 300.0, 1.7)));
+    return mix(c, far * far, max(1.0 - exp(-pow(d / 300.0, 1.7)), smoothstep(reach - 90.0, reach, d)));
 }
 
 void MAIN()
@@ -117,7 +117,7 @@ void MAIN()
             c += mix(odd, vec3(1.0), 0.15) * dot_ * (0.35 + 1.6 * heard(flake.x)) * mix(1.0, 0.3, light);
         }
     }
-    c = aired(c, world, seen);
+    c = aired(c, world, seen, kind > 2.5 || (kind > 1.5 && id > 399.5) ? 372.0 : 470.0);
     c += violet() * struck(world) * (0.35 + 0.65 * max(dot(n, normalize(eyeAt - world)), 0.0)) * mix(1.5, 0.4, light);
     FRAGCOLOR = vec4(c, 1.0);
 }

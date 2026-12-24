@@ -47,7 +47,7 @@ vec4 globe(int k)
     y += sin(time * 0.21 + n) * 1.2 - ahead * ahead / 9000.0;
     return vec4(x, y, -ahead, size);
 }
-const int LINKS = 26, STALKS = 72, PILLARS = 10;
+const int LINKS = 26, STALKS = 72, PILLARS = 12;
 // The tendrils: some tie one world to another, some grow from the ground and curl, and
 // the great ones hold up the dark. t goes from one end (0) to the other (1).
 vec3 path(int i, float t)
@@ -133,12 +133,18 @@ void MAIN()
         v.xz = mat2(cos(y), sin(y), -sin(y), cos(y)) * v.xz;
         size *= 1.0 + 0.025 * kick;
     } else if (part < 1.5) {
-        int limb = i < 60 ? i % LINKS : LINKS + i - 60;
-        float t = i < 60 ? 0.12 + 0.76 * hash(vec2(float(i), 41.0)) : 1.0;
-        at = path(limb, t);
-        id = 100.0 + float(i); kind = 2.0;
-        size = i < 60 ? mix(0.9, 3.4, pow(hash(vec2(float(i), 42.0)), 3.0)) : mix(0.4, 1.1, hash(vec2(float(i), 42.0)));
-        size *= 1.0 + 0.5 * heard(hash(vec2(float(i), 43.0)));
+        // Three places on each tendril and one at the tip of each stalk. A bead goes by the thing it
+        // hangs on, not by its place in the row: the row moves up as whoever flies goes on.
+        bool tied = i < LINKS * 3;
+        int limb = tied ? i / 3 : LINKS + i - LINKS * 3, j = limb - LINKS;
+        float n = tied ? (float(whose(int(floor(stand / PITCH)) - 1 + limb / 2)) + 40.0 * float(limb % 2)) * 3.0 + float(i % 3)
+                       : 300.0 + mod(floor(stand / 24.0) + float(j / 4) - 1.0, 64.0) * 4.0 + float(j % 4);
+        at = path(limb, tied ? 0.12 + 0.76 * hash(vec2(n, 41.0)) : 1.0);
+        id = 100.0 + n; kind = 2.0;
+        size = tied ? mix(0.9, 3.4, pow(hash(vec2(n, 42.0)), 3.0)) : mix(0.4, 1.1, hash(vec2(n, 42.0)));
+        size *= 1.0 + 0.5 * heard(hash(vec2(n, 43.0)));
+        // Not every tendril has all three.
+        if (tied && hash(vec2(n, 44.0)) > 0.77) at = vec3(0.0, 0.0, 1e4);
         rough = 0.0;
     } else {
         float n = float(i), a = hash(vec2(n, 51.0)), b = hash(vec2(n, 52.0)), c = hash(vec2(n, 53.0)), d = hash(vec2(n, 54.0));
