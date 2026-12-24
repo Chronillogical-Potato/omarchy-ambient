@@ -21,4 +21,5 @@ void MAIN()
     world = mid + m * VERTEX * size; normal_ = m * NORMAL;
     tint = atan(at.y, at.x) * 0.95493 + at.w * 1.6 + at.z * 0.8 + 1.5;
     seen = VIEWPROJECTION_MATRIX * vec4(world, 1.0); POSITION = seen;
+    seen.y *= NDC_Y_UP;
 }

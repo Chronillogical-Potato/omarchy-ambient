@@ -19,5 +19,5 @@ void MAIN()
     float a = model > 1.5 ? 0.10 * sin(time * 0.043) : 0.35 + 0.15 * sin(time * 0.037);
     stance = vec4(model > 2.5 ? vec2(0.25 * sin(time * 0.05), 0.15 * sin(time * 0.07)) : vec2(cos(a), sin(a)) * (model > 1.5 ? 1.1 : 0.62), 0.0, 0.0);
     dye0 = deep_(hueR.rgb); dye1 = deep_(hueY.rgb); dye2 = deep_(hueG.rgb); dye3 = deep_(hueC.rgb); dye4 = deep_(hueB.rgb); dye5 = deep_(hueM.rgb);
-    POSITION = vec4(VERTEX.xy * 0.02, 0.0, 1.0);
+    POSITION = vec4(VERTEX.x * 0.02, VERTEX.y * 0.02 * NDC_Y_UP, 0.0, 1.0);
 }

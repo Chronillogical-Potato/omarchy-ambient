@@ -14,5 +14,5 @@ void MAIN()
     // All of the picture, whatever its shape: 1 is half its height.
     spot = VERTEX.xy * 0.02 * vec2(aspect, 1.0);
     dye0 = dye(0); dye1 = dye(1); dye2 = dye(2); dye3 = dye(3); dye4 = dye(4); dye5 = dye(5);
-    POSITION = vec4(VERTEX.xy * 0.02, 0.0, 1.0);
+    POSITION = vec4(VERTEX.x * 0.02, VERTEX.y * 0.02 * NDC_Y_UP, 0.0, 1.0);
 }

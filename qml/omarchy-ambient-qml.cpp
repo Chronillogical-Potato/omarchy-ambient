@@ -1363,9 +1363,35 @@ void trimShaderCache() {
     }
 }
 
+// An Apple GPU draws in tiles. With OpenGL the four samples of every pixel leave the
+// tile and come back to be averaged; with Vulkan that happens inside it, and the same
+// picture takes a third less of an M2 Pro, a tenth less of an M1, as much of an M3, and
+// a fifth less memory on all of them. Only for those, and with their driver there:
+// the one that draws on the processor (lavapipe) is a Vulkan driver too. And only for
+// the scenes that say so with `graphics` in their source.conf: a shader that writes its
+// own POSITION comes out upside down unless it minds NDC_Y_UP.
+bool vulkanIsBetter() {
+    if (!qEnvironmentVariableIsEmpty("QSG_RHI_BACKEND") || !qEnvironmentVariableIsEmpty("QT_QUICK_BACKEND")) return false;
+    const QByteArray wanted = qgetenv("OMARCHY_AMBIENT_SETTING_GRAPHICS");
+    if (wanted == "vulkan") return true;
+    if (wanted != "auto") return false;
+    static const QRegularExpression apple(QStringLiteral("^(aurora|asahi)"));
+    bool gpu = false;
+    const QDir drm(QStringLiteral("/sys/class/drm"));
+    for (const QString &node : drm.entryList({QStringLiteral("renderD*")}, QDir::Dirs | QDir::System))
+        gpu = gpu || apple.match(QFileInfo(QFileInfo(drm.filePath(node) + QLatin1String("/device/driver")).symLinkTarget()).fileName()).hasMatch();
+    if (!gpu) return false;
+    for (const char *place : {"/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"})
+        for (const QString &driver : QDir(QLatin1String(place)).entryList({QStringLiteral("*.json")}, QDir::Files))
+            if (apple.match(driver).hasMatch()) return true;
+    return false;
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
+    // Before Qt takes its own out.
+    const std::vector<std::string> given(argv, argv + argc);
     Options opt;
     if (!parseArgs(argc, argv, opt)) {
         printUsage();
@@ -1394,6 +1420,9 @@ int main(int argc, char *argv[]) {
     if (posterMode) {
         QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
     }
+
+    const bool vulkan = !posterMode && !opt.modelsMode && vulkanIsBetter();
+    if (vulkan) QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
 
     QGuiApplication app(argc, argv);
     app.setApplicationName(QLatin1String("omarchy-ambient-qml/scenes/") + ModelStore::safe(QFileInfo(resolvedScene).absoluteDir().dirName()));
@@ -1663,6 +1692,19 @@ int main(int argc, char *argv[]) {
         } else {
             window->resize(1280, 720);
         }
+    }
+
+    // A driver that is there and does not work: start over with OpenGL.
+    if (vulkan) {
+        QObject::connect(window, &QQuickWindow::sceneGraphError, window, [given](QQuickWindow::SceneGraphError, const QString &msg) {
+            std::cerr << "omarchy-ambient-qml: " << msg.toStdString() << "; using OpenGL\n";
+            std::vector<char *> args;
+            for (const std::string &arg : given) args.push_back(const_cast<char *>(arg.c_str()));
+            args.push_back(nullptr);
+            ::setenv("QSG_RHI_BACKEND", "opengl", 1);
+            ::execv("/proc/self/exe", args.data());
+            ::_exit(1);
+        }, Qt::DirectConnection);
     }
 
     syncSize();

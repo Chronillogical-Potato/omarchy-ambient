@@ -187,4 +187,5 @@ void MAIN()
     seen = seen_(world);
     // Nobody flies into one.
     POSITION = seen;
+    seen.y *= NDC_Y_UP;
 }

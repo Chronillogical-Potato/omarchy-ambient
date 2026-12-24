@@ -1,20 +1,29 @@
 import QtQuick
 import QtQuick3D
 
-// A View3D that gives up detail before it gives up frames. When it draws less than
-// 80% of the frame rate in force over two seconds it steps `quality` down (2, 1, 0), and
-// each step also draws fewer pixels. When one step could not be enough it takes both.
+// A View3D that gives up detail before it gives up frames. First it draws fewer pixels
+// (`sharp`: 1, 0.85, 0.72), which nobody waits for, when it draws less than 90% of the
+// frame rate in force over two seconds; it tries them again when all goes well. Only
+// where that is not enough, below 80%, does it step `quality` down (2, 1, 0): that
+// compiles its shaders again, and the picture stops meanwhile. When one step could not
+// be enough it takes all of them.
 // `quality=low|medium|high` in the source's settings fixes it.
 View3D {
     id: view
     readonly property string wanted: ambient.settings.quality ?? "auto"
     property int quality: wanted === "low" ? 0 : wanted === "medium" ? 1 : 2
-    readonly property real pixels: [0.5, 0.72, 1][quality]
+    property real sharp: 1
+    readonly property real pixels: quality > 1 ? sharp : [0.5, 0.72][quality]
 
     property int _frames: 0
     property real _span: 0
     property real _warmup: 3
     property int _late: 0
+    // How long it has gone well, and how long it has to before more pixels are tried:
+    // twice as long after each time they were too many.
+    property real _well: 0
+    property real _patience: 20
+    property bool _trying: false
 
     anchors.fill: parent
     renderMode: View3D.Offscreen
@@ -44,10 +53,31 @@ View3D {
             view._span += dt;
             if (view._span < 2) return;
             const target = ambient.fps > 0 ? Math.min(60, ambient.fps) : 60;
-            const rate = view._frames / view._span;
-            if (rate < target * 0.8) {
-                view.quality = rate < target * 0.4 ? 0 : view.quality - 1;
-                view._warmup = 1.5;
+            const held = view._frames / view._span / target;
+            const fewer = view.quality > 1 && view.sharp > 0.72;
+            if (held < (fewer ? 0.9 : 0.8)) {
+                if (view._trying) view._patience *= 2;
+                view._well = 0;
+                if (held < 0.4) {
+                    view.quality = 0;
+                    view._warmup = 1.5;
+                } else if (fewer) {
+                    view.sharp = view.sharp > 0.85 && held > 0.7 ? 0.85 : 0.72;
+                    view._warmup = 0.3;
+                } else {
+                    view.quality -= 1;
+                    view._warmup = 1.5;
+                }
+                view._trying = false;
+            } else if (view.quality > 1 && view.sharp < 1) {
+                view._trying = false;
+                view._well = held > 0.96 ? view._well + view._span : 0;
+                if (view._well > view._patience) {
+                    view._well = 0;
+                    view._trying = true;
+                    view.sharp = view.sharp < 0.85 ? 0.85 : 1;
+                    view._warmup = 0.3;
+                }
             }
             view._frames = 0;
             view._span = 0;

@@ -7,4 +7,5 @@ void MAIN()
     // Behind everything, so that what hides it is not painted twice.
     POSITION.z = POSITION.w * 0.999999;
     seen = POSITION;
+    seen.y *= NDC_Y_UP;
 }

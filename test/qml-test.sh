@@ -638,21 +638,21 @@ Item {
     function after(gaps) {
         const view = one.createObject(all);
         for (let i = 0; i < 190; ++i) ambient.drawn(1 / 60); // while its shaders compile
-        const first = view.quality;
+        const first = view.quality * view.pixels;
         gaps.forEach(dt => ambient.drawn(dt));
-        const now = view.quality;
+        const now = view.quality + "x" + view.pixels;
         view.destroy();
         return first + ">" + now;
     }
     Component.onCompleted: {
         const at = (fps, seconds) => new Array(Math.ceil(fps * seconds)).fill(1 / fps);
-        console.log("governed", after(at(60, 2.1)), after(at(35, 2.1)), after(at(12, 2.1)), after([0.9].concat(at(60, 2.1), [0.9])), after([0.9, 0.9, 0.9, 0.9]));
+        console.log("governed", after(at(60, 2.1)), after(at(52, 2.1)), after(at(35, 2.1)), after(at(35, 6)), after(at(12, 2.1)), after(at(52, 2.1).concat(at(60, 23))), after(at(52, 2.1).concat(at(60, 23), at(50, 2.5), at(60, 30))), after([0.9].concat(at(60, 2.1), [0.9])), after([0.9, 0.9, 0.9, 0.9]));
     }
 }
 QML
   governed=$(WAYLAND_DISPLAY=$display XDG_CACHE_HOME=$scratch/governed/cache OMARCHY_AMBIENT_THEME_FILE=$theme_file QT_FORCE_STDERR_LOGGING=1 \
     timeout 60 "$QML_BIN" --poster "$scratch/governed.png" --size 160x90 "$scratch/governed/scene.qml" 2>&1 | grep -o 'governed .*')
-  assert_eq "a view gives up as much quality as its speed asks for, and none for a pause" "$governed" "governed 2>2 2>1 2>0 2>2 2>0"
+  assert_eq "a view gives up pixels, then quality, as its speed asks for, none for a pause, and tries again" "$governed" "governed 2>2x1 2>2x0.85 2>2x0.72 2>1x0.72 2>0x0.5 2>2x1 2>2x0.85 2>2x1 2>0x0.5"
   export -f draw
   find "$ROOT"/sources/*/scene.qml -printf '%h\0' | xargs -0 -P 4 -I{} bash -c 'draw "$@"' _ {} "$theme_file" "$QML_BIN" "$scratch/drawn" "$display"
   for qml in "$ROOT"/sources/*/scene.qml; do

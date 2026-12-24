@@ -97,4 +97,5 @@ void MAIN()
     spot = vec2(x, mod(stand + ahead, LAP));
     seen = seen_(world);
     POSITION = seen;
+    seen.y *= NDC_Y_UP;
 }

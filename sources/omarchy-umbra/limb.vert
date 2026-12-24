@@ -116,4 +116,5 @@ void MAIN()
     spot = vec2(VERTEX.x, t * long_);
     seen = seen_(world);
     POSITION = seen;
+    seen.y *= NDC_Y_UP;
 }

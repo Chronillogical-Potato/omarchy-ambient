@@ -41,4 +41,5 @@ void MAIN()
     }
     seen = VIEWPROJECTION_MATRIX * vec4(world, 1.0);
     POSITION = seen;
+    seen.y *= NDC_Y_UP;
 }
