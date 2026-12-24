@@ -1,7 +1,7 @@
 # Maintainer: Andrés Villagrán <andres@villagranquiroz.cl>
 
 pkgname=omarchy-ambient
-pkgver=0.9.10
+pkgver=0.9.11
 # The renderer of the text effects, from a repository of its own.
 _ttfxver=0.5.4
 pkgrel=1
