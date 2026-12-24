@@ -10,7 +10,7 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/avillagran/omarchy-ambient'
 license=('MIT' 'HPND-sell-variant')
 depends=('glibc' 'gcc-libs' 'bash' 'jq' 'socat' 'inotify-tools' 'hyprland' 'wayland' 'libnotify' 'util-linux'
-         'librsvg' 'cairo' 'pango' 'gdk-pixbuf2' 'glib2' 'libxml2' 'libglvnd' 'libxkbcommon'
+         'libpulse' 'librsvg' 'cairo' 'pango' 'gdk-pixbuf2' 'glib2' 'libxml2' 'libglvnd' 'libxkbcommon'
          'qt6-base' 'qt6-declarative' 'mpv' 'ffmpeg' 'libepoxy' 'libva' 'webkit2gtk-4.1' 'gtk3' 'gstreamer'
          'layer-shell-qt' 'qt6-quick3d')
 makedepends=('wayland-protocols' 'pkgconf' 'qt6-shadertools' 'pipewire' 'cargo')
@@ -20,7 +20,7 @@ optdepends=(
   'fs-uae: the Amiga Demos source'
   'curl: downloading the Amiga demos'
   'libarchive: unpacking the Amiga demos'
-  'libpulse: scenes that move to the music'
+  'pipewire-pulse: scenes that move to the music'
   'ttfx: the Terminal Effects source, in kitty or ghostty'
   'kitty: the Terminal Effects source'
   'ghostty: the Terminal Effects source'
