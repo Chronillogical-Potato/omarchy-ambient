@@ -33,6 +33,32 @@ Item {
         return from + (to - from) * (1 - Math.exp(-dt * rate));
     }
 
+    // The slow turn in four dimensions, the same for every point of a shape, so it is worked out here.
+    function rot4Matrix(tiltBias) {
+        const aXW = rotXW * 0.65 + Math.sin(time * 0.043 + tiltBias) * 0.26;
+        const aYW = rotYW * 0.60 + Math.sin(time * 0.057 + 1.2) * 0.22;
+        const aYZ = 0.28 + Math.sin(time * 0.037) * 0.20;
+        const aXY = rotXY * 0.85;
+        const cxw = Math.cos(aXW), sxw = Math.sin(aXW);
+        const cyw = Math.cos(aYW), syw = Math.sin(aYW);
+        const cyz = Math.cos(aYZ), syz = Math.sin(aYZ);
+        const cxy = Math.cos(aXY), sxy = Math.sin(aXY);
+        const mXW = Qt.matrix4x4(cxw, 0, 0, -sxw, 0, 1, 0, 0, 0, 0, 1, 0, sxw, 0, 0, cxw);
+        const mYW = Qt.matrix4x4(1, 0, 0, 0, 0, cyw, 0, -syw, 0, 0, 1, 0, 0, syw, 0, cyw);
+        const mYZ = Qt.matrix4x4(1, 0, 0, 0, 0, cyz, -syz, 0, 0, syz, cyz, 0, 0, 0, 0, 1);
+        const mXY = Qt.matrix4x4(cxy, -sxy, 0, 0, sxy, cxy, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+        return mXY.times(mYZ).times(mYW).times(mXW);
+    }
+
+    readonly property real tau: Math.PI * 2
+    readonly property matrix4x4 rot4B: rot4Matrix(shift.before.seed * tau)
+    readonly property matrix4x4 rot4A: rot4Matrix(shift.after.seed * tau)
+    readonly property matrix4x4 rot4Shell: rot4Matrix((shift.before.seed + shift.after.seed) * 0.5 * tau)
+    readonly property matrix4x4 rot4Dust: rot4Matrix(0)
+    readonly property real wScale: 0.72 - 0.08 * Math.sin(pulse * 2.0) * Math.exp(-pulse * 0.9)
+    readonly property real waveDecay: Math.exp(-pulse * 0.65)
+    readonly property real shifting: shift.moving ? 1.0 : 0.0
+
     ThemeColors { id: themed }
     ThemeShift {
         id: shift
@@ -116,6 +142,13 @@ Item {
         property real flow: scene.flow
         property real pulse: scene.pulse
         property real shiftP: shift.progress
+        property real shifting: scene.shifting
+        property real wScale: scene.wScale
+        property real waveDecay: scene.waveDecay
+        property matrix4x4 rot4B: scene.rot4B
+        property matrix4x4 rot4A: scene.rot4A
+        property matrix4x4 rot4Shell: scene.rot4Shell
+        property matrix4x4 rot4Dust: scene.rot4Dust
         property vector4d turn4: Qt.vector4d(scene.rotXW, scene.rotYW, scene.rotZW, scene.rotXY)
         property vector2d steer: Qt.vector2d(pilot.steerX, pilot.steerY)
 
@@ -172,11 +205,12 @@ Item {
     View3D {
         id: heavens
         readonly property real lines: Math.min(view.explicitTextureHeight, [280, 400, 520][view.quality])
-        anchors.fill: parent
+        width: Math.max(1, Math.round(lines * scene.width / Math.max(1, scene.height) / ambient.scale))
+        height: Math.max(1, Math.round(lines / ambient.scale))
         visible: false
         renderMode: View3D.Offscreen
         explicitTextureHeight: Math.max(1, Math.round(lines))
-        explicitTextureWidth: Math.max(1, Math.round(lines * width / Math.max(1, height)))
+        explicitTextureWidth: Math.max(1, Math.round(lines * scene.width / Math.max(1, scene.height)))
         environment: SceneEnvironment {
             clearColor: "black"
             backgroundMode: SceneEnvironment.Color
@@ -228,12 +262,9 @@ Item {
 
         // Edge-to-edge themed nebula / watercolor paper vault
         Model {
-            source: "#Sphere"
+            source: "#Rectangle"
             depthBias: 1e6
-            position: camera.scenePosition
-            scale: Qt.vector3d(40, 40, 40)
             materials: SkyTex {
-                cullMode: Material.FrontFaceCulling
                 depthDrawMode: Material.NeverDepthDraw
                 vertexShader: "far.vert"
                 fragmentShader: "far.frag"

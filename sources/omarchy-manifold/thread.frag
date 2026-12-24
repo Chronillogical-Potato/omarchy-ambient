@@ -15,12 +15,12 @@ float heard(float t)
 }
 // The theme's colors in a circle, as deep as they go.
 vec3 deep_(vec3 c) { float low = min(c.r, min(c.g, c.b)), high = max(c.r, max(c.g, c.b)); return mix(max(c - low * 0.80, 0.0) * high / max(high - low * 0.80, 0.05), c * 0.96, light * 0.35); }
+vec3 raw(int n) { return n < 3 ? (n == 0 ? hueR.rgb : n == 1 ? hueY.rgb : hueG.rgb) : n == 3 ? hueC.rgb : n == 4 ? hueB.rgb : n == 5 ? hueM.rgb : hueR.rgb; }
 vec3 hue_(float n)
 {
     n = mod(n + circle, 6.0);
     int i = int(n);
-    vec3 all[7] = vec3[7](hueR.rgb, hueY.rgb, hueG.rgb, hueC.rgb, hueB.rgb, hueM.rgb, hueR.rgb);
-    return deep_(mix(all[i], all[i + 1], smoothstep(0.0, 1.0, n - float(i))));
+    return deep_(mix(raw(i), raw(i + 1), smoothstep(0.0, 1.0, n - float(i))));
 }
 // Whether what is at `at` belongs to this universe. While one takes the place of another,
 // the new one is what is seen through a ball that grows: inside it, and behind it.

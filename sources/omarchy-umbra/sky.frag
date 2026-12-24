@@ -13,12 +13,12 @@ float heard(float t)
 }
 // The colors of the place in a circle, as deep as the theme's own go.
 vec3 deep_(vec3 c) { float low = min(c.r, min(c.g, c.b)); return mix(max(c - low * 0.78, 0.0) * 1.12, c * 0.92, light * 0.5); }
+vec3 raw(int n) { return n < 3 ? (n == 0 ? hueR.rgb : n == 1 ? hueM.rgb : hueB.rgb) : n == 3 ? hueC.rgb : n == 4 ? hueG.rgb : n == 5 ? hueY.rgb : hueR.rgb; }
 vec3 hue_(float n)
 {
     n = mod(n + realm, 6.0);
     int i = int(n);
-    vec3 all[7] = vec3[7](hueR.rgb, hueM.rgb, hueB.rgb, hueC.rgb, hueG.rgb, hueY.rgb, hueR.rgb);
-    return deep_(mix(all[i], all[i + 1], smoothstep(0.0, 1.0, n - float(i))));
+    return deep_(mix(raw(i), raw(i + 1), smoothstep(0.0, 1.0, n - float(i))));
 }
 // Mostly red and violet, then blue; green and gold are rare.
 float pick(float h) { return h < 0.32 ? 0.0 : h < 0.56 ? 1.0 : h < 0.76 ? 2.0 : h < 0.84 ? 3.0 : h < 0.93 ? 4.0 : 5.0; }

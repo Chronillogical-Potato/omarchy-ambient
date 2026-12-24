@@ -17,12 +17,12 @@ float heard(float t)
 }
 // The colors of the place in a circle, as deep as the theme's own go.
 vec3 deep_(vec3 c) { float low = min(c.r, min(c.g, c.b)); return mix(max(c - low * 0.78, 0.0) * 1.12, c * 0.92, light * 0.5); }
+vec3 raw(int n) { return n < 3 ? (n == 0 ? hueR.rgb : n == 1 ? hueM.rgb : hueB.rgb) : n == 3 ? hueC.rgb : n == 4 ? hueG.rgb : n == 5 ? hueY.rgb : hueR.rgb; }
 vec3 hue_(float n)
 {
     n = mod(n + realm, 6.0);
     int i = int(n);
-    vec3 all[7] = vec3[7](hueR.rgb, hueM.rgb, hueB.rgb, hueC.rgb, hueG.rgb, hueY.rgb, hueR.rgb);
-    return deep_(mix(all[i], all[i + 1], smoothstep(0.0, 1.0, n - float(i))));
+    return deep_(mix(raw(i), raw(i + 1), smoothstep(0.0, 1.0, n - float(i))));
 }
 // Mostly red and violet, then blue; green and gold are rare.
 float pick(float h) { return h < 0.32 ? 0.0 : h < 0.56 ? 1.0 : h < 0.76 ? 2.0 : h < 0.84 ? 3.0 : h < 0.93 ? 4.0 : 5.0; }
@@ -89,6 +89,8 @@ void MAIN()
         c += mix(own, vec3(1.0), 0.3) * pow(in_, 14.0) * (0.10 + 1.2 * loud) * (1.0 - light);
     } else {
         bool lantern = kind > 0.5;
+        // Only a lantern has an inside to see.
+        if (!lantern && !gl_FrontFacing) discard;
         float e1, e2, fine = 1.0 - smoothstep(60.0, 190.0, far);
         vec4 plate = cells(body * (lantern ? 0.95 : 0.36) + (body.zxy - 0.5) * 0.02, e1);
         vec4 flake = fine > 0.0 ? cells(body * (lantern ? 2.4 : 2.1), e2) : vec4(0.5);

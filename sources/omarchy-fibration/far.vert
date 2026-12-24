@@ -1,7 +1,6 @@
 VARYING vec4 seen;
 void MAIN()
 {
-    POSITION = MODELVIEWPROJECTION_MATRIX * vec4(VERTEX, 1.0);
-    POSITION.z = POSITION.w * 0.999999;
+    POSITION = vec4(VERTEX.xy * 0.02, 0.999999, 1.0);
     seen = POSITION;
 }

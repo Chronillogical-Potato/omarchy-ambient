@@ -201,11 +201,12 @@ Item {
     View3D {
         id: heavens
         readonly property real lines: Math.min(view.explicitTextureHeight, [360, 480, 620][view.quality])
-        anchors.fill: parent
+        width: Math.max(1, Math.round(lines * scene.width / Math.max(1, scene.height) / ambient.scale))
+        height: Math.max(1, Math.round(lines / ambient.scale))
         visible: false
         renderMode: View3D.Offscreen
         explicitTextureHeight: Math.max(1, Math.round(lines))
-        explicitTextureWidth: Math.max(1, Math.round(lines * width / Math.max(1, height)))
+        explicitTextureWidth: Math.max(1, Math.round(lines * scene.width / Math.max(1, scene.height)))
         environment: SceneEnvironment {
             clearColor: "black"
             backgroundMode: SceneEnvironment.Color

@@ -31,4 +31,43 @@ function ball(times) {
     f.forEach(function (q) { m.indexes.push(q[0], q[1], q[2]); });
     return m;
 }
-function build() { return { ball: ball(5), bead: ball(3), tube: sheet(16, 52), land: sheet(110, 120) }; }
+// Balls from rough to smooth. The finest is off a circle by half a pixel at most where it is used, so more would not be seen.
+function build(quality) {
+    var low = quality < 1;
+    return {
+        balls: (low ? [2, 3, 4] : [3, 4, 5]).map(function (n) { return ordered(ball(n), 24); }), bead: ordered(ball(2), 24), stone: ordered(ball(low ? 2 : 3), 24),
+        tube: ordered(low ? sheet(10, 40) : sheet(16, 52), 24), pillar: ordered(sheet(low ? 16 : 24, 52), 24), land: ordered(low ? sheet(74, 80) : sheet(110, 120), 24)
+    };
+}
+// The same triangles in an order that reuses the card's last transformed corners:
+// each one is then worked out about once instead of twice (Sander's "Tipsify").
+function ordered(m, cache) {
+    var idx = m.indexes, nv = m.positions.length, nt = idx.length / 3, live = new Array(nv), of = new Array(nv), out = [], done = new Array(nt), stamp = new Array(nv), dead = [], time = cache + 1, next = 0, f = 0;
+    for (var v = 0; v < nv; ++v) { live[v] = 0; of[v] = []; stamp[v] = 0; }
+    for (var i = 0; i < idx.length; ++i) { live[idx[i]]++; of[idx[i]].push(i / 3 | 0); }
+    while (f >= 0) {
+        var ring = [];
+        for (var k = 0; k < of[f].length; ++k) {
+            var t = of[f][k];
+            if (done[t]) continue;
+            for (var j = 0; j < 3; ++j) {
+                var w = idx[3 * t + j];
+                out.push(w); dead.push(w); ring.push(w); live[w]--;
+                if (time - stamp[w] > cache) stamp[w] = time++;
+            }
+            done[t] = true;
+        }
+        f = -1;
+        var best = -1;
+        for (var r = 0; r < ring.length; ++r) {
+            var c = ring[r];
+            if (live[c] <= 0) continue;
+            var p = time - stamp[c] + 2 * live[c] <= cache ? time - stamp[c] : 0;
+            if (p > best) { best = p; f = c; }
+        }
+        while (f < 0 && dead.length) { var d = dead.pop(); if (live[d] > 0) f = d; }
+        while (f < 0 && next < nv) { if (live[next] > 0) f = next; next++; }
+    }
+    m.indexes = out;
+    return m;
+}

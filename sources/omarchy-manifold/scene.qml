@@ -151,10 +151,15 @@ Item {
         property color hueB: of.palette.blue
         property color hueM: of.palette.magenta
     }
+    // One for all that goes into the sky with the distance: each would be drawn on its own.
+    Texture {
+        id: skyTex
+        sourceItem: heavens
+        tilingModeHorizontal: Texture.ClampToEdge
+        tilingModeVertical: Texture.ClampToEdge
+    }
     component Solid: Stuff {
-        property TextureInput picture: TextureInput {
-            texture: Texture { sourceItem: heavens; tilingModeHorizontal: Texture.ClampToEdge; tilingModeVertical: Texture.ClampToEdge }
-        }
+        property TextureInput picture: TextureInput { texture: skyTex }
     }
     component Film: Stuff {
         depthDrawMode: Material.NeverDepthDraw
@@ -230,11 +235,12 @@ Item {
     View3D {
         id: heavens
         readonly property real lines: Math.min(view.explicitTextureHeight, [300, 420, 540][view.quality])
-        anchors.fill: parent
+        width: Math.max(1, Math.round(lines * scene.width / Math.max(1, scene.height) / ambient.scale))
+        height: Math.max(1, Math.round(lines / ambient.scale))
         visible: false
         renderMode: View3D.Offscreen
         explicitTextureHeight: Math.max(1, Math.round(lines))
-        explicitTextureWidth: Math.max(1, Math.round(lines * width / Math.max(1, height)))
+        explicitTextureWidth: Math.max(1, Math.round(lines * scene.width / Math.max(1, scene.height)))
         environment: SceneEnvironment {
             clearColor: "black"
             backgroundMode: SceneEnvironment.Color
@@ -305,17 +311,12 @@ Item {
             clipFar: 4000
         }
         Model {
-            source: "#Sphere"
+            source: "#Rectangle"
             depthBias: 1e6
-            position: camera.scenePosition
-            scale: Qt.vector3d(60, 60, 60)
             materials: CustomMaterial {
                 shadingMode: CustomMaterial.Unshaded
-                cullMode: Material.FrontFaceCulling
                 depthDrawMode: Material.NeverDepthDraw
-                property TextureInput picture: TextureInput {
-                    texture: Texture { sourceItem: heavens; tilingModeHorizontal: Texture.ClampToEdge; tilingModeVertical: Texture.ClampToEdge }
-                }
+                property TextureInput picture: TextureInput { texture: skyTex }
                 vertexShader: "far.vert"
                 fragmentShader: "far.frag"
             }

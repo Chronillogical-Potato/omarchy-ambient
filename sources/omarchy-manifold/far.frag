@@ -1,4 +1,3 @@
-VARYING vec3 dir;
 VARYING vec4 seen;
 // The sky comes from a small picture, being soft. The ball that grows bends what is behind its rim.
 void MAIN()

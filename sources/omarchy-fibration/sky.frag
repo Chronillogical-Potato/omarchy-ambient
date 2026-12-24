@@ -33,11 +33,14 @@ vec3 deepCol(vec3 c, float isL) {
     return mix(vivid, mix(c * 0.88, vivid * 0.78, k * 0.72), isL);
 }
 
+vec3 huePick(int i, vec3 cR, vec3 cM, vec3 cB, vec3 cC, vec3 cG, vec3 cY) {
+    return i < 3 ? (i == 0 ? cR : i == 1 ? cM : cB) : i == 3 ? cC : i == 4 ? cG : i == 5 ? cY : cR;
+}
+
 vec3 hueOf(float n, float isL, vec3 cR, vec3 cM, vec3 cB, vec3 cC, vec3 cG, vec3 cY) {
     float t = mod(n, 6.0);
     int i = int(t);
-    vec3 all[7] = vec3[7](cR, cM, cB, cC, cG, cY, cR);
-    return deepCol(mix(all[i], all[i + 1], smoothstep(0.0, 1.0, t - float(i))), isL);
+    return deepCol(mix(huePick(i, cR, cM, cB, cC, cG, cY), huePick(i + 1, cR, cM, cB, cC, cG, cY), smoothstep(0.0, 1.0, t - float(i))), isL);
 }
 
 vec3 skyPalette(vec3 d, vec3 drift, float seed, float isL, vec3 sky, vec3 ink, vec3 acc,
@@ -60,14 +63,16 @@ vec3 skyPalette(vec3 d, vec3 drift, float seed, float isL, vec3 sky, vec3 ink, v
     hue = mix(hue, h3, smoothstep(0.54, 0.78, fine) * 0.50);
 
     float core = exp(-max(0.0, length(d.xy)) * 2.4) * smoothstep(-0.1, -0.95, d.z);
-    // Rich dark velvet base infused deeply with theme color so fibers pop cleanly
-    vec3 darkCol = sky * 0.22 + hue * (0.09 + 0.24 * bank + 0.09 * fine * fine);
-    darkCol += mix(h0, h2, 0.5) * core * (0.20 + 0.14 * bass + 0.18 * kick);
-    darkCol += deepCol(acc, isL) * pow(max(bank, 0.0), 3.0) * (0.12 + 0.12 * energy);
-    // Soft luminous rim fading cleanly without harsh box vignette
     float corner = clamp(dot(d.xy, d.xy), 0.0, 1.0);
-    darkCol *= mix(1.0, 0.52, smoothstep(0.32, 1.0, corner));
-
+    if (isL < 0.5) {
+        // Rich dark velvet base infused deeply with theme color so fibers pop cleanly
+        vec3 darkCol = sky * 0.22 + hue * (0.09 + 0.24 * bank + 0.09 * fine * fine);
+        darkCol += mix(h0, h2, 0.5) * core * (0.20 + 0.14 * bass + 0.18 * kick);
+        darkCol += deepCol(acc, isL) * (bank * bank * bank) * (0.12 + 0.12 * energy);
+        // Soft luminous rim fading cleanly without harsh box vignette
+        darkCol *= mix(1.0, 0.52, smoothstep(0.32, 1.0, corner));
+        return darkCol;
+    }
     // Light theme: tactile cotton paper with soft watercolor washes of theme hues
     float tooth = (hash2(d.xy * 210.0 + d.z * 90.0) - 0.5) * 0.025;
     vec3 paper = mix(sky, vec3(1.0), 0.08 * (1.0 - smoothstep(0.0, 0.1, max(sky.r, max(sky.g, sky.b)) - min(sky.r, min(sky.g, sky.b)))));
@@ -75,8 +80,7 @@ vec3 skyPalette(vec3 d, vec3 drift, float seed, float isL, vec3 sky, vec3 ink, v
     wash = mix(wash, deepCol(acc, isL), smoothstep(0.64, 0.90, fine) * 0.13);
     wash += tooth;
     wash = mix(wash, mix(paper, ink, 0.08), smoothstep(0.50, 1.0, corner) * 0.24);
-
-    return mix(darkCol, wash, isL);
+    return wash;
 }
 
 void MAIN()
@@ -85,23 +89,27 @@ void MAIN()
     float a = time * 0.011;
     vec3 drift = vec3(sin(a), cos(a * 2.0 + 0.8) * 0.5, cos(a)) * 2.0;
 
-    vec3 colB = skyPalette(d, drift, bSeed, bLight, bSky.rgb, bInk.rgb, bAcc.rgb,
-                           bR.rgb, bY.rgb, bG.rgb, bC.rgb, bB.rgb, bM.rgb);
-    vec3 colA = skyPalette(d, drift, aSeed, aLight, aSky.rgb, aInk.rgb, aAcc.rgb,
-                           aR.rgb, aY.rgb, aG.rgb, aC.rgb, aB.rgb, aM.rgb);
-
-    // 4D wave sweeping cleanly across the heavens during ThemeShift
-    float field = dot(d, normalize(vec3(0.58, 0.68, 0.45))) * 0.55
-                + (fbm(d * 2.3 + drift * 0.4) - 0.5) * 0.30
-                + length(d.xy) * 0.16;
-    float front = mix(-1.25, 1.25, smoothstep(0.0, 1.0, shiftP));
-    float m = smoothstep(front + 0.16, front - 0.16, field);
-    float inShift = step(0.001, shiftP) * step(shiftP, 0.999);
-    float crest = exp(-pow((field - front) / 0.12, 2.0)) * sin(clamp(shiftP, 0.0, 1.0) * 3.14159265) * inShift;
-
-    vec3 col = mix(colB, colA, m);
-    vec3 rimCol = mix(deepCol(aAcc.rgb, aLight), deepCol(bAcc.rgb, bLight), 0.4);
-    col += mix(rimCol, mix(rimCol, vec3(1.0), 0.25), 1.0 - aLight) * crest * mix(0.55, 0.28, aLight);
+    vec3 col;
+    if (shifting > 0.5) {
+        vec3 colB = skyPalette(d, drift, bSeed, bLight, bSky.rgb, bInk.rgb, bAcc.rgb,
+                               bR.rgb, bY.rgb, bG.rgb, bC.rgb, bB.rgb, bM.rgb);
+        vec3 colA = skyPalette(d, drift, aSeed, aLight, aSky.rgb, aInk.rgb, aAcc.rgb,
+                               aR.rgb, aY.rgb, aG.rgb, aC.rgb, aB.rgb, aM.rgb);
+        // 4D wave sweeping cleanly across the heavens during ThemeShift
+        float field = dot(d, normalize(vec3(0.58, 0.68, 0.45))) * 0.55
+                    + (fbm(d * 2.3 + drift * 0.4) - 0.5) * 0.30
+                    + length(d.xy) * 0.16;
+        float front = mix(-1.25, 1.25, smoothstep(0.0, 1.0, shiftP));
+        float m = smoothstep(front + 0.16, front - 0.16, field);
+        float x = (field - front) / 0.12;
+        float crest = exp(-x * x) * sin(clamp(shiftP, 0.0, 1.0) * 3.14159265);
+        col = mix(colB, colA, m);
+        vec3 rimCol = mix(deepCol(aAcc.rgb, aLight), deepCol(bAcc.rgb, bLight), 0.4);
+        col += mix(rimCol, mix(rimCol, vec3(1.0), 0.25), 1.0 - aLight) * crest * mix(0.55, 0.28, aLight);
+    } else {
+        col = skyPalette(d, drift, aSeed, aLight, aSky.rgb, aInk.rgb, aAcc.rgb,
+                         aR.rgb, aY.rgb, aG.rgb, aC.rgb, aB.rgb, aM.rgb);
+    }
 
     float grain = (hash2(gl_FragCoord.xy) - 0.5) / 255.0;
     FRAGCOLOR = vec4(sqrt(clamp(col, 0.0, 1.0)) + grain, 1.0);

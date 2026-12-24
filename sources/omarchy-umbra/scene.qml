@@ -35,7 +35,7 @@ Item {
     property real realm: 0
     readonly property vector3d eyeAt: Qt.vector3d(Math.sin(time * 0.037) * 26, 66 + Math.sin(time * 0.053) * 6, -270)
 
-    readonly property var flesh: ambient.kept("flesh", () => Flesh.build())
+    readonly property var flesh: ambient.kept("flesh-" + Math.min(1, view.quality), () => Flesh.build(view.quality))
 
     function ease(from, to, dt, pace) { return from + (to - from) * (1 - Math.exp(-dt * pace)); }
 
@@ -93,15 +93,32 @@ Item {
         property color hueY: themed.yellow
     }
     // What stands in the air of the place, and so goes into its sky with the distance.
+    // One picture of it for all: each would be drawn on its own.
+    Texture {
+        id: skyTex
+        sourceItem: heavens
+        tilingModeHorizontal: Texture.ClampToEdge
+        tilingModeVertical: Texture.ClampToEdge
+    }
     component Solid: Lit {
-        property TextureInput picture: TextureInput {
-            texture: Texture { sourceItem: heavens; tilingModeHorizontal: Texture.ClampToEdge; tilingModeVertical: Texture.ClampToEdge }
-        }
+        property TextureInput picture: TextureInput { texture: skyTex }
     }
     component Ball: Solid {
         property real part: 0
+        // A world is drawn by the one whose pixels its radius is between.
+        property real least: 0
+        property real most: 1e9
+        property real lines: view.explicitTextureHeight
+        // The far side of a lantern is seen through its holes.
+        cullMode: part > 0 ? Material.BackFaceCulling : Material.NoCulling
         vertexShader: "ball.vert"
         fragmentShader: "ball.frag"
+    }
+    component Limb: Solid {
+        property real skip: 0
+        cullMode: Material.FrontFaceCulling
+        vertexShader: "limb.vert"
+        fragmentShader: "limb.frag"
     }
     component Shape: ProceduralMesh {
         property var parts: null
@@ -114,11 +131,12 @@ Item {
     View3D {
         id: heavens
         readonly property real lines: Math.min(view.explicitTextureHeight, [300, 420, 540][view.quality])
-        anchors.fill: parent
+        width: Math.max(1, Math.round(lines * scene.width / Math.max(1, scene.height) / ambient.scale))
+        height: Math.max(1, Math.round(lines / ambient.scale))
         visible: false
         renderMode: View3D.Offscreen
         explicitTextureHeight: Math.max(1, Math.round(lines))
-        explicitTextureWidth: Math.max(1, Math.round(lines * width / Math.max(1, height)))
+        explicitTextureWidth: Math.max(1, Math.round(lines * scene.width / Math.max(1, scene.height)))
         environment: SceneEnvironment {
             clearColor: "black"
             backgroundMode: SceneEnvironment.Color
@@ -173,10 +191,15 @@ Item {
                 fragmentShader: "far.frag"
             }
         }
-        Model {
-            geometry: Shape { parts: scene.flesh.ball }
-            instancing: Copies { instanceCount: 13 }
-            materials: Ball { part: 0 }
+        Repeater3D {
+            model: 3
+            Model {
+                id: worlds
+                required property int index
+                geometry: Shape { parts: scene.flesh.balls[worlds.index] }
+                instancing: Copies { instanceCount: 13 }
+                materials: Ball { part: 0; least: [0, 18, 70][worlds.index]; most: [18, 70, 1e9][worlds.index] }
+            }
         }
         Model {
             geometry: Shape { parts: scene.flesh.bead }
@@ -184,14 +207,19 @@ Item {
             materials: Ball { part: 1 }
         }
         Model {
-            geometry: Shape { parts: scene.flesh.bead }
+            geometry: Shape { parts: scene.flesh.stone }
             instancing: Copies { instanceCount: [50, 80, 120][view.quality] }
             materials: Ball { part: 2 }
         }
         Model {
             geometry: Shape { parts: scene.flesh.tube }
-            instancing: Copies { instanceCount: 26 + 72 + 10 }
-            materials: Solid { vertexShader: "limb.vert"; fragmentShader: "limb.frag" }
+            instancing: Copies { instanceCount: 26 + 72 }
+            materials: Limb {}
+        }
+        Model {
+            geometry: Shape { parts: scene.flesh.pillar }
+            instancing: Copies { instanceCount: 10 }
+            materials: Limb { skip: 26 + 72 }
         }
         Model {
             geometry: Shape { parts: scene.flesh.land }

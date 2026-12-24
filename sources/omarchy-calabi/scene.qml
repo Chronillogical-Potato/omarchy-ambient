@@ -153,7 +153,7 @@ Item {
                 normals: parts.normals
                 indexes: parts.indexes
             }
-            instancing: Copies { instanceCount: 25 }
+            instancing: Copies { instanceCount: Math.pow(scene.kind_?.degree ?? 5, 2) }
             materials: Themed {
                 property real stuff: kind?.stuff ?? 0
                 property real degree: kind?.degree ?? 5
@@ -164,6 +164,7 @@ Item {
                 property real bass: ambient.audio.bass
                 property real alpha: scene.alpha + scene.steerX * 1.1
                 property real beta: 0.45 * Math.sin(scene.time * 0.091) + scene.steerY * 0.8
+                property vector4d lean: Qt.vector4d(Math.cos(alpha), Math.sin(alpha), Math.cos(beta), Math.sin(beta))
                 property matrix4x4 stance: {
                     // One, it faces us; open, it shows itself from all around.
                     const e = scene.fold * scene.fold * (3 - 2 * scene.fold), t = scene.time;

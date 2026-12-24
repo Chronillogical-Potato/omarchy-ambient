@@ -88,7 +88,7 @@ vec4 seen_(vec3 p) { return VIEWPROJECTION_MATRIX * vec4(p, 1.0); }
 
 void MAIN()
 {
-    int i = INSTANCE_INDEX;
+    int i = INSTANCE_INDEX + int(skip + 0.5);
     float t = VERTEX.y, turn = VERTEX.x * 6.2832, id, thick, kind, long_;
     if (i < LINKS) {
         int k = int(floor(stand / PITCH)) - 1 + i / 2;

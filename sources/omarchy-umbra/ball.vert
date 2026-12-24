@@ -93,8 +93,31 @@ float noise3(vec3 p)
     for (int k = 0; k < 8; ++k) n[k] = float(at3(i + vec3(float(k & 1), float((k >> 1) & 1), float(k >> 2))) >> 8) / 16777216.0;
     return mix(mix(mix(n[0], n[1], f.x), mix(n[2], n[3], f.x), f.y), mix(mix(n[4], n[5], f.x), mix(n[6], n[7], f.x), f.y), f.z);
 }
-float lump(vec3 p) { return noise3(p * 1.7) * 0.6 + abs(noise3(p * 4.3) - 0.5) * 0.5 + noise3(p * 9.0) * 0.12; }
+// The same noise with its slope, from one look at the eight corners.
+vec4 noised(vec3 p)
+{
+    vec3 i = floor(p), f = fract(p), u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+    float n[8];
+    for (int k = 0; k < 8; ++k) n[k] = float(at3(i + vec3(float(k & 1), float((k >> 1) & 1), float(k >> 2))) >> 8) / 16777216.0;
+    float a = mix(n[0], n[1], u.x), b = mix(n[2], n[3], u.x), c = mix(n[4], n[5], u.x), e = mix(n[6], n[7], u.x);
+    float dx = mix(mix(n[1] - n[0], n[3] - n[2], u.y), mix(n[5] - n[4], n[7] - n[6], u.y), u.z);
+    float dy = mix(b - a, e - c, u.z), dz = mix(c, e, u.y) - mix(a, b, u.y);
+    return vec4(du * vec3(dx, dy, dz), mix(mix(a, b, u.y), mix(c, e, u.y), u.z));
+}
+vec4 lumped(vec3 p)
+{
+    vec4 a = noised(p * 1.7), b = noised(p * 4.3), c = noised(p * 9.0);
+    return vec4(a.xyz * 1.02 + b.xyz * (b.w < 0.5 ? -2.15 : 2.15) + c.xyz * 1.08, a.w * 0.6 + abs(b.w - 0.5) * 0.5 + c.w * 0.12);
+}
 
+// Whether a ball of radius r at c is wholly outside the view.
+bool unseen(vec3 c, float r)
+{
+    vec4 q = VIEWPROJECTION_MATRIX * vec4(c, 1.0);
+    vec3 x = vec3(VIEWPROJECTION_MATRIX[0][0], VIEWPROJECTION_MATRIX[1][0], VIEWPROJECTION_MATRIX[2][0]);
+    vec3 y = vec3(VIEWPROJECTION_MATRIX[0][1], VIEWPROJECTION_MATRIX[1][1], VIEWPROJECTION_MATRIX[2][1]);
+    return q.w < -r || abs(q.x) - q.w > r * sqrt(dot(x, x) + 1.0) || abs(q.y) - q.w > r * sqrt(dot(y, y) + 1.0);
+}
 void MAIN()
 {
     // part 0: worlds, 1: beads on the tendrils, 2: stones adrift.
@@ -127,14 +150,31 @@ void MAIN()
         v.xz = mat2(cos(y), sin(y), -sin(y), cos(y)) * v.xz;
         v.yz = mat2(cos(x), sin(x), -sin(x), cos(x)) * v.yz;
     }
+    // Out of sight: all of it goes to one point outside, before any of the dear work.
+    if (unseen(at, size * (kind > 2.5 ? 1.5 : 1.15))) {
+        world = normal_ = body = vec3(0.0);
+        trait = seen = vec4(0.0);
+        POSITION = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+    if (part < 0.5) {
+        // Each world is drawn once, as smooth as its size on the screen asks for: how many pixels its radius takes.
+        vec3 up = vec3(VIEWPROJECTION_MATRIX[0][1], VIEWPROJECTION_MATRIX[1][1], VIEWPROJECTION_MATRIX[2][1]);
+        float wide = size / (1.0 + 0.025 * kick) * length(up) * 0.5 * lines / max((VIEWPROJECTION_MATRIX * vec4(at, 1.0)).w, 1.0);
+        if (wide < least || wide >= most) {
+            world = normal_ = body = vec3(0.0);
+            trait = seen = vec4(0.0);
+            POSITION = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+        }
+    }
     vec3 o = normalize(VERTEX), n = v;
     float h = 0.0;
     if (rough > 0.0) {
         vec3 s = o + id * 3.7;
-        h = lump(s) - 0.45;
-        // Its slope, from two steps to the side.
-        vec3 t1 = normalize(cross(o, abs(o.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0))), t2 = cross(o, t1);
-        vec3 slope = (t1 * (lump(s + t1 * 0.03) - 0.45 - h) + t2 * (lump(s + t2 * 0.03) - 0.45 - h)) / 0.03 * rough;
+        vec4 l = lumped(s);
+        h = l.w - 0.45;
+        vec3 slope = (l.xyz - o * dot(l.xyz, o)) * rough;
         // As the ball is turned, so is its slope.
         vec3 u1 = normalize(cross(v, abs(v.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
         vec3 q = part < 1.5 ? vec3(dot(vec2(slope.x, slope.z), normalize(vec2(dot(v.xz, o.xz), v.x * o.z - v.z * o.x) + 1e-6)), slope.y, dot(vec2(slope.z, -slope.x), normalize(vec2(dot(v.xz, o.xz), v.x * o.z - v.z * o.x) + 1e-6))) : u1 * 0.0;
