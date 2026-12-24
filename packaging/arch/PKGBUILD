@@ -12,19 +12,22 @@ depends=('glibc' 'gcc-libs' 'bash' 'jq' 'socat' 'inotify-tools' 'hyprland' 'wayl
          'qt6-base' 'qt6-declarative' 'mpv' 'ffmpeg' 'libepoxy' 'libva' 'webkit2gtk-4.1' 'gtk3' 'gstreamer'
          'layer-shell-qt' 'qt6-quick3d'
          'omarchy-ttfx-layer>=0.5.4')
-makedepends=('wayland-protocols' 'pkgconf' 'qt6-shadertools' 'pipewire')
-checkdepends=('python')
+makedepends=('wayland-protocols' 'pkgconf' 'qt6-shadertools' 'libpipewire')
+checkdepends=('python' 'nodejs')
 optdepends=(
-  'intel-media-driver: VAAPI for Broadwell and newer Intel GPUs (omarchy-ambient-vdirect)'
-  'libva-intel-driver: VAAPI for Ivy Bridge and Haswell Intel GPUs (omarchy-ambient-vdirect)'
   'fs-uae: the Amiga Demos source'
   'curl: downloading the Amiga demos'
   'libarchive: unpacking the Amiga demos'
   'libpulse: scenes that react to what is playing'
+  'ttfx: the Terminal Effects source'
   'kitty: the Terminal Effects source'
   'ghostty: the Terminal Effects source'
-  'pipewire: optional RT Web Audio synth for Game Vibes (omarchy-ambient-jsgl)'
+  'libpipewire: sound for Game Vibes and video backgrounds'
   'gst-plugin-pipewire: PipeWire audio output for WebKitGTK Web Audio scenes'
+)
+optdepends_x86_64=(
+  'intel-media-driver: hardware video on Broadwell and newer Intel GPUs'
+  'libva-intel-driver: hardware video on Ivy Bridge and Haswell Intel GPUs'
 )
 options=('!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")

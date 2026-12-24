@@ -73,6 +73,16 @@ fake_omarchy() { # fake_omarchy <style|appearance>
     >"$OMARCHY_PATH/shell/plugins/services/idle/manifest.json"
 }
 
+# Waits for a log to say something, however slow the machine: at most 20 s.
+wait_for() { # wait_for <text> <file> [times]
+  local _
+  for _ in {1..200}; do
+    (($(grep -cF -- "$1" "$2" 2>/dev/null) >= ${3:-1})) && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
 monitors() { echo "$1" >"$scratch/monitors.json"; }
 workspaces() { echo "$1" >"$scratch/workspaces.json"; }
 clients() { echo "$1" >"$scratch/clients.json"; }

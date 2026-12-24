@@ -125,9 +125,10 @@ The `omarchy-ambient` package, from a repository that carries it or built from
 `packaging/arch/PKGBUILD`, changes nothing until you turn it on:
 
 ```sh
-omarchy-ambient install           # menu entries, the live screensaver, and OWE's place
-omarchy-ambient selector enable   # the background and theme selector
+omarchy-ambient install   # the selector, menu entries, live screensaver, and OWE's place
 ```
+
+Log out and back in once, so that Omarchy's own background commands reach it too.
 
 The shortcuts are one optional line in `~/.config/hypr/hyprland.lua`:
 

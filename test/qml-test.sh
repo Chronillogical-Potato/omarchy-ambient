@@ -327,11 +327,13 @@ PY
 env OMARCHY_AMBIENT_GAMEPAD_DEVICE="$scratch/pad" OMARCHY_AMBIENT_THEME_FILE="$theme_file" \
   QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 "$QML_BIN" "$scratch/probe.qml" >"$scratch/probe.log" 2>&1 &
 probe=$!
-sleep 3
+# The pad closes last: by then every button of it has been heard.
+wait_for "probe connected false" "$scratch/probe.log"
+wait_for "probe ticking" "$scratch/probe.log"
 kill -STOP $probe
 sleep 1.5
 kill -CONT $probe
-sleep 0.7
+wait_for "probe resumed" "$scratch/probe.log"
 kill $probe
 wait
 for line in "ticking true" "fire true" "cycle 1" "button b" "connected false" "resumed true" "keys false 0 0"; do
@@ -411,7 +413,8 @@ probe=$!
 sleep 1.2
 assert "nothing is recorded while nothing plays" bash -c '! grep -q "^parec" "$1"' _ "$scratch/sound.log"
 touch "$scratch/song"
-sleep 3
+wait_for "listen beats true" "$scratch/listen.log"
+wait_for "listen spectrum true" "$scratch/listen.log"
 assert "a scene hears the output's monitor, never a microphone" \
   grep -q -- '^parec --device=speakers.monitor ' "$scratch/sound.log"
 for line in "playing true" "beats true" "spectrum true"; do
@@ -420,7 +423,8 @@ done
 kill -STOP $probe
 sleep 1.2
 kill -CONT $probe
-sleep 2.5
+wait_for "parec --device" "$scratch/sound.log" 2
+wait_for "listen beats true" "$scratch/listen.log" 2
 assert "a scene picks the music up again after a pause" \
   bash -c '[[ $(grep -c "^parec" "$1") -ge 2 && $(grep -c "listen beats true" "$2") -ge 2 ]]' _ "$scratch/sound.log" "$scratch/listen.log"
 [[ -n ${KEEP_LOGS:-} ]] && cp "$scratch/sound.log" "$scratch/listen.log" "$KEEP_LOGS"

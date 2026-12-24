@@ -3979,7 +3979,7 @@ omarchy_install() {
   fi
 
   owe_takeover
-  [[ -f $OWE_TAKEOVER_MARKER ]] && echo "owe: replaced by omarchy-ambient; remove brings it back"
+  [[ -f $OWE_TAKEOVER_MARKER ]] && echo "owe: replaced by omarchy-ambient, in all of Omarchy from your next login; remove brings it back"
   if [[ -f $selector_dir/manifest.json ]]; then
     ( selector_enable ) || true
   fi
