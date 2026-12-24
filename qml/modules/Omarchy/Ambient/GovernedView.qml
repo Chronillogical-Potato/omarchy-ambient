@@ -22,17 +22,22 @@ View3D {
     property int _late: 0
     property int _slow: 0
     // How long it has gone well, and how long it has to before more pixels are tried:
-    // twice as long after each time they were too many, until five good minutes.
+    // twice as long after each time they were too many, until five good minutes with all.
     property real _well: 0
     property real _patience: 20
     property bool _trying: false
 
     function _count(warmup) { _warmup = warmup; _frames = 0; _span = 0; }
     function _afresh(warmup) { _count(warmup); _late = 0; _slow = 0; _well = 0; _trying = false; }
+    function _failed() {
+        if (_trying) _patience = Math.min(320, _patience * 2);
+        _trying = false;
+    }
     function _judge(held) {
         const fewer = quality > 1 && sharp > 0.6;
         if (held < (fewer ? 0.9 : 0.8)) {
-            if (_trying) _patience = Math.min(320, _patience * 2);
+            _well = 0;
+            _failed();
             if (fewer) {
                 _afresh(0.3);
                 // As many as would have held, if the pixels are what it takes.
@@ -46,11 +51,11 @@ View3D {
         _slow = 0;
         _well = held > 0.95 ? _well + _span : 0;
         if (_well > 30) _trying = false;
-        if (_well > 300) _patience = 20;
+        if (_well > 300 && sharp === 1) _patience = 20;
         if (quality > 1 && sharp < 1 && _well > _patience) {
             _afresh(0.3);
             _trying = true;
-            sharp = _steps[_steps.indexOf(sharp) - 1];
+            sharp = [0.72, 0.85].find(s => s > sharp) ?? 1;
         }
     }
 
@@ -74,7 +79,10 @@ View3D {
                 view._count(0);
                 if (++view._late < 4) return;
                 view._late = 0;
-                if (view.quality > 1 && view.sharp > 0.6) view.sharp = 0.6;
+                view._failed();
+                const fewer = view.quality > 1 && view.sharp > 0.6;
+                view._afresh(fewer ? 0.3 : 1.5);
+                if (fewer) view.sharp = 0.6;
                 else view.quality = 0;
                 return;
             }
