@@ -46,7 +46,8 @@ Item {
 
     function _read(palette) {
         const theme = ambient.theme, isLight = theme.mode === "light";
-        let sum = 2166136261;
+        // Started from here, the themes that come with Omarchy spread evenly over pick(3) to pick(6).
+        let sum = 569865706;
         for (const name of _names) {
             const c = Qt.color(theme[name]);
             for (const part of [c.r, c.g, c.b]) sum = Math.imul(sum ^ Math.round(part * 255), 16777619);
@@ -76,7 +77,15 @@ Item {
         shifted();
     }
 
-    Component.onCompleted: { _read(first); _read(second); }
+    // Reads the theme in force. It does so by itself; a scene that needs the seed in its own
+    // Component.onCompleted, which may come first, calls it there.
+    function start() {
+        if (_started) return;
+        _started = true;
+        _read(first); _read(second);
+    }
+    property bool _started: false
+    Component.onCompleted: start()
     Connections {
         target: ambient
         // Whoever tries one theme after another sees each front end, only sooner.
