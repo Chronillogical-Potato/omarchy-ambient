@@ -107,7 +107,7 @@ vec4 look(vec3 o, vec3 d, uint id)
             if (left < 0.02) break;
             // It is as thick as its bars are wide: what is seen of their sides.
             d = vec3(dot(d, u), dot(d, v), dot(d, n)); float deep = 0.0; vec2 lean = d.xy / max(d.z, 0.05);
-            for (int j = 1; j <= 5; ++j) { float m = sign_(q + lean * 0.016 * float(j), DOOR * 0.93, px).x; if (m > deep) { c += left * own * (m - deep) * (0.50 - 0.05 * float(j)) * (1.0 + loud); left *= 1.0 - (m - deep) / max(1.0 - deep, 0.01); deep = m; } }
+            for (int j = 1; j <= 5; ++j) { float m = sign_(q + lean * 0.016 * float(j), DOOR * 0.93, px).x; if (m > deep) { float x = (m - deep) / max(1.0 - deep, 0.01); c += left * own * x * (0.50 - 0.05 * float(j)) * (1.0 + loud); left *= 1.0 - x; deep = m; } }
             if (left < 0.02) break;
             o = vec3(q, -1.0); id = next; continue;
         }

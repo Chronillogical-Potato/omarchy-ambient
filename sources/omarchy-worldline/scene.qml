@@ -79,7 +79,7 @@ Item {
     readonly property var camStates: [
         { pos: Qt.vector3d(0.0, 5.8, 22.8), target: Qt.vector3d(0, 3.2, -3.0), fov: 50 },
         { pos: Qt.vector3d(13.5, 9.5, 20.5), target: Qt.vector3d(0, 2.8, -1.5), fov: 48 },
-        { pos: Qt.vector3d(-14.5, 4.5, 16.5), target: Qt.vector3d(0, 3.0, -2.0), fov: 48 },
+        { pos: Qt.vector3d(-15.0, 13.5, 21.0), target: Qt.vector3d(0, 2.6, -1.5), fov: 46 },
         { pos: Qt.vector3d(0.0, 15.5, 19.5), target: Qt.vector3d(0, 2.5, -2.0), fov: 46 }
     ]
 

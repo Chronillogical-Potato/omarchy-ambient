@@ -565,8 +565,12 @@ move, for every material that reads it.
 [`omarchy-umbra`](../sources/omarchy-umbra),
 [`omarchy-manifold`](../sources/omarchy-manifold),
 [`omarchy-limit`](../sources/omarchy-limit),
-[`omarchy-slice`](../sources/omarchy-slice) and
-[`omarchy-threshold`](../sources/omarchy-threshold) are built on it.
+[`omarchy-slice`](../sources/omarchy-slice),
+[`omarchy-threshold`](../sources/omarchy-threshold),
+[`omarchy-fibration`](../sources/omarchy-fibration),
+[`omarchy-calabi`](../sources/omarchy-calabi),
+[`omarchy-strata`](../sources/omarchy-strata) and
+[`omarchy-worldline`](../sources/omarchy-worldline) are built on it.
 The shaders of `omarchy-zonda-hh` are generated: edit those in its `src` folder
 and run `python3 src/generate.py`. `make install` leaves `src` out.
 
