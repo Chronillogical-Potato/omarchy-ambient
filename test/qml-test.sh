@@ -653,7 +653,7 @@ Item {
         const at = (fps, seconds) => new Array(Math.ceil(fps * seconds)).fill(1 / fps);
 const still = [0.9, 0.9, 0.9, 0.9], few = at(52, 2.1), good = at(60, 23);
         console.log("governed", after(at(60, 2.1)), after(few), after(at(35, 2.1)), after(at(12, 2.1)), after(at(12, 2.1).concat(at(40, 4))),
-            after(at(12, 2.1).concat(at(40, 6.5))), after(at(12, 9)), after([0.9].concat(at(60, 2.1), [0.9])), after(still), after(still.concat(still, [0.9])));
+            after(at(12, 2.1).concat(at(45, 6.5))), after(at(12, 2.1).concat(at(40, 4.5))), after(at(12, 9)), after([0.9].concat(at(60, 2.1), [0.9])), after(still), after(still.concat(still, [0.9])));
 console.log("governed again", after(few.concat(good)), after(few.concat(good, few, good)), after(few.concat(good, few, good, good)));
         // Fewer pixels buy nothing: all of them again, and it stays, until it goes much slower.
         const idle = one.createObject(all), slowed = at(45, 13);
@@ -670,7 +670,7 @@ console.log("governed again", after(few.concat(good)), after(few.concat(good, fe
         for (let s = 0; s < 1500 * 60; ++s) ambient.drawn(1 / (view.sharp === 1 ? 50 : 60));
         // One good window after two bad ones is not a good while.
         const other = one.createObject(all);
-        at(60, 3.1).concat(at(12, 2.1), at(60, 18), at(40, 4.1), at(60, 4)).forEach(dt => ambient.drawn(dt));
+        at(60, 3.1).concat(at(12, 2.1), at(60, 18), at(45, 4.1), at(60, 4)).forEach(dt => ambient.drawn(dt));
         const early = other.sharp;
         at(60, 26).forEach(dt => ambient.drawn(dt));
         const before = other.sharp;
@@ -681,7 +681,7 @@ console.log("governed again", after(few.concat(good)), after(few.concat(good, fe
 QML
   governed=$(WAYLAND_DISPLAY=$display XDG_CACHE_HOME=$scratch/governed/cache OMARCHY_AMBIENT_THEME_FILE=$theme_file QT_FORCE_STDERR_LOGGING=1 \
     timeout 60 "$QML_BIN" --on-battery full --poster "$scratch/governed.png" --size 160x90 "$scratch/governed/scene.qml" 2>&1 | grep -o 'governed .*' | tr '\n' ' ')
-  assert_eq "a view gives up pixels, then quality, as its speed asks for, none for a pause, and tries again" "$governed" "governed 2>2x1 2>2x0.85 2>2x0.72 2>2x0.6 2>2x0.6 2>1x0.6 2>0x0.5 2>2x1 2>2x0.6 2>0x0.5 governed again 2>2x1 2>2x0.85 2>2x1 governed vain 2x1 2x1 2>2x0.6 governed long 7 0.6 0.72 0.72 "
+  assert_eq "a view gives up pixels, then quality, as its speed asks for, none for a pause, and tries again" "$governed" "governed 2>2x1 2>2x0.85 2>2x0.72 2>2x0.6 2>2x0.6 2>1x0.6 2>0x0.5 2>0x0.5 2>2x1 2>2x0.6 2>0x0.5 governed again 2>2x1 2>2x0.85 2>2x1 governed vain 2x1 2x1 2>2x0.6 governed long 7 0.6 0.72 0.72 "
   export -f draw
   find "$ROOT"/sources/*/scene.qml -printf '%h\0' | xargs -0 -P 4 -I{} bash -c 'draw "$@"' _ {} "$theme_file" "$QML_BIN" "$scratch/drawn" "$display"
   for qml in "$ROOT"/sources/*/scene.qml; do

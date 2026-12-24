@@ -7,7 +7,8 @@ import QtQuick3D
 // fewest buy no frames either (a GPU that slows down as it is given less to do, as a
 // MacBook Neo's), it draws them all again. Only where they do and are still too many,
 // below 80% over six seconds, does it step `quality` down (2, 1, 0): that compiles its
-// shaders again, the picture stops meanwhile, and there is no way back.
+// shaders again, the picture stops meanwhile, and there is no way back. So below 70% it
+// waits four seconds and goes all the way at once: the step between would not be enough.
 // `quality=low|medium|high` in the source's settings fixes it.
 View3D {
     id: view
@@ -54,7 +55,8 @@ View3D {
                 return;
             }
             _sum += held;
-            if (++_slow < 3) return;
+            _slow += 1;
+            if (_slow < (_sum < 0.7 * _slow ? 2 : 3)) return;
             const mean = _sum / _slow;
             _slow = 0;
             _sum = 0;
@@ -64,7 +66,7 @@ View3D {
                 sharp = 1;
             } else if (mean < 0.8) {
                 _afresh(1.5);
-                quality = mean < 0.4 ? 0 : quality - 1;
+                quality = mean < 0.7 ? 0 : quality - 1;
             }
             return;
         }
