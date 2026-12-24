@@ -1341,17 +1341,25 @@ QScreen *findScreenByName(const QString &outputName) {
     return QGuiApplication::primaryScreen();
 }
 
-// Qt Quick 3D keeps every shader it ever made in one file, reads all of it at
-// each start and never drops the ones of scenes that changed since. All the
-// bundled scenes take 4 MB; past 12 MB the file is mostly leftovers and a scene
-// takes seconds to appear, so it starts over.
+// Qt keeps every shader and pipeline it ever made in one file of each kind, holds all
+// of it in memory while it runs and never drops the ones of scenes that changed since.
+// So every scene has its own, named after its folder. The largest takes 1 MB; past 3 MB
+// a file is mostly leftovers, and starts over.
 void trimShaderCache() {
-    constexpr qint64 most = 12 * 1024 * 1024;
-    const QDir cache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation));
-    const QStringList kinds = cache.entryList({QStringLiteral("q3dshadercache-*")}, QDir::Dirs | QDir::NoSymLinks);
-    for (const QString &kind : kinds) {
-        const QFileInfo file(cache.filePath(kind + QStringLiteral("/q3dshadercache.qsbc")));
-        if (file.isFile() && !file.isSymLink() && file.size() > most) QFile::remove(file.filePath());
+    constexpr qint64 most = 3 * 1024 * 1024;
+    const QStringList kinds{QStringLiteral("q3dshadercache-*"), QStringLiteral("qtpipelinecache-*")};
+    const QDir own(QStandardPaths::writableLocation(QStandardPaths::CacheLocation));
+    for (const QString &kind : own.entryList(kinds, QDir::Dirs | QDir::NoSymLinks)) {
+        const QDir dir(own.filePath(kind));
+        for (const QFileInfo &file : dir.entryInfoList(QDir::Files | QDir::NoSymLinks))
+            if (file.size() > most) QFile::remove(file.filePath());
+    }
+    // The ones all scenes shared until 0.9.10.
+    const QDir shared(QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QLatin1String("/omarchy-ambient-qml"));
+    for (const QString &kind : shared.entryList(kinds + QStringList{QStringLiteral("qtshadercache-*"), QStringLiteral("qmlcache")}, QDir::Dirs | QDir::NoSymLinks)) {
+        const QDir dir(shared.filePath(kind));
+        for (const QFileInfo &file : dir.entryInfoList(QDir::Files | QDir::NoSymLinks)) QFile::remove(file.filePath());
+        shared.rmdir(kind);
     }
 }
 
@@ -1388,7 +1396,7 @@ int main(int argc, char *argv[]) {
     }
 
     QGuiApplication app(argc, argv);
-    app.setApplicationName(QStringLiteral("omarchy-ambient-qml"));
+    app.setApplicationName(QLatin1String("omarchy-ambient-qml/scenes/") + ModelStore::safe(QFileInfo(resolvedScene).absoluteDir().dirName()));
     trimShaderCache();
 
     AmbientContext ambient(opt);
@@ -1478,12 +1486,22 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
-    // What loading left behind goes back to the system: neither the engine nor the
-    // allocator would do it by themselves in a scene that makes little garbage.
-    QTimer::singleShot(3000, &engine, [&engine]() {
+    // What loading left behind goes back to the system, and what a step in quality does:
+    // neither the engine nor the allocator would do it by themselves in a scene that
+    // makes little garbage.
+    QTimer tidy;
+    tidy.setSingleShot(true);
+    tidy.setInterval(3000);
+    QObject::connect(&tidy, &QTimer::timeout, &engine, [&engine]() {
         engine.collectGarbage();
         ::malloc_trim(0);
     });
+    tidy.start();
+    QList<QObject *> views = rootObj->findChildren<QObject *>();
+    views.prepend(rootObj.get());
+    for (QObject *view : std::as_const(views))
+        if (QByteArrayView(view->metaObject()->className()).startsWith("GovernedView"))
+            QObject::connect(view, SIGNAL(qualityChanged()), &tidy, SLOT(start()));
 
     std::unique_ptr<QQuickWindow> ownedWindow;
     QQuickWindow *window = qobject_cast<QQuickWindow *>(rootObj.get());

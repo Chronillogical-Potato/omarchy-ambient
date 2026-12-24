@@ -291,9 +291,9 @@ public:
         m_scene = scene;
         m_making = making;
         const QDir folder = QFileInfo(scene).absoluteDir();
-        const QString cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
         if (cache.isEmpty()) return;
-        m_dir = cache + QLatin1String("/models/") + safe(folder.dirName());
+        m_dir = cache + QLatin1String("/omarchy-ambient-qml/models/") + safe(folder.dirName());
         // Whatever could change a model: every script of the scene and the shared ones.
         QCryptographicHash hash(QCryptographicHash::Sha256);
         hash.addData(QByteArrayLiteral("models 1"));
@@ -329,12 +329,14 @@ public:
         return ModelBytes::unpack(bytes, engine, same) ? same : value;
     }
 
-private:
+    // A name that can be a file's.
     static QString safe(QString name) {
         static const QRegularExpression odd(QStringLiteral("[^A-Za-z0-9_.-]"));
         name.replace(odd, QStringLiteral("_"));
         return name.startsWith(QLatin1Char('.')) ? QLatin1Char('_') + name : name;
     }
+
+private:
     QString file(const QString &name) const { return m_dir + QLatin1Char('/') + safe(name) + QLatin1Char('.') + m_version + QLatin1String(".model"); }
 
     bool read(QJSEngine *engine, const QString &name, QJSValue &value) const {

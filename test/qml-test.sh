@@ -126,19 +126,26 @@ assert "headless offscreen --poster renders a PNG" \
     "$QML_BIN" --scene "$poster_scene" --poster "$poster_out" --size 320x180
 assert "rendered poster file exists and is non-empty" test -s "$poster_out"
 
-# The shaders of old scenes pile up in one file that every start reads whole.
-shaders=$scratch/shaders/omarchy-ambient-qml/q3dshadercache-test
-mkdir -p "$shaders"
-for size in 11M 13M; do
+# The shaders of old versions of a scene pile up in one file that every start reads
+# whole; until 0.9.10 those of all scenes did.
+old=$scratch/shaders/omarchy-ambient-qml
+shaders=$old/scenes/$(basename "$(dirname "$poster_scene")")/q3dshadercache-test
+mkdir -p "$shaders" "$old/q3dshadercache-test" "$old/qmlcache" "$old/models/some"
+: >"$old/q3dshadercache-test/q3dshadercache.qsbc"
+: >"$old/qmlcache/some.qmlc"
+: >"$old/models/some/a.model"
+for size in 2M 4M; do
   truncate -s "$size" "$shaders/q3dshadercache.qsbc"
   XDG_CACHE_HOME=$scratch/shaders QT_QPA_PLATFORM=offscreen OMARCHY_AMBIENT_THEME_FILE=$theme_file \
     "$QML_BIN" --scene "$poster_scene" --poster "$poster_out" --size 320x180 >/dev/null 2>&1
-  if [[ $size == 11M ]]; then
+  if [[ $size == 2M ]]; then
     assert "the shader cache is kept" test -s "$shaders/q3dshadercache.qsbc"
   else
     assert "an overgrown shader cache starts over" test ! -e "$shaders/q3dshadercache.qsbc"
   fi
 done
+assert "the cache all scenes shared goes, and the models stay" \
+  bash -c '[[ ! -e $1/q3dshadercache-test && ! -e $1/qmlcache && -f $1/models/some/a.model ]]' _ "$old"
 
 pixel_check=$(python3 - "$poster_out" <<'PY'
 import struct, sys, zlib
@@ -620,6 +627,32 @@ if [[ -S $display && -z ${CI:-} ]] && "$QML_BIN" --check "$ROOT/sources/omarchy-
     WAYLAND_DISPLAY=$5 XDG_CACHE_HOME=$4/cache-$id OMARCHY_AMBIENT_THEME_FILE=$2 QT_FORCE_STDERR_LOGGING=1 timeout 60 "$3" \
       --poster "$4/$id.png" --poster-ms 500 --size 160x90 "$1/scene.qml" >"$4/$id.log" 2>&1 || echo "exit $?: failed" >>"$4/$id.log"
   }
+  # What a GovernedView does at each speed, told the frames instead of drawing them.
+  mkdir -p "$scratch/governed"
+  cat >"$scratch/governed/scene.qml" <<'QML'
+import QtQuick
+import Omarchy.Ambient
+Item {
+    id: all
+    Component { id: one; GovernedView {} }
+    function after(gaps) {
+        const view = one.createObject(all);
+        for (let i = 0; i < 190; ++i) ambient.drawn(1 / 60); // while its shaders compile
+        const first = view.quality;
+        gaps.forEach(dt => ambient.drawn(dt));
+        const now = view.quality;
+        view.destroy();
+        return first + ">" + now;
+    }
+    Component.onCompleted: {
+        const at = (fps, seconds) => new Array(Math.ceil(fps * seconds)).fill(1 / fps);
+        console.log("governed", after(at(60, 2.1)), after(at(35, 2.1)), after(at(12, 2.1)), after([0.9].concat(at(60, 2.1), [0.9])), after([0.9, 0.9, 0.9, 0.9]));
+    }
+}
+QML
+  governed=$(WAYLAND_DISPLAY=$display XDG_CACHE_HOME=$scratch/governed/cache OMARCHY_AMBIENT_THEME_FILE=$theme_file QT_FORCE_STDERR_LOGGING=1 \
+    timeout 60 "$QML_BIN" --poster "$scratch/governed.png" --size 160x90 "$scratch/governed/scene.qml" 2>&1 | grep -o 'governed .*')
+  assert_eq "a view gives up as much quality as its speed asks for, and none for a pause" "$governed" "governed 2>2 2>1 2>0 2>2 2>0"
   export -f draw
   find "$ROOT"/sources/*/scene.qml -printf '%h\0' | xargs -0 -P 4 -I{} bash -c 'draw "$@"' _ {} "$theme_file" "$QML_BIN" "$scratch/drawn" "$display"
   for qml in "$ROOT"/sources/*/scene.qml; do
