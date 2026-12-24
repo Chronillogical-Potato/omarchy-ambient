@@ -2,291 +2,178 @@ import QtQuick
 import QtQuick3D
 import QtQuick3D.Helpers
 import Omarchy.Ambient
-import "calabi.js" as Calabi
+import "folds.js" as Folds
 
-// A Calabi-Yau cross-section — the curled-up extra dimensions — sculpted as an
-// iridescent, glossy, folded sheet of liquid pearl glass turning in 4D over a
-// receding lattice of smaller crystalline manifolds. Each theme's seed picks
-// its fold order (n = 3..7) and folding angle.
-//   Pointer / Left Stick : steers the 4D projection angle and tilts the manifold
-//   Left Click / A       : sends a harmonic ripple across the hero sheets and lattice
-//   Right Click / LB/RB  : cycles camera viewpoints (hero, mandala, horizon, intimate)
-//   Wheel / Triggers     : speeds up or slows down the 4D folding and drift
+// One mark, that is many. Seen from here it is a single Omarchy mark; when it opens
+// through the dimensions we do not have, it turns out to be 4, 9, 16 or 25 of them,
+// joined by their borders in the folded shape that string theory puts in every point of
+// space (z1^n + z2^n = 1). When the theme changes all of them close into one mark again,
+// and from it comes another room, with another number of folds and made of something
+// else. The pointer turns it through the fourth dimension, a click closes or opens it, a
+// right click or LB/RB bring the next shape, the wheel or triggers go faster. Each mark
+// listens to a part of the music.
 Item {
     id: scene
 
     property real time: 0
+    // The clock starts over here, so shaders get it whole however long this runs: 1000 turns for every
+    // sin(time * w) whose w has three decimals.
     readonly property real loop: 2000 * Math.PI
-    property real flow: 0
-    property real speed: 1.0
-    property real ripple: 100
-    property int viewIndex: 0
-    property real camBlend: 0
-    property real alpha4D: 0.42
-    property real beta4D: 0.0
 
-    readonly property var geoLow: ambient.kept("calabi-18", () => Calabi.build(18, 16))
-    readonly property var geoHigh: ambient.kept("calabi-26", () => Calabi.build(26, 22))
+    property real fold: 1
+    property bool closed: false
+    property real since: 0
+    property real alone: 0
+    property real wave: 100
+    property real pace: 1
+    property real alpha: 0.6
+    property real steerX: 0
+    property real steerY: 0
+    property real flash: 0
+    property int step: 0
 
-    function ease(from, to, dt, rate) {
-        return from + (to - from) * (1 - Math.exp(-dt * rate));
+    property int now: 0
+    property var kinds: [null, null]
+    // The marks change when they are one, which is when nobody can tell.
+    readonly property bool late: !shift.moving || shift.progress >= 0.44
+    readonly property var tones: late ? shift.after : shift.before
+    readonly property var kind_: kinds[late ? now : 1 - now] ?? kinds[now]
+    onLateChanged: if (late && shift.moving) { flash = 1; wave = 0; }
+
+    function ease(from, to, dt, pace) { return from + (to - from) * (1 - Math.exp(-dt * pace)); }
+    function kind(palette, step) {
+        const s = palette.seed;
+        return {
+            degree: 2 + (palette.pick(4) + step) % 4,
+            stuff: (Math.floor(s * 24) + step) % 4,
+            room: (Math.floor(s * 219) + step * 3) % 4,
+            first: (Math.floor(s * 273) + step) % 6
+        };
     }
+    function settle() { const next = kinds.slice(); next[now] = kind(shift.after, step); kinds = next; }
+    Component.onCompleted: { shift.start(); settle(); }
 
     ThemeColors { id: themed }
     ThemeShift {
         id: shift
-        seconds: 3.6
-        onShifted: scene.ripple = 0.0
+        seconds: 4.6
+        onShifted: { scene.now = 1 - scene.now; scene.settle(); scene.alone = 0; scene.closed = false; scene.since = 0; }
     }
-
     Pilot {
         id: pilot
-        autoFire: 14
-        onFire: scene.ripple = 0.0
-        onCycle: step => {
-            scene.viewIndex = (scene.viewIndex + step + 4) % 4;
-        }
-        onButton: scene.ripple = 0.0
+        autoFire: 0
+        onFire: { if (!shift.moving) { scene.closed = !scene.closed; scene.since = 0; scene.wave = 0; } }
+        onCycle: step => { if (!shift.moving) { scene.step += step > 0 ? 1 : 19; shift.again(); } }
+        onButton: { if (!shift.moving) { scene.step += 1; shift.again(); } }
     }
-
     Connections {
         target: ambient.audio
-        function onBeat(strength) {
-            if (strength > 0.52 && scene.ripple > 2.2) scene.ripple = 0.0;
-        }
+        function onBeat(strength) { if (strength > 0.55 && scene.wave > 2.5) scene.wave = 0; }
     }
-
     Connections {
         target: ambient
         function onTick(dt) {
             scene.time += dt;
             if (scene.time >= scene.loop) scene.time -= scene.loop;
-
-            const want = 1.0 + 1.8 * Math.max(0, pilot.boost) + 0.72 * Math.min(0, pilot.boost) + ambient.audio.energy * 0.45;
-            scene.speed = scene.ease(scene.speed, want, dt, 1.8);
-            scene.flow = (scene.flow + dt * scene.speed) % scene.loop;
-            scene.ripple = Math.min(100, scene.ripple + dt * 1.15);
-
-            const targetA = 0.48 + Math.sin(scene.time * 0.091) * 0.42 + pilot.steerX * 0.65 + pilot.orbitX * 0.012;
-            const targetB = Math.sin(scene.time * 0.067) * 0.35 + pilot.steerY * 0.55 + pilot.orbitY * 0.012;
-            scene.alpha4D = scene.ease(scene.alpha4D, targetA, dt, 2.2);
-            scene.beta4D = scene.ease(scene.beta4D, targetB, dt, 2.2);
-            scene.camBlend = scene.ease(scene.camBlend, scene.viewIndex, dt, 1.4);
+            scene.wave = Math.min(100, scene.wave + dt);
+            scene.flash = scene.ease(scene.flash, 0, dt, 3);
+            scene.alone += dt; scene.since += dt;
+            // By itself it is open most of the time, and one now and then.
+            if (scene.since > (scene.closed ? 4.5 : 24)) { scene.closed = !scene.closed; scene.since = 0; }
+            if (scene.alone > 75 && !shift.moving && pilot.manual < 0.1) { scene.step += 1; shift.again(); }
+            const shut = shift.moving ? shift.progress < 0.46 : scene.closed;
+            scene.fold = Math.max(0, Math.min(1, scene.fold + dt / (shift.moving ? 1.9 : 3.2) * (shut ? -1 : 1)));
+            scene.pace = scene.ease(scene.pace, 1 + 4 * Math.max(0, pilot.boost) + 0.9 * Math.min(0, pilot.boost) + 0.9 * ambient.audio.energy, dt, 2);
+            scene.alpha = (scene.alpha + dt * scene.pace * 0.16) % (2 * Math.PI);
+            scene.steerX = scene.ease(scene.steerX, pilot.steerX, dt, 2.5);
+            scene.steerY = scene.ease(scene.steerY, pilot.steerY, dt, 2.5);
         }
     }
 
-    readonly property var camStates: [
-        { pos: Qt.vector3d(0.0, 5.2, 16.5), target: Qt.vector3d(0, -0.4, 0), fov: 44 },
-        { pos: Qt.vector3d(0.0, 13.2, 11.4), target: Qt.vector3d(0, 0.0, 0), fov: 44 },
-        { pos: Qt.vector3d(-11.5, 2.4, 15.0), target: Qt.vector3d(0, -1.2, -3.5), fov: 46 },
-        { pos: Qt.vector3d(8.2, 4.8, 12.2), target: Qt.vector3d(0, 0.2, 0), fov: 48 }
-    ]
-
-    function blendVec(key) {
-        const i0 = Math.floor(camBlend) % 4;
-        const i1 = (i0 + 1) % 4;
-        const f = camBlend - Math.floor(camBlend);
-        const s = f * f * (3 - 2 * f);
-        const a = camStates[i0][key], b = camStates[i1][key];
-        return Qt.vector3d(a.x + (b.x - a.x) * s, a.y + (b.y - a.y) * s, a.z + (b.z - a.z) * s);
-    }
-
-    function camPos() {
-        const p = blendVec("pos");
-        return Qt.vector3d(
-            p.x + Math.sin(time * 0.073) * 1.4 + pilot.steerX * 1.8,
-            p.y + Math.sin(time * 0.059 + 1.0) * 0.8 + pilot.steerY * 1.2,
-            p.z + Math.cos(time * 0.043) * 0.9
-        );
-    }
-
-    function camTarget() {
-        return blendVec("target");
-    }
-
-    function camFov() {
-        const i0 = Math.floor(camBlend) % 4;
-        const i1 = (i0 + 1) % 4;
-        const f = camBlend - Math.floor(camBlend);
-        const s = f * f * (3 - 2 * f);
-        const base = camStates[i0].fov + (camStates[i1].fov - camStates[i0].fov) * s;
-        return Math.min(82, base * Math.max(1, Math.sqrt(1.22 * scene.height / Math.max(1, scene.width))));
-    }
-
-    component Shared: CustomMaterial {
+    component Themed: CustomMaterial {
+        property var of: scene.tones
+        property var kind: scene.kind_
         shadingMode: CustomMaterial.Unshaded
         cullMode: Material.NoCulling
-
         property real time: scene.time
-        property real flow: scene.flow
-        property real ripple: scene.ripple
-        property real shiftP: shift.progress
-        property vector4d turn4: Qt.vector4d(scene.alpha4D, scene.beta4D, scene.flow * 0.14, scene.time * 0.037)
-        property vector2d steer: Qt.vector2d(pilot.steerX, pilot.steerY)
-
         property matrix4x4 spectrum: ambient.audio.spectrum
         property real kick: ambient.audio.kick
-        property real bass: ambient.audio.bass
-        property real mid: ambient.audio.mid
-        property real treble: ambient.audio.treble
-        property real energy: ambient.audio.energy
-
-        property color bSky: shift.before.background
-        property color bInk: shift.before.foreground
-        property color bAcc: shift.before.accent
-        property color bR: shift.before.red
-        property color bY: shift.before.yellow
-        property color bG: shift.before.green
-        property color bC: shift.before.cyan
-        property color bB: shift.before.blue
-        property color bM: shift.before.magenta
-        property real bLight: shift.before.light
-        property real bSeed: shift.before.seed
-
-        property color aSky: shift.after.background
-        property color aInk: shift.after.foreground
-        property color aAcc: shift.after.accent
-        property color aR: shift.after.red
-        property color aY: shift.after.yellow
-        property color aG: shift.after.green
-        property color aC: shift.after.cyan
-        property color aB: shift.after.blue
-        property color aM: shift.after.magenta
-        property real aLight: shift.after.light
-        property real aSeed: shift.after.seed
-    }
-
-    component SkyTex: Shared {
-        property TextureInput picture: TextureInput {
-            texture: Texture {
-                sourceItem: heavens
-                tilingModeHorizontal: Texture.ClampToEdge
-                tilingModeVertical: Texture.ClampToEdge
-            }
-        }
-    }
-
-    component MeshPart: ProceduralMesh {
-        property var parts: null
-        positions: parts?.positions ?? []
-        normals: parts?.normals ?? []
-        uv0s: parts?.uv0s ?? []
-        indexes: parts?.indexes ?? []
-    }
-
-    View3D {
-        id: heavens
-        readonly property real lines: Math.min(view.explicitTextureHeight, [280, 400, 520][view.quality])
-        anchors.fill: parent
-        visible: false
-        renderMode: View3D.Offscreen
-        explicitTextureHeight: Math.max(1, Math.round(lines))
-        explicitTextureWidth: Math.max(1, Math.round(lines * width / Math.max(1, height)))
-        environment: SceneEnvironment {
-            clearColor: "black"
-            backgroundMode: SceneEnvironment.Color
-            antialiasingMode: SceneEnvironment.NoAA
-            tonemapMode: SceneEnvironment.TonemapModeNone
-        }
-        camera: skyCam
-        PerspectiveCamera {
-            id: skyCam
-            position: camera.scenePosition
-            rotation: camera.sceneRotation
-            fieldOfView: camera.fieldOfView
-            clipNear: camera.clipNear
-            clipFar: camera.clipFar
-        }
-        Model {
-            source: "#Sphere"
-            position: skyCam.position
-            scale: Qt.vector3d(30, 30, 30)
-            materials: Shared {
-                cullMode: Material.FrontFaceCulling
-                depthDrawMode: Material.NeverDepthDraw
-                vertexShader: "sky.vert"
-                fragmentShader: "sky.frag"
-            }
-        }
+        property real first: kind?.first ?? 0
+        property real light: of.light
+        property color sky: of.background
+        property color ink: of.foreground
+        property color hueR: of.red
+        property color hueY: of.yellow
+        property color hueG: of.green
+        property color hueC: of.cyan
+        property color hueB: of.blue
+        property color hueM: of.magenta
     }
 
     GovernedView {
         id: view
-        environment: Lens {
-            colors: themed
-            quality: view.quality
-            glow: 0.72
-            adjustmentSaturation: 1.24
-            adjustmentContrast: 1.05
-            vignetteEnabled: false
-        }
-
+        environment: Lens { colors: themed; quality: view.quality; glow: 0.7; adjustmentSaturation: 1.12; adjustmentContrast: 1.04; vignetteEnabled: false }
         PerspectiveCamera {
-            id: camera
-            position: scene.camPos()
-            fieldOfView: scene.camFov()
+            z: 7.2 + 0.35 * Math.sin(scene.time * 0.13)
+            fieldOfView: Math.min(80, 38 * Math.max(1, scene.height / Math.max(1, scene.width)))
             clipNear: 0.5
-            clipFar: 260
-            Component.onCompleted: lookAt(scene.camTarget())
-            onPositionChanged: lookAt(scene.camTarget())
+            clipFar: 60
         }
-
-        Model {
-            source: "#Sphere"
-            depthBias: 1e6
-            position: camera.scenePosition
-            scale: Qt.vector3d(40, 40, 40)
-            materials: SkyTex {
-                cullMode: Material.FrontFaceCulling
-                depthDrawMode: Material.NeverDepthDraw
-                vertexShader: "far.vert"
-                fragmentShader: "far.frag"
-            }
-        }
-
-        // Receding lattice of graceful miniature Calabi-Yau rings below & behind
-        Model {
-            geometry: MeshPart { parts: (view.quality > 0 ? scene.geoHigh : scene.geoLow).mini }
-            instancing: Copies { instanceCount: [144, 216, 288][view.quality] }
-            materials: SkyTex {
-                vertexShader: "lattice.vert"
-                fragmentShader: "lattice.frag"
-            }
-        }
-
-        // Hero Calabi-Yau manifold: up to 7x7 = 49 glossy iridescent folded sheets
-        Model {
-            geometry: MeshPart { parts: (view.quality > 0 ? scene.geoHigh : scene.geoLow).patch }
-            instancing: Copies { instanceCount: 49 }
-            materials: SkyTex {
-                vertexShader: "manifold.vert"
-                fragmentShader: "manifold.frag"
-            }
-        }
-
-        // Sculpted Omarchy mark crowning the glowing focal center of the manifold
-        Node {
-            position: Qt.vector3d(0, 1.55 + Math.sin(scene.time * 0.22) * 0.18, 5.6)
-            eulerRotation: Qt.vector3d(
-                Math.sin(scene.time * 0.16) * 6 + pilot.steerY * 10,
-                Math.sin(scene.time * 0.11) * 14 + pilot.steerX * 16,
-                Math.sin(scene.time * 0.08) * 3
-            )
-            scale: {
-                const s = 0.148 + 0.018 * ambient.audio.kick + 0.012 * Math.exp(-scene.ripple * 1.8);
-                return Qt.vector3d(s, s, s);
-            }
+        Repeater3D {
+            model: 2
             Model {
-                geometry: LogoGeometry {
-                    mark: "icon"
-                    depth: 1.8
-                    bevel: 0.20
+                id: sheet
+                required property int index
+                readonly property bool fresh: scene.now === index
+                visible: scene.kinds[index] !== null && (fresh || shift.moving)
+                source: "#Rectangle"
+                instancing: Copies { instanceCount: 1 }
+                depthBias: 1e6
+                materials: Themed {
+                    of: sheet.fresh ? shift.after : shift.before
+                    kind: scene.kinds[sheet.index]
+                    depthDrawMode: Material.NeverDepthDraw
+                    property real room: kind?.room ?? 0
+                    property real aspect: scene.width / Math.max(1, scene.height)
+                    property real grain: 2 / Math.max(1, view.explicitTextureHeight > 0 ? view.explicitTextureHeight : scene.height)
+                    property vector2d sway: Qt.vector2d(0.05 * Math.sin(scene.time * 0.11) - 0.05 * scene.steerX, 0.04 * Math.sin(scene.time * 0.17) - 0.04 * scene.steerY)
+                    property real moving: shift.moving ? 1 : 0
+                    property real side_: sheet.fresh ? 1 : 0
+                    property real front: { const x = Math.min(1, Math.max(0, (shift.progress - 0.44) / 0.34)); return x * x * (1.6 - 0.6 * x); }
+                    vertexShader: "plane.vert"
+                    fragmentShader: "room.frag"
                 }
-                materials: Shared {
-                    cullMode: Material.BackFaceCulling
-                    vertexShader: "mark.vert"
-                    fragmentShader: "mark.frag"
+            }
+        }
+        Model {
+            visible: scene.kind_ !== null
+            geometry: ProceduralMesh {
+                readonly property var parts: ambient.kept("mark-" + [2, 3, 4][view.quality], () => Folds.sheet([2, 3, 4][view.quality]))
+                positions: parts.positions
+                normals: parts.normals
+                indexes: parts.indexes
+            }
+            instancing: Copies { instanceCount: 25 }
+            materials: Themed {
+                property real stuff: kind?.stuff ?? 0
+                property real degree: kind?.degree ?? 5
+                property real big: [1.02, 1.22, 1.30, 1.36][degree - 2]
+                property real fold: scene.fold
+                property real wave: scene.wave
+                property real flash: scene.flash
+                property real bass: ambient.audio.bass
+                property real alpha: scene.alpha + scene.steerX * 1.1
+                property real beta: 0.45 * Math.sin(scene.time * 0.091) + scene.steerY * 0.8
+                property matrix4x4 stance: {
+                    // One, it faces us; open, it shows itself from all around.
+                    const e = scene.fold * scene.fold * (3 - 2 * scene.fold), t = scene.time;
+                    const a = (0.30 + 0.75 * e) * Math.sin(t * 0.17) + 0.25 * scene.steerX, b = (0.16 + 0.42 * e) * Math.sin(t * 0.13 + 0.8) - 0.2 * scene.steerY;
+                    const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
+                    return Qt.matrix4x4(ca, sa * sb, sa * cb, 0, 0, cb, -sb, 0, -sa, ca * sb, ca * cb, 0, 0, 0, 0, 1);
                 }
+                property TextureInput outline: TextureInput { texture: LogoSdf {} }
+                vertexShader: "folds.vert"
+                fragmentShader: "folds.frag"
             }
         }
     }
