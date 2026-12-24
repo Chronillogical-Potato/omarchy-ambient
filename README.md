@@ -65,6 +65,8 @@ Real 3D, drawn on the GPU by `omarchy-ambient-qml` and built around the Omarchy 
 | **Super**: a keyboard that types the name; click a key | **Quicksilver**: the mark in liquid metal; melt it and it pulls itself together | **Domino**: big dominoes that topple one onto the next until they lie as the mark |
 | ![Cinque](sources/omarchy-cinque/poster.jpg) | ![Zonda HH](sources/omarchy-zonda-hh/poster.jpg) | ![Yggdrasil](sources/omarchy-yggdrasil/poster.jpg) |
 | **Cinque**: a white roadster before a tiled house among cherry trees in bloom; brush the blossoms to send their petals down, click to rev it | **Zonda HH**: a blue racing car flat out on a neon circuit, through giant marks that turn to the music; pick its lane, click for nitro. On an empty workspace, hold WASD or the arrows and it becomes a game, with marks to collect and your longest drive to beat | **Yggdrasil**: threads of light spun from the mark grow into the world tree among the clouds of space, leaves and all; click to send a wave through it, right click for the next view |
+| ![Lucid](sources/omarchy-lucid/poster.jpg) | ![Mirror](sources/omarchy-mirror/poster.jpg) | ![Umbra](sources/omarchy-umbra/poster.jpg) |
+| **Lucid**: a city of stone that folds over itself until its streets hang overhead, and the way goes on up there | **Mirror**: a flight between two cities face to face, through rings of sparks that hold the mark, while mirrors close into a kaleidoscope and space turns like a screw; right click for the next shape | **Umbra**: a dark dimension of crusted worlds, lanterns and tendrils that carry the music, under an eye with the mark for a pupil; click and it sends out a wave of light, right click turns the colors of the place |
 
 | | Pointer | Controller |
 |---|---|---|
