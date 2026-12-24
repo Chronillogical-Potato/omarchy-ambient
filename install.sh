@@ -250,8 +250,19 @@ owe_handback() {
   fi
 }
 
+# An omarchy-ambient that is not in $bindir: the system package's.
+packaged_ambient() {
+  local dir
+  while read -rd: dir; do
+    [[ -n $dir && $dir != "$bindir" && -x $dir/omarchy-ambient && -d ${dir%/*}/share/omarchy-ambient/sources ]] || continue
+    echo "$dir/omarchy-ambient"
+    return
+  done <<<"$PATH:"
+}
+
 uninstall() {
-  local id conf active rebuild_menu=false ambient_stays=false
+  local id conf active packaged rebuild_menu=false ambient_stays=false
+  packaged=$(packaged_ambient)
   [[ -f $manifest ]] || die "nothing to remove: this installer did not install it here"
   # One rule for OWE: an omarchy-ambient left at $bindir once this is done
   # keeps replacing it (one that was here before this installer, restored
@@ -262,14 +273,19 @@ uninstall() {
     ambient_stays=true
   elif [[ -e $bindir/omarchy-ambient && ! -L $bindir/omarchy-ambient && ! -e $selector/copied-ambient ]]; then
     ambient_stays=true
+  elif [[ -n $packaged ]]; then
+    ambient_stays=true
   fi
-  if ! $ambient_stays; then
+  if [[ -n $packaged ]]; then
+    # It goes on from the package, with the same background.
+    systemctl --user stop omarchy-ambient >/dev/null 2>&1 || true
+  elif ! $ambient_stays; then
     rm -f "${XDG_RUNTIME_DIR:-/run/user/$UID}/omarchy-ambient/owe-replacing"
     systemctl --user stop omarchy-ambient >/dev/null 2>&1 || true
   fi
   if [[ -x $bindir/omarchy-ambient ]]; then
     active=$("$bindir/omarchy-ambient" status 2>/dev/null | awk '{print $1}')
-    if [[ -n $active ]] && is_ours "$active"; then
+    if [[ -z $packaged && -n $active ]] && is_ours "$active"; then
       "$bindir/omarchy-ambient" stop >/dev/null 2>&1 || true
     fi
     if [[ -e $selector/added-menu ]]; then
@@ -289,6 +305,9 @@ uninstall() {
     id=$(sed -n 's/^[[:space:]]*source[[:space:]]*=[[:space:]]*\([A-Za-z0-9][A-Za-z0-9._-]*\).*$/\1/p' \
       "$config/omarchy/ambient/$conf" 2>/dev/null || true)
     # A link is the user's, wherever it points.
+    if [[ -n $id && -n $packaged && -d ${packaged%/bin/*}/share/omarchy-ambient/sources/$id ]]; then
+      continue
+    fi
     if [[ -n $id && ! -L $config/omarchy/ambient/$conf ]]; then
       if is_ours "$id"; then
         rm -f "$config/omarchy/ambient/$conf"
@@ -329,11 +348,18 @@ uninstall() {
   # Nothing of omarchy-ambient's is left to keep OWE replaced.
   $ambient_stays || owe_handback
   # The menu was already there: it must only list what is left.
-  if $rebuild_menu && [[ -x $bindir/omarchy-ambient ]]; then
+  if [[ -n $packaged ]]; then
+    "$packaged" install >/dev/null 2>&1 || true
+    "$packaged" restore >/dev/null 2>&1 || true
+  elif $rebuild_menu && [[ -x $bindir/omarchy-ambient ]]; then
     "$bindir/omarchy-ambient" install >/dev/null 2>&1 || true
   fi
   if [[ -d $config/omarchy/plugins/$plugin_id ]] && plugins; then
     plugin enable "$plugin_id" >/dev/null 2>&1 || true
+  fi
+  if [[ -n $packaged ]]; then
+    say "This copy is removed; omarchy-ambient goes on from the package, $packaged."
+    return
   fi
   say "omarchy-ambient removed. Any config you edited in $config/omarchy/ambient stays."
 }

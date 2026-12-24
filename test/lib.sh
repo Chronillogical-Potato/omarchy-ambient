@@ -54,6 +54,25 @@ case "$*" in
   *) echo "$*" >>"'"$scratch"'/hyprctl.log" ;;
 esac'
 
+# An Omarchy of the tests' own, whether this machine has one or not (a
+# package's clean build has none).
+fake_omarchy() { # fake_omarchy <style|appearance>
+  export OMARCHY_PATH=$scratch/omarchy
+  rm -rf "$OMARCHY_PATH"
+  mkdir -p "$OMARCHY_PATH/default/omarchy" "$OMARCHY_PATH/bin" "$OMARCHY_PATH/shell/plugins/services/idle"
+  if [[ $1 == style ]]; then
+    printf '{\n  "style.background": {"label":"Background"},\n  "style.screensaver": {"label":"Screensaver"}\n}\n'
+  else
+    printf '{\n  "appearance.background": {"label":"Background"},\n  "appearance.branding.screensaver": {"label":"Screensaver"}\n}\n'
+  fi >"$OMARCHY_PATH/default/omarchy/omarchy-menu.jsonc"
+  printf '#!/bin/bash\necho stock "$@"\n' >"$OMARCHY_PATH/bin/omarchy-launch-screensaver"
+  chmod +x "$OMARCHY_PATH/bin/omarchy-launch-screensaver"
+  printf 'runProcess(screensaverProcess, "screensaver", "[[ locked ]] || omarchy-launch-screensaver")\n' \
+    >"$OMARCHY_PATH/shell/plugins/services/idle/Service.qml"
+  printf '{"id":"omarchy.idle","name":"Idle","entryPoints":{"service":"Service.qml"}}\n' \
+    >"$OMARCHY_PATH/shell/plugins/services/idle/manifest.json"
+}
+
 monitors() { echo "$1" >"$scratch/monitors.json"; }
 workspaces() { echo "$1" >"$scratch/workspaces.json"; }
 clients() { echo "$1" >"$scratch/clients.json"; }

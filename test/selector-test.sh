@@ -40,12 +40,19 @@ assert "enable turns the plugin on" grep -qx avillagran.ambient-selector "$HOME/
 assert "disable turns the plugin off" grep -qx avillagran.ambient-selector "$HOME/disabled"
 assert "disable removes its own link" test ! -e "$link"
 
+"$ambient" selector enable
+rm -f "$HOME/disabled"
+"$ambient" remove >/dev/null 2>&1
+assert "remove takes the selector out of the shell too" test ! -L "$link" -a -s "$HOME/disabled"
+
 mkdir -p "$link"
 echo '{}' >"$link/manifest.json"
 "$ambient" selector enable
 assert "a copy installed by hand stays" test ! -L "$link"
 "$ambient" selector disable
 assert "disable leaves a copy installed by hand" test -f "$link/manifest.json"
+"$ambient" remove >/dev/null 2>&1
+assert "and so does remove" test -f "$link/manifest.json"
 rm -rf "$link"
 
 # Without a shell to ask, enable still links the plugin and succeeds — even

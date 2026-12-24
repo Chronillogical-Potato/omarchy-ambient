@@ -17,21 +17,6 @@ make_source "$scratch/sources" wallpaper $'name=Wallpaper' 'exit 0'
 make_source "$scratch/sources" saver $'name=Saver\nplacements=screensaver' 'exit 0'
 
 # An Omarchy 4.0: Style menu, a stock launcher, the idle service.
-fake_omarchy() { # fake_omarchy <style|appearance>
-  rm -rf "$OMARCHY_PATH"
-  mkdir -p "$OMARCHY_PATH/default/omarchy" "$OMARCHY_PATH/bin" "$OMARCHY_PATH/shell/plugins/services/idle"
-  if [[ $1 == style ]]; then
-    printf '{\n  "style.background": {"label":"Background"},\n  "style.screensaver": {"label":"Screensaver"}\n}\n'
-  else
-    printf '{\n  "appearance.background": {"label":"Background"},\n  "appearance.branding.screensaver": {"label":"Screensaver"}\n}\n'
-  fi >"$OMARCHY_PATH/default/omarchy/omarchy-menu.jsonc"
-  printf '#!/bin/bash\necho stock "$@"\n' >"$OMARCHY_PATH/bin/omarchy-launch-screensaver"
-  chmod +x "$OMARCHY_PATH/bin/omarchy-launch-screensaver"
-  printf 'runProcess(screensaverProcess, "screensaver", "[[ locked ]] || omarchy-launch-screensaver")\n' \
-    >"$OMARCHY_PATH/shell/plugins/services/idle/Service.qml"
-  printf '{"id":"omarchy.idle","name":"Idle","entryPoints":{"service":"Service.qml"}}\n' \
-    >"$OMARCHY_PATH/shell/plugins/services/idle/manifest.json"
-}
 fake_omarchy style
 
 # omarchy plugin list/enable/disable, keeping the enabled set in a file.
@@ -111,6 +96,13 @@ stub omarchy-toggle-enabled 'exit 0'
 assert "with the screensaver turned off the launcher does nothing" bash -c "! PATH='$OMARCHY_PATH/bin:$PATH' '$launcher'"
 assert "but Preview still runs it" bash -c "[[ \$(PATH='$OMARCHY_PATH/bin:$PATH' '$launcher' force) == 'stock force' ]]"
 assert "a live one goes to omarchy-ambient" grep -q "screensaver$" "$launcher"
+
+# pacman -R without `omarchy-ambient remove` first: the launcher outlives the program.
+rm -rf "$scratch/gone"
+cp "$launcher" "$scratch/orphan"
+sed -i "s|^ambient=.*|ambient=$scratch/gone/omarchy-ambient|" "$scratch/orphan"
+assert "the launcher names the program once" grep -qxF "ambient=$scratch/gone/omarchy-ambient" "$scratch/orphan"
+assert_eq "with the program gone the launcher runs Omarchy's" "$(PATH="$OMARCHY_PATH/bin:$PATH" "$scratch/orphan" force)" "stock force"
 
 "$AMBIENT" install >/dev/null 2>&1
 assert_eq "installing again leaves one block" "$(grep -c '>>> omarchy-ambient' "$extension")" "1"

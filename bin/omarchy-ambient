@@ -3899,8 +3899,10 @@ install_launcher() {
 if omarchy-toggle-enabled screensaver-off && [[ \$1 != force ]]; then
   exit 1
 fi
-if [[ \${2:-} != text ]] && [[ \$($(printf %q "$self") screensaver --get 2>/dev/null) != text ]]; then
-  exec $(printf %q "$self") screensaver
+# The package may be gone without its remove having run: Omarchy's own, then.
+ambient=$(printf %q "$self")
+if [[ \${2:-} != text && -x \$ambient ]] && [[ \$("\$ambient" screensaver --get 2>/dev/null) != text ]]; then
+  exec "\$ambient" screensaver
 fi
 exec omarchy-launch-screensaver "\$@"
 EOF
@@ -3990,6 +3992,8 @@ omarchy_uninstall() {
   uninstall_idle
   rm -f "$LAUNCHER"
   rmdir "${LAUNCHER%/*}" 2>/dev/null
+  # A copy install.sh made is no link, and its uninstall takes it away.
+  [[ -L $SELECTOR_LINK && $(readlink "$SELECTOR_LINK") == "$selector_dir" ]] && selector_disable
   # OWE draws the background again; a live one of Ambient's would cover it.
   # (install.sh --uninstall keeps the takeover when an omarchy-ambient stays.)
   if [[ ${OMARCHY_AMBIENT_KEEP_OWE_TAKEOVER:-} != 1 ]]; then

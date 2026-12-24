@@ -10,6 +10,7 @@ stub omarchy-restart-shell 'echo restart >>"$HOME/selector-restarts"'
 stub omarchy-plugin-enable "n=\$(cat '$scratch/tries' 2>/dev/null || echo 0); echo \$((n + 1)) >'$scratch/tries'; ((n >= 2))"
 monitors '[]'
 workspaces '[]'
+fake_omarchy appearance
 
 b=$scratch/pack/bundle
 mkdir -p "$b/selector" "$b/posters" "$b/plugin/bin" "$b/sources/demo" "$b/hypr" "$scratch/site"
@@ -296,6 +297,31 @@ assert "the drop-in names the installed command" grep -qF "[ -x \"$HOME/.local/b
 assert "it uninstalls a takeover" bash "$install_sh" --uninstall
 assert "and OWE is back, enabled and running" handed_back
 assert "the live background unit is stopped whatever it plays" grep -qxF -- "--user stop omarchy-ambient" "$HOME/systemctl.calls"
+
+# The system package beside this copy: it goes on alone, with what was chosen.
+make -s -C "$ROOT" install DESTDIR="$scratch/pkg" PREFIX=/usr >/dev/null
+packaged=$scratch/pkg/usr/bin/omarchy-ambient
+kept=$(basename "$(dirname "$(find "$scratch/pkg/usr/share/omarchy-ambient/sources" -name source.conf | sort | head -1)")")
+old_path=$PATH
+PATH=$PATH:$scratch/pkg/usr/bin
+owed_systemd both
+assert "it installs beside the package" bash "$install_sh"
+printf 'source=%s\n' "$kept" >"$HOME/.config/omarchy/ambient/background.conf"
+printf 'source=demo\n' >"$HOME/.config/omarchy/ambient/screensaver.conf"
+output=$(bash "$install_sh" --uninstall 2>&1) && status=0 || status=$?
+assert "it uninstalls beside the package" test "$status" -eq 0
+assert "and says who goes on" grep -qF "goes on from the package, $packaged" <<<"$output"
+assert "this copy is gone" test ! -e "$HOME/.local/bin/omarchy-ambient"
+assert "the package's is not" test -x "$packaged"
+assert "a background the package has stays chosen" grep -qxF "source=$kept" "$HOME/.config/omarchy/ambient/background.conf"
+assert "a scene that went is not" bash -c "! grep -qxF source=demo '$HOME/.config/omarchy/ambient/screensaver.conf'"
+assert_eq "the menu is the package's" "$("$packaged" installed | cut -d' ' -f1)" "menu=yes"
+assert "and names nothing of this copy" bash -c "! grep -qF '$HOME/.local/bin/omarchy-ambient' '$HOME/.config/omarchy/extensions/omarchy-menu.jsonc'"
+assert "OWE stays replaced, by the package" grep -qF "$packaged" "$dropin"
+"$packaged" remove >/dev/null 2>&1
+"$packaged" owe-takeover off >/dev/null 2>&1
+rm -f "$HOME/.config/omarchy/ambient/background.conf"
+PATH=$old_path
 
 owed_systemd both
 assert "it installs for a menu that was already there" bash "$install_sh"
