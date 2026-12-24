@@ -3,8 +3,8 @@ import QtQuick3D
 
 // A View3D that gives up detail before it gives up frames. When it draws less than
 // 80% of the frame rate in force over two seconds it steps `quality` down (2, 1, 0), and
-// each step also draws fewer pixels. When one step could not be enough it takes both. `quality=low|medium|high` in the source's
-// settings fixes it.
+// each step also draws fewer pixels. When one step could not be enough it takes both.
+// `quality=low|medium|high` in the source's settings fixes it.
 View3D {
     id: view
     readonly property string wanted: ambient.settings.quality ?? "auto"
