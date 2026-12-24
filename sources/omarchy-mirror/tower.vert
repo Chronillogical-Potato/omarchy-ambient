@@ -51,6 +51,15 @@ vec3 aim(vec3 n, int wall, float z)
 }
 float ripple(float z) { float f = (z - wave * 260.0) * 0.012; return exp(-f * f) * exp(-wave * 0.4); }
 
+// Whether a ball of radius r at c is wholly outside the view.
+bool unseen(vec3 c, float r)
+{
+    vec4 q = VIEWPROJECTION_MATRIX * vec4(c, 1.0);
+    vec3 x = vec3(VIEWPROJECTION_MATRIX[0][0], VIEWPROJECTION_MATRIX[1][0], VIEWPROJECTION_MATRIX[2][0]);
+    vec3 y = vec3(VIEWPROJECTION_MATRIX[0][1], VIEWPROJECTION_MATRIX[1][1], VIEWPROJECTION_MATRIX[2][1]);
+    return q.w < -r || abs(q.x) - q.w > r * sqrt(dot(x, x) + 1.0) || abs(q.y) - q.w > r * sqrt(dot(y, y) + 1.0);
+}
+
 void MAIN()
 {
     // Two pieces to a tower: its base, and a narrower one that goes on up.
@@ -64,6 +73,16 @@ void MAIN()
     vec2 place = (lot + 0.5) * 26.0;
     float seed = hash(lot), more = hash(lot + vec2(91.0, 0.0));
     float ahead_ = (floor(stand / 26.0) + float(row) - 2.0 + 0.5) * 26.0 - stand;
+    float half__ = half_(wall);
+    // One of a wall that is shut, a second piece that is not there, or out of sight: known before any of the dear work.
+    if (half__ < 0.02 || (tier == 1 && more < 0.35) || unseen(hung(vec3(place.x, 44.0, ahead_), wall), 80.0)) {
+        world = normal_ = cut = vec3(0.0);
+        trait = vec4(0.0);
+        spot = vec2(0.0);
+        roof = 0.0;
+        POSITION = vec4(0.0, 0.0, -2.0, 1.0);
+        return;
+    }
 
     float district = noise(place * 0.0078125 + vec2(19.0, 0.0), 52.0);
     float tall = 8.0 + 26.0 * seed * seed + 62.0 * smoothstep(0.42, 0.85, district) * pow(more, 1.4);
@@ -77,9 +96,8 @@ void MAIN()
     tall = min(tall, 90.0 - rock);
     vec2 wide = vec2(9.0 + 9.0 * hash(lot + 7.0), 9.0 + 9.0 * hash(lot + vec2(0.0, 13.0)));
     float base = 0.0;
-    if (tier == 1) { base = tall; tall *= 0.16 + 0.30 * more; wide *= 0.42 + 0.35 * seed; stand_ *= step(0.35, more); tall = min(tall, 93.0 - base - rock); }
-    float half__ = half_(wall);
-    if (half__ < 0.02 || tall < 0.5) stand_ = 0.0;
+    if (tier == 1) { base = tall; tall *= 0.16 + 0.30 * more; wide *= 0.42 + 0.35 * seed; tall = min(tall, 93.0 - base - rock); }
+    if (tall < 0.5) stand_ = 0.0;
 
     vec3 v = VERTEX * 0.01;
     vec3 p = vec3(place.x + v.x * wide.x, rock * 0.96 + base + (v.y + 0.5) * tall * stand_, ahead_ - v.z * wide.y);
