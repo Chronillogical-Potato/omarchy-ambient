@@ -13,7 +13,7 @@ depends=('glibc' 'gcc-libs' 'bash' 'jq' 'socat' 'inotify-tools' 'hyprland' 'wayl
          'librsvg' 'cairo' 'pango' 'gdk-pixbuf2' 'glib2' 'libxml2' 'libglvnd' 'libxkbcommon'
          'qt6-base' 'qt6-declarative' 'mpv' 'ffmpeg' 'libepoxy' 'libva' 'webkit2gtk-4.1' 'gtk3' 'gstreamer'
          'layer-shell-qt' 'qt6-quick3d')
-makedepends=('wayland-protocols' 'pkgconf' 'qt6-shadertools' 'libpipewire' 'cargo')
+makedepends=('wayland-protocols' 'pkgconf' 'qt6-shadertools' 'pipewire' 'cargo')
 makedepends_x86_64=('nasm' 'python')
 checkdepends=('python' 'nodejs' 'ttf-dejavu')
 optdepends=(
@@ -24,7 +24,7 @@ optdepends=(
   'ttfx: the Terminal Effects source, in kitty or ghostty'
   'kitty: the Terminal Effects source'
   'ghostty: the Terminal Effects source'
-  'libpipewire: sound for Game Vibes and video backgrounds'
+  'pipewire: sound for Game Vibes and video backgrounds'
   'gst-plugin-pipewire: sound for web scenes'
 )
 optdepends_x86_64=(
