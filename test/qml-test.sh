@@ -655,6 +655,14 @@ const still = [0.9, 0.9, 0.9, 0.9], few = at(52, 2.1), good = at(60, 23);
         console.log("governed", after(at(60, 2.1)), after(few), after(at(35, 2.1)), after(at(12, 2.1)), after(at(12, 2.1).concat(at(40, 4))),
             after(at(12, 2.1).concat(at(40, 6.5))), after(at(12, 9)), after([0.9].concat(at(60, 2.1), [0.9])), after(still), after(still.concat(still, [0.9])));
 console.log("governed again", after(few.concat(good)), after(few.concat(good, few, good)), after(few.concat(good, few, good, good)));
+        // Fewer pixels buy nothing: all of them again, and it stays, until it goes much slower.
+        const idle = one.createObject(all), slowed = at(45, 13);
+        at(60, 3.1).concat(slowed).forEach(dt => ambient.drawn(dt));
+        const vain = idle.quality + "x" + idle.sharp;
+        at(42, 60).forEach(dt => ambient.drawn(dt));
+        const later = idle.quality + "x" + idle.sharp;
+        idle.destroy();
+        console.log("governed vain", vain, later, after(slowed.concat(at(30, 3))));
         // What is too much forever is tried less and less: at 23, 43, 83, 163 seconds and then every 320.
         const view = one.createObject(all);
         let tries = 0;
@@ -673,7 +681,7 @@ console.log("governed again", after(few.concat(good)), after(few.concat(good, fe
 QML
   governed=$(WAYLAND_DISPLAY=$display XDG_CACHE_HOME=$scratch/governed/cache OMARCHY_AMBIENT_THEME_FILE=$theme_file QT_FORCE_STDERR_LOGGING=1 \
     timeout 60 "$QML_BIN" --on-battery full --poster "$scratch/governed.png" --size 160x90 "$scratch/governed/scene.qml" 2>&1 | grep -o 'governed .*' | tr '\n' ' ')
-  assert_eq "a view gives up pixels, then quality, as its speed asks for, none for a pause, and tries again" "$governed" "governed 2>2x1 2>2x0.85 2>2x0.72 2>2x0.6 2>2x0.6 2>1x0.6 2>0x0.5 2>2x1 2>2x0.6 2>0x0.5 governed again 2>2x1 2>2x0.85 2>2x1 governed long 7 0.6 0.72 0.72 "
+  assert_eq "a view gives up pixels, then quality, as its speed asks for, none for a pause, and tries again" "$governed" "governed 2>2x1 2>2x0.85 2>2x0.72 2>2x0.6 2>2x0.6 2>1x0.6 2>0x0.5 2>2x1 2>2x0.6 2>0x0.5 governed again 2>2x1 2>2x0.85 2>2x1 governed vain 2x1 2x1 2>2x0.6 governed long 7 0.6 0.72 0.72 "
   export -f draw
   find "$ROOT"/sources/*/scene.qml -printf '%h\0' | xargs -0 -P 4 -I{} bash -c 'draw "$@"' _ {} "$theme_file" "$QML_BIN" "$scratch/drawn" "$display"
   for qml in "$ROOT"/sources/*/scene.qml; do

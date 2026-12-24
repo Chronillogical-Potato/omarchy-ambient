@@ -1378,8 +1378,10 @@ void trimShaderCache() {
 // An Apple GPU draws in tiles. With OpenGL the four samples of every pixel leave the
 // tile and come back to be averaged; with Vulkan that happens inside it, and the same
 // picture takes a third less of an M2 Pro, a tenth less of an M1, as much of an M3, and
-// from a tenth to a fifth less memory. Only for those, and with their driver there:
-// the one that draws on the processor (lavapipe) is a Vulkan driver too. And only for
+// from a tenth to a fifth less memory. Only for those: an A18 Pro (MacBook Neo) stays at
+// a low clock with it, and falls to 30 to 45 fps where OpenGL holds about 50; the ones
+// after it are to be measured first. And only with their driver there: the one that
+// draws on the processor (lavapipe) is a Vulkan driver too. And only for
 // the scenes that say so with `graphics` in their source.conf: a shader that writes its
 // own POSITION comes out upside down unless it minds NDC_Y_UP.
 bool vulkanIsBetter() {
@@ -1388,10 +1390,15 @@ bool vulkanIsBetter() {
     if (wanted == "vulkan") return true;
     if (wanted != "auto") return false;
     static const QRegularExpression apple(QStringLiteral("^(aurora|asahi)"));
+    // M1, M2 and M3, each with its Pro, Max and Ultra.
+    static const QRegularExpression measured(QStringLiteral("apple,agx-t(8103|600[0-2]|8112|602[0-2]|8122|603[0-4])\\b"));
     bool gpu = false;
     const QDir drm(QStringLiteral("/sys/class/drm"));
     for (const QString &node : drm.entryList({QStringLiteral("renderD*")}, QDir::Dirs | QDir::System))
-        gpu = gpu || apple.match(QFileInfo(QFileInfo(drm.filePath(node) + QLatin1String("/device/driver")).symLinkTarget()).fileName()).hasMatch();
+        if (apple.match(QFileInfo(QFileInfo(drm.filePath(node) + QLatin1String("/device/driver")).symLinkTarget()).fileName()).hasMatch()) {
+            QFile model(drm.filePath(node) + QLatin1String("/device/of_node/compatible"));
+            gpu = gpu || (model.open(QIODevice::ReadOnly) && measured.match(QString::fromLatin1(model.readAll().replace('\0', ' '))).hasMatch());
+        }
     if (!gpu) return false;
     for (const char *place : {"/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"})
         for (const QString &driver : QDir(QLatin1String(place)).entryList({QStringLiteral("*.json")}, QDir::Files))

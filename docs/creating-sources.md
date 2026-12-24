@@ -496,12 +496,12 @@ from listening at all.
 | `LogoMask`, `LogoCells` | The mark as a texture with its glow, and as a list of cells, for shaders |
 | `LogoSdf` | The distance to the mark's outline as a texture, `0.5 + cells / 8` and below 0.5 inside, for grooves, neon tubes and outlines that stay sharp up close |
 | `Copies` | An instance table for a `CustomMaterial` that places copies by `INSTANCE_INDEX` |
-| `GovernedView` | A `View3D` that lowers its resolution, which nobody notices happening, and then `quality` (2, 1, 0) until the frame rate holds, and raises the first again when it can; `quality=low`, `medium` or `high` in the settings fixes it |
+| `GovernedView` | A `View3D` that lowers its resolution, which nobody notices happening, and then `quality` (2, 1, 0) until the frame rate holds, raises the first again when it can, and leaves both alone where they buy no frames; `quality=low`, `medium` or `high` in the settings fixes it |
 | `Lens`, `Nebula` | The shared glow and antialiasing, and a sky of clouds and stars in the theme's colors |
 | `Flock` | Fish, or anything that schools: each one steers, turns and beats its tail on its own, keeps clear of the others and of what is in the way, flees a hand that comes fast and comes to look at one that rests |
 
 A scene is drawn with OpenGL unless its `source.conf` says `graphics=auto`, which
-uses Vulkan on Apple GPUs. Look at yours both ways first
+uses Vulkan on the GPUs of the M1, M2 and M3. Look at yours both ways first
 (`graphics=opengl`, `graphics=vulkan`): in Vulkan the vertical axis of the screen
 points down. A shader is fine as long as its position comes from Qt's matrices;
 one that writes its own `POSITION`, or reads its position on the screen back from

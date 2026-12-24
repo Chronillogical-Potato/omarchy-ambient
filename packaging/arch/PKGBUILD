@@ -32,7 +32,7 @@ optdepends_x86_64=(
   'libva-intel-driver: hardware video on Ivy Bridge and Haswell Intel GPUs'
 )
 optdepends_aarch64=(
-  'vulkan-driver: the 3D scenes on Apple GPUs, with less memory and less work for the GPU'
+  'vulkan-driver: the 3D scenes on M1, M2 and M3, with less memory and less work for the GPU'
 )
 provides=("omarchy-ttfx-layer=$_ttfxver")
 conflicts=('omarchy-ttfx-layer')
