@@ -874,7 +874,10 @@ public:
             if (m_wanted && !m_resting && !m_ask.isActive()) m_ask.start(1000);
         });
     }
-    ~AmbientAudio() override {
+    ~AmbientAudio() override { stop(); }
+
+    // Nobody is left listening, as if it had never started.
+    void stop() {
         m_wanted = false;
         for (QProcess *p : {&m_events, &m_query, &m_capture}) {
             p->disconnect(this);

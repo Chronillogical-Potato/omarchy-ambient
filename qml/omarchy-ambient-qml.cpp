@@ -994,6 +994,9 @@ public:
         }
     }
 
+    // For whoever takes the place of this process.
+    void stopAudio() { if (m_audio) m_audio->stop(); }
+
     // Drives `tick`: once per display frame up to 60 a second, or at the frame
     // rate in force. A display faster than that is paced by a timer, so the
     // scene is not drawn for frames nobody asked for.
@@ -1431,7 +1434,13 @@ int main(int argc, char *argv[]) {
     }
 
     const bool vulkan = !posterMode && !opt.modelsMode && vulkanIsBetter();
-    if (vulkan) QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
+    if (vulkan) {
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
+        // Without the GPU's driver there is to be no Vulkan at all: OpenGL is used then,
+        // and not the driver that draws on the processor.
+        if (qgetenv("OMARCHY_AMBIENT_SETTING_GRAPHICS") == "auto" && qEnvironmentVariableIsEmpty("VK_LOADER_DRIVERS_DISABLE"))
+            qputenv("VK_LOADER_DRIVERS_DISABLE", "*lvp*");
+    }
 
     QGuiApplication app(argc, argv);
     app.setApplicationName(QLatin1String("omarchy-ambient-qml/scenes/") + ModelStore::safe(QFileInfo(resolvedScene).absoluteDir().dirName()));
@@ -1705,13 +1714,19 @@ int main(int argc, char *argv[]) {
 
     // A driver that is there and does not work: start over with OpenGL.
     if (vulkan) {
-        QObject::connect(window, &QQuickWindow::sceneGraphError, window, [given](QQuickWindow::SceneGraphError, const QString &msg) {
+        QObject::connect(window, &QQuickWindow::sceneGraphError, window, [given, &ambient](QQuickWindow::SceneGraphError, const QString &msg) {
             std::cerr << "omarchy-ambient-qml: " << msg.toStdString() << "; using OpenGL\n";
-            std::vector<char *> args;
+            ambient.stopAudio();
+            std::vector<char *> args, env;
             for (const std::string &arg : given) args.push_back(const_cast<char *>(arg.c_str()));
             args.push_back(nullptr);
-            ::setenv("QSG_RHI_BACKEND", "opengl", 1);
-            ::execv("/proc/self/exe", args.data());
+            // Not setenv: other threads may be reading it.
+            for (char **var = environ; *var; ++var) env.push_back(*var);
+            env.push_back(const_cast<char *>("QSG_RHI_BACKEND=opengl"));
+            env.push_back(nullptr);
+            ::execve("/proc/self/exe", args.data(), env.data());
+            // Updated meanwhile, perhaps.
+            ::execvpe(args[0], args.data(), env.data());
             ::_exit(1);
         }, Qt::DirectConnection);
     }
