@@ -29,7 +29,7 @@ void MAIN()
     draw += line(six, 0.0, 0.004) * step(0.585, r) * step(r, 0.86) * 0.8;
     vec2 m = vec2(fract((a - t * 0.5) / 6.2832 * 6.0) - 0.5, (r - 0.72) * 1.0);
     draw += line(length(vec2(m.x / 6.0 * 6.2832 * 0.72, m.y)), 0.085, 0.004);
-    vec4 mark = texture(mask, clamp(vec2(p.x, -p.y) * 0.62 + 0.5, 0.0, 1.0));
+    vec4 mark = texture(mask, clamp(p * 0.62 + 0.5, 0.0, 1.0));
     // It opens for whoever comes near.
     float open = smoothstep(18.0, 75.0, away), seen = smoothstep(980.0, 640.0, away) * smoothstep(0.0, 6.0, away);
     float inner = (min(draw, 1.4) * 0.85 + mark.r * 1.25 + mark.g * 0.25) * open;

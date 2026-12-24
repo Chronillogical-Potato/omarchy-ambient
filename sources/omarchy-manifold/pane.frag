@@ -44,7 +44,7 @@ void MAIN()
     float edge = pow(1.0 - face, 2.0), a = 0.07 + 0.40 * edge + 0.22 * loud;
     float glyph = 0.0, halo = 0.0;
     if (marked > 0.0 && (marked > 1.5 || mod(id, 3.0) < 0.5)) {
-        vec4 m = texture(mask, clamp(place.yz * vec2(1.0, -1.0) * 0.44 + 0.5, 0.0, 1.0));
+        vec4 m = texture(mask, clamp(place.yz * 0.44 + 0.5, 0.0, 1.0));
         glyph = smoothstep(0.38, 0.62, m.r); halo = m.g * (1.0 - glyph);
     }
     vec3 c = hue * (0.55 + 0.8 * edge) + vec3(1.0) * pow(max(dot(reflect(-v, n * sign(dot(n, v) + 1e-5)), normalize(vec3(0.4, 0.8, 0.45))), 0.0), 30.0) * 0.7;

@@ -1,7 +1,0 @@
-VARYING vec3 dir;
-void MAIN()
-{
-    dir = VERTEX;
-    POSITION = MODELVIEWPROJECTION_MATRIX * vec4(VERTEX, 1.0);
-    POSITION.z = POSITION.w * 0.999999;
-}

@@ -19,7 +19,7 @@ vec3 hue_(float n)
 float cover(float d, float px) { return clamp(d / px + 0.5, 0.0, 1.0); }
 vec2 sign_(vec2 at, float size, float px)
 {
-    vec2 uv = vec2(at.x, -at.y) / (size * 3.3333333) + 0.5;
+    vec2 uv = vec2(at.x, at.y) / (size * 3.3333333) + 0.5;
     if (max(abs(uv.x - 0.5), abs(uv.y - 0.5)) > 0.5) return vec2(0.0);
     vec4 m = texture(mask, uv); float soft = clamp(px / size, 0.12, 0.5);
     return vec2(smoothstep(0.5 - soft, 0.5 + soft, m.r), m.g);
@@ -74,7 +74,7 @@ float body(vec3 p, out vec2 what)
 float heart(vec3 p)
 {
     p = vec3(dot(p, heartX), dot(p, heartY), dot(p, cross(heartX, heartY)));
-    float v = (texture(outline, vec2(p.x, -p.y) / (0.36 * 3.3333333) + 0.5).r - 0.5) * 8.0 * 0.36 / 7.5;
+    float v = (texture(outline, vec2(p.x, p.y) / (0.36 * 3.3333333) + 0.5).r - 0.5) * 8.0 * 0.36 / 7.5;
     float o = max(abs(p.x), abs(p.y)) - 0.40; if (o > 0.0) v = max(v, o);
     return max(v, abs(p.z) - 0.045);
 }

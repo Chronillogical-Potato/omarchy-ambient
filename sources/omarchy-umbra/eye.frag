@@ -47,7 +47,7 @@ void MAIN()
     float rim = 0.285 + 0.02 * kick;
     float iris = exp(-abs(r - rim) * (r < rim ? 30.0 : 13.0)) * (0.10 + 1.7 * hair * hair) + smoothstep(rim + 0.20, rim, r) * step(rim, r) * pow(hair, 3.0) * 1.4;
     float well = smoothstep(rim - 0.02, rim - 0.10, r);
-    vec4 mark = texture(mask, clamp(vec2(q.x, -q.y) / 0.36 + 0.5, 0.0, 1.0));
+    vec4 mark = texture(mask, clamp(q / 0.36 + 0.5, 0.0, 1.0));
     float flame = exp(-max(past, 0.0) * mix(16.0, 7.0, flicker)) * exp(-x * 1.4) * smoothstep(1.55, 0.7, length(p));
     float streak = exp(-abs(p.y) * 70.0) * exp(-x * 2.4) * smoothstep(1.5, 0.9, x) * (0.25 + 0.9 * kick);
     float fibers = noise(vec2(p.x * 14.0 + p.y * 3.0 + 60.0, p.y * 5.0 + time * 0.2), 4096.0);

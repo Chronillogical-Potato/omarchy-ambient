@@ -57,7 +57,7 @@ float mark(int k, vec2 p)
 {
     if ((k % 768) % 3 != 1) return -1.0;
     float s = 0.60; p = turned(p, 0.25 * sin(time * 0.3 + float(k % 768))); float o = max(abs(p.x), abs(p.y)) - s * 1.25; if (o > 0.0) return -o - 0.04;
-    return (0.5 - texture(outline, vec2(p.x, -p.y) / (s * 3.3333333) + 0.5).r) * 8.0 * s / 7.5;
+    return (0.5 - texture(outline, vec2(p.x, p.y) / (s * 3.3333333) + 0.5).r) * 8.0 * s / 7.5;
 }
 
 const float FIELD = 0.56;

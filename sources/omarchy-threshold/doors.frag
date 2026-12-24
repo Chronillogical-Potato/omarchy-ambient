@@ -17,7 +17,7 @@ vec3 hue_(int n)
 float cover(float d, float px) { return clamp(d / px + 0.5, 0.0, 1.0); }
 vec2 sign_(vec2 at, float size, float px)
 {
-    vec2 uv = vec2(at.x, -at.y) / (size * 3.3333333) + 0.5;
+    vec2 uv = vec2(at.x, at.y) / (size * 3.3333333) + 0.5;
     if (max(abs(uv.x - 0.5), abs(uv.y - 0.5)) > 0.5) return vec2(0.0);
     vec4 m = texture(mask, uv); float soft = clamp(px / size * 1.5, 0.08, 0.5);
     return vec2(smoothstep(0.5 - soft, 0.5 + soft, m.r), m.g);
