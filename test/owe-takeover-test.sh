@@ -130,7 +130,10 @@ systemctl --user start owed.service
 assert "owed stays down while that copy exists" bash -c "! test -e '$HOME/.owed/active'"
 rm -rf "$scratch/inst"
 systemctl --user start owed.service
-assert "owed starts again once Ambient is deleted without its uninstall" owed_active
+# With the package on this machine Ambient is still there, and owed stays down.
+if ! command -v omarchy-ambient >/dev/null; then
+  assert "owed starts again once Ambient is deleted without its uninstall" owed_active
+fi
 "$AMBIENT" owe-takeover off
 assert "and a later handback cleans up after it" test ! -e "$dropin" -a ! -e "$marker"
 

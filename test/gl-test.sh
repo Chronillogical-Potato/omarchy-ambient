@@ -437,7 +437,7 @@ EOF
 fi
 
 # ------------------------------------------------------------ 4. Three.js Mathematical Parity Cross-Check
-if command -v node >/dev/null && command -v cc >/dev/null; then
+if node --version >/dev/null 2>&1 && command -v cc >/dev/null; then
   cat >"$scratch/gl-three-dump.c" <<'EOF'
 #define OMARCHY_AMBIENT_GL_UNIT_TEST
 #include "omarchy-ambient-gl.c"

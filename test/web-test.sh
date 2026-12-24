@@ -171,7 +171,7 @@ else
 fi
 
 # ------------------------------------------------------------ the runtime & crystal-drift
-if command -v node >/dev/null; then
+if node --version >/dev/null 2>&1; then
   assert "runtime.js passes node syntax check" node --check "$ROOT/web/runtime.js"
   assert "crystal-drift scene.js passes node syntax check" node --check "$ROOT/sources/crystal-drift/scene.js"
   node "$ROOT/test/web-runtime.mjs" || failures=$((failures + 1))

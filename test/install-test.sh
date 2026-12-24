@@ -303,12 +303,18 @@ make -s -C "$ROOT" install DESTDIR="$scratch/pkg" PREFIX=/usr >/dev/null
 packaged=$scratch/pkg/usr/bin/omarchy-ambient
 kept=$(basename "$(dirname "$(find "$scratch/pkg/usr/share/omarchy-ambient/sources" -name source.conf | sort | head -1)")")
 old_path=$PATH
-PATH=$PATH:$scratch/pkg/usr/bin
+PATH=$scratch/pkg/usr/bin:$PATH
+unset OMARCHY_AMBIENT_PACKAGE
 owed_systemd both
 rm -rf "$plugin"
+"$packaged" install >/dev/null 2>&1
+assert "the package is on first" test "$(readlink "$plugin")" = "$scratch/pkg/usr/share/omarchy-ambient/plugin"
 assert "it installs beside the package" bash "$install_sh"
 printf 'source=%s\n' "$kept" >"$HOME/.config/omarchy/ambient/background.conf"
 printf 'source=demo\n' >"$HOME/.config/omarchy/ambient/screensaver.conf"
+printf 'enabled=yes\nspeed=2\n' >"$HOME/.config/omarchy/ambient/outro.conf"
+"$HOME/.local/bin/omarchy-ambient" install >/dev/null 2>&1
+rm -f "$HOME/systemd-run.calls"
 output=$(bash "$install_sh" --uninstall 2>&1) && status=0 || status=$?
 assert "it uninstalls beside the package" test "$status" -eq 0
 assert "and says who goes on" grep -qF "goes on from the package, $packaged" <<<"$output"
@@ -316,14 +322,40 @@ assert "this copy is gone" test ! -e "$HOME/.local/bin/omarchy-ambient"
 assert "the package's is not" test -x "$packaged"
 assert "a background the package has stays chosen" grep -qxF "source=$kept" "$HOME/.config/omarchy/ambient/background.conf"
 assert "a scene that went is not" bash -c "! grep -qxF source=demo '$HOME/.config/omarchy/ambient/screensaver.conf'"
+assert "and is drawn again" grep -qF "$scratch/pkg/usr" "$HOME/systemd-run.calls"
 assert_eq "the menu is the package's" "$("$packaged" installed | cut -d' ' -f1)" "menu=yes"
 assert "and names nothing of this copy" bash -c "! grep -qF '$HOME/.local/bin/omarchy-ambient' '$HOME/.config/omarchy/extensions/omarchy-menu.jsonc'"
 assert "the selector is the package's too" test "$(readlink "$plugin")" = "$scratch/pkg/usr/share/omarchy-ambient/plugin"
+assert "the shutdown outro is the package's" grep -qF "$packaged" "$HOME/.local/bin/omarchy-system"
+assert "the shortcut line it prints names a file there is" test -f "$(sed -n 's/.*pcall(dofile, "\(.*\)").*/\1/p' <<<"$output")"
 assert "OWE stays replaced, by the package" grep -qF "$packaged" "$dropin"
 "$packaged" remove >/dev/null 2>&1
-"$packaged" owe-takeover off >/dev/null 2>&1
-rm -f "$HOME/.config/omarchy/ambient/background.conf"
+rm -f "$HOME/.config/omarchy/ambient/background.conf" "$HOME/.config/omarchy/ambient/outro.conf"
+
+# Turned off before this copy goes: taking it away does not turn the package on.
+owed_systemd both
+assert "it installs beside the package again" bash "$install_sh"
+"$HOME/.local/bin/omarchy-ambient" remove >/dev/null 2>&1
+output=$(bash "$install_sh" --uninstall 2>&1)
+assert "a package that was off is said to be" grep -qF "installed but off" <<<"$output"
+assert_eq "and stays off" "$("$packaged" installed)" "menu=no idle=no"
+assert "with OWE as it was" handed_back
+
 PATH=$old_path
+# The same directory by another name is still this copy, not a package.
+# A machine with the package would find that one, and it is not for a test.
+if ! command -v omarchy-ambient >/dev/null; then
+  ln -s "$HOME/.local" "$scratch/same"
+  PATH=$scratch/same/bin:$PATH
+  owed_systemd both
+  assert "it installs with its directory under another name" bash "$install_sh"
+  output=$(bash "$install_sh" --uninstall 2>&1)
+  assert "it does not take itself for a package" grep -qF "omarchy-ambient removed." <<<"$output"
+  assert "and hands OWE back all the same" handed_back
+  rm "$scratch/same"
+fi
+PATH=$old_path
+export OMARCHY_AMBIENT_PACKAGE=
 
 owed_systemd both
 assert "it installs for a menu that was already there" bash "$install_sh"

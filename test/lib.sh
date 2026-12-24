@@ -13,6 +13,8 @@ PATH=$(tr ':' '\n' <<<"$PATH" | grep -vxF "$HOME/.local/bin" | paste -sd:)
 export HOME=$scratch/home XDG_CONFIG_HOME=$scratch/home/.config XDG_DATA_HOME=$scratch/home/.local/share
 export XDG_CACHE_HOME=$scratch/home/.cache XDG_STATE_HOME=$scratch/home/.local/state
 export OMARCHY_AMBIENT_POWER_SUPPLIES=$scratch/power XDG_RUNTIME_DIR=$scratch/run
+# Nor does the omarchy-ambient package, when this machine has it.
+export OMARCHY_AMBIENT_PACKAGE=
 # No test depends on how much memory this machine has free: the live preview
 # of an HTML scene is refused when little is. Tests of that name their own.
 export OMARCHY_AMBIENT_TEST_MEM_AVAIL_KB=4194304

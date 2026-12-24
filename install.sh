@@ -253,16 +253,23 @@ owe_handback() {
 # An omarchy-ambient that is not in $bindir: the system package's.
 packaged_ambient() {
   local dir
+  # The tests name theirs: this machine may have the package.
+  [[ -z ${OMARCHY_AMBIENT_PACKAGE+x} ]] || { echo "$OMARCHY_AMBIENT_PACKAGE"; return; }
   while read -rd: dir; do
-    [[ -n $dir && $dir != "$bindir" && -x $dir/omarchy-ambient && -d ${dir%/*}/share/omarchy-ambient/sources ]] || continue
+    [[ -n $dir && ! $dir -ef $bindir && -x $dir/omarchy-ambient && -d ${dir%/*}/share/omarchy-ambient/sources ]] || continue
     echo "$dir/omarchy-ambient"
     return
   done <<<"$PATH:"
 }
 
 uninstall() {
-  local id conf active packaged rebuild_menu=false ambient_stays=false
+  local id conf active packaged rebuild_menu=false ambient_stays=false turned_on=false
   packaged=$(packaged_ambient)
+  # Only what was on goes on from the package.
+  if [[ -e $HOME/.local/state/omarchy/ambient-replaced-owe ]] ||
+    grep -q '>>> omarchy-ambient' "$config/omarchy/extensions/omarchy-menu.jsonc" 2>/dev/null; then
+    turned_on=true
+  fi
   [[ -f $manifest ]] || die "nothing to remove: this installer did not install it here"
   # One rule for OWE: an omarchy-ambient left at $bindir once this is done
   # keeps replacing it (one that was here before this installer, restored
@@ -348,18 +355,25 @@ uninstall() {
   # Nothing of omarchy-ambient's is left to keep OWE replaced.
   $ambient_stays || owe_handback
   # The menu was already there: it must only list what is left.
-  if [[ -n $packaged ]]; then
+  if [[ -n $packaged ]] && $turned_on; then
     "$packaged" install >/dev/null 2>&1 || true
     "$packaged" selector enable >/dev/null 2>&1 || true
     "$packaged" restore >/dev/null 2>&1 || true
-  elif $rebuild_menu && [[ -x $bindir/omarchy-ambient ]]; then
+  elif [[ -z $packaged ]] && $rebuild_menu && [[ -x $bindir/omarchy-ambient ]]; then
     "$bindir/omarchy-ambient" install >/dev/null 2>&1 || true
   fi
   if [[ -d $config/omarchy/plugins/$plugin_id ]] && plugins; then
     plugin enable "$plugin_id" >/dev/null 2>&1 || true
   fi
   if [[ -n $packaged ]]; then
-    say "This copy is removed; omarchy-ambient goes on from the package, $packaged."
+    if $turned_on; then
+      say "This copy is removed; omarchy-ambient goes on from the package, $packaged."
+      say "Load its selector with: omarchy restart shell"
+      say "Its shortcuts are one line, after the others, in ~/.config/hypr/hyprland.lua:"
+      say "  pcall(dofile, \"${packaged%/bin/*}/share/omarchy-ambient/hypr/ambient-background-selector.lua\")"
+    else
+      say "This copy is removed. The package is installed but off: omarchy-ambient install turns it on."
+    fi
     return
   fi
   say "omarchy-ambient removed. Any config you edited in $config/omarchy/ambient stays."

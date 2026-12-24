@@ -535,7 +535,7 @@ int main(int argc, char** argv) {
     close(mfd);
 
     check("memfd hole punch immediately frees consumed pages and preserves shared boundary page header",
-          wrote && prev_punched == pg * 2 && st0.st_blocks == 48 && st1.st_blocks == 32 &&
+          wrote && prev_punched == pg * 2 && st0.st_blocks * 512 == (blkcnt_t)pg * 6 && st1.st_blocks * 512 == (blkcnt_t)pg * 4 &&
           hdr_intact && st2.st_blocks == 0);
 
     // 4. Visible rects that overlap become rects that cover the same pixels once

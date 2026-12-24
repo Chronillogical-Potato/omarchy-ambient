@@ -429,15 +429,12 @@ assert "a scene picks the music up again after a pause" \
   bash -c '[[ $(grep -c "^parec" "$1") -ge 2 && $(grep -c "listen beats true" "$2") -ge 2 ]]' _ "$scratch/sound.log" "$scratch/listen.log"
 [[ -n ${KEEP_LOGS:-} ]] && cp "$scratch/sound.log" "$scratch/listen.log" "$KEEP_LOGS"
 rm "$scratch/song"
-sleep 1
-assert "recording ends with the music" deaf
+assert "recording ends with the music" eventually deaf
 touch "$scratch/song"
-sleep 1
-assert "recording starts again with the music" listening
+assert "recording starts again with the music" eventually listening
 kill -KILL $probe
 wait $probe 2>/dev/null
-sleep 0.5
-assert "a killed scene leaves nothing recording" deaf
+assert "a killed scene leaves nothing recording" eventually deaf
 : >"$scratch/sound.log"
 "${listen[@]}" OMARCHY_AMBIENT_SETTING_AUDIO=0 timeout 1.5 "$QML_BIN" "$scratch/listen.qml" >/dev/null 2>&1
 "${listen[@]}" "$QML_BIN" --poster "$scratch/listen.png" --size 64x64 "$scratch/listen.qml" >/dev/null 2>&1

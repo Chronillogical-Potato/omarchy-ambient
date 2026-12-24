@@ -672,8 +672,8 @@ static void gov_init(FpsGovernor* g, double refresh_hz, bool armed) {
 }
 
 static double gov_level_fps(const FpsGovernor* g, int level) {
-    if (level < 0) level = 0;
     if (level >= g->n_levels) level = g->n_levels - 1;
+    if (level < 0) level = 0;
     return g->refresh_hz / (double)g->divisors[level];
 }
 

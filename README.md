@@ -10,13 +10,13 @@ It comes with three:
 
 - **Omarchy Effects**: the Omarchy screensaver's ttfx effects drawn on the GPU
   by `omarchy-ttfx-layer`, which keeps its frame rate within what the
-  computer can afford. It comes with the Omarchy Audio Background plugin, or
-  set `binary=` in `~/.config/omarchy/ambient/ttfx.conf`.
+  computer can afford. The package and `install.sh` bring it; `binary=` in
+  `~/.config/omarchy/ambient/ttfx.conf` names another.
 - **Amiga Demos**: classic demoscene productions running in FS-UAE. The demos
   are downloaded the first time you choose them. As a screensaver it goes
   through all of them, muted.
 - **Terminal Effects**: the same effects in a kitty or ghostty terminal, for
-  computers without the GPU renderer.
+  computers without the GPU renderer. It needs `ttfx`.
 
 All three run as the background; Omarchy Effects and Amiga Demos also run as
 the screensaver.
@@ -130,20 +130,20 @@ omarchy-ambient install   # the selector, menu entries, live screensaver, and OW
 
 Log out and back in once, so that Omarchy's own background commands reach it too.
 
-The shortcuts are one optional line in `~/.config/hypr/hyprland.lua`:
+The shortcuts are one optional line at the end of `~/.config/hypr/hyprland.lua`:
 
 ```lua
 pcall(dofile, "/usr/share/omarchy-ambient/hypr/ambient-background-selector.lua")
 ```
 
-Coming from `install.sh`, install the package first and then run its
-`--uninstall`: the package takes over with the background you had chosen. Run
+Coming from `install.sh`, install the package first and then run
+`install.sh --uninstall`: the package takes over with the background you had chosen. Run
 `omarchy-ambient remove` before removing the package, to take the menu entries
 and the selector out and hand OWE back.
 
 ```sh
 omarchy-ambient start sand-clock-galaxy            # try one
-omarchy-ambient-select backgrounds                 # 5-category background selector (Carousel <-> Tiles)
+omarchy-ambient-select backgrounds                 # 6-category background selector (Carousel <-> Tiles)
 omarchy-ambient-select themes                      # theme selector with colors.toml swatches
 omarchy-ambient-select screensaver                 # pick the screensaver, the same way
 omarchy-ambient stop                               # back to your wallpaper
@@ -484,7 +484,7 @@ Aether, no `python-gobject`), and the selector runs as the native C++17
 `omarchy-ambient-selector` binary. The
 Omarchy Effects source and the ASCII scenes need
 [omarchy-ttfx-layer](https://github.com/avillagran/omarchy-ttfx-layer) on the
-PATH. Each other source lists what else it needs, and offers to install it the
+PATH. The package and `install.sh` bring it. Each other source lists what else it needs, and offers to install it the
 first time it starts. `packaging/arch/PKGBUILD` builds the package for x86_64
 and aarch64.
 

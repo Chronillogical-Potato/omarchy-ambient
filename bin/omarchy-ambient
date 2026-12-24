@@ -3980,6 +3980,8 @@ omarchy_install() {
 
   owe_takeover
   [[ -f $OWE_TAKEOVER_MARKER ]] && echo "owe: replaced by omarchy-ambient, in all of Omarchy from your next login; remove brings it back"
+  # The shutdown outro goes on from this program, not from a copy that went.
+  grep -qxF 'enabled=yes' "$OUTRO_CONF" 2>/dev/null && outro_shim_install
   if [[ -f $selector_dir/manifest.json ]]; then
     ( selector_enable ) || true
   fi
