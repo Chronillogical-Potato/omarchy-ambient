@@ -437,6 +437,7 @@ Every QML scene receives a root `ambient` object:
 | `ambient.theme` | Live map from `colors.toml`: `background`, `foreground`, `accent`, `cursor`, `color0`..`color15`, `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `mode` (`"dark"` / `"light"`). Updates live via `themeChanged` |
 | `ambient.settings` | Extra `key=value` entries from `source.conf` and `~/.config/omarchy/ambient/<id>.conf` (lowercased keys) |
 | `ambient.output`, `ambient.placement` | Target output name and `"background"` / `"screensaver"` |
+| `ambient.rate` | The frames a second it is really asked for, never `0` |
 | `ambient.fps`, `ambient.onBattery` | Effective FPS limit (`0` = auto) and battery state. With the energy saver on it is 10 while windows leave less than 5 % of the background to be seen |
 | `ambient.width`, `ambient.height`, `ambient.scale` | Surface geometry and device pixel ratio |
 | `ambient.clampDelta(dt)`, `ambient.maxDelta` | Clamps frame delta time (default `0.1` s) so animations do not jump |
@@ -504,7 +505,9 @@ uses Vulkan on Apple GPUs. Look at yours both ways first
 (`graphics=opengl`, `graphics=vulkan`): in Vulkan the vertical axis of the screen
 points down. A shader is fine as long as its position comes from Qt's matrices;
 one that writes its own `POSITION`, or reads its position on the screen back from
-it, multiplies that `y` by `NDC_Y_UP`.
+it, multiplies that `y` by `NDC_Y_UP`; and `FRAGCOORD.y` counts from the top instead
+of the bottom, which only grain does not mind. Try them with `omarchy-ambient start`:
+`omarchy-ambient qml` reads no settings, and takes `QSG_RHI_BACKEND=vulkan` instead.
 
 `Flock` is a simulation, not a displacement in a shader, so what the pointer does
 to it lasts: those it frightens dart off, scare their neighbors and take

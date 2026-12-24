@@ -613,6 +613,11 @@ for dir in "$ROOT"/sources/*/; do
   id=$(basename "$dir")
   assert "$id is installed whole" diff -r -x src "$dir" "$scratch/pkg/usr/share/omarchy-ambient/sources/$id"
 done
+# In Vulkan the vertical axis of the screen points down (docs/creating-sources.md).
+assert_eq "every Quick 3D scene can be drawn with Vulkan" \
+  "$(for qml in "$ROOT"/sources/*/scene.qml; do grep -q GovernedView "$qml" && ! grep -qx 'graphics=auto' "${qml%/*}/source.conf" && echo "$qml"; done)" ""
+assert_eq "no shader writes its own position upside down in Vulkan" \
+  "$(grep -rnE 'POSITION *= *vec4\((VERTEX|spot)' --include=*.vert "$ROOT/sources" "$ROOT/qml" | grep -v NDC_Y_UP)" ""
 assert "an installed scene finds the installed module" \
   bash -c '[[ -z $(QML_IMPORT_PATH="$2" "$1/lib/omarchy-ambient/omarchy-ambient-qml" --check "$1/share/omarchy-ambient/sources/omarchy-swarm/scene.qml" 2>&1) ]]' _ "$scratch/pkg/usr" "$fake_with3d"
 
@@ -646,13 +651,16 @@ Item {
     }
     Component.onCompleted: {
         const at = (fps, seconds) => new Array(Math.ceil(fps * seconds)).fill(1 / fps);
-        console.log("governed", after(at(60, 2.1)), after(at(52, 2.1)), after(at(35, 2.1)), after(at(35, 6)), after(at(12, 2.1)), after(at(52, 2.1).concat(at(60, 23))), after(at(52, 2.1).concat(at(60, 23), at(50, 2.5), at(60, 30))), after([0.9].concat(at(60, 2.1), [0.9])), after([0.9, 0.9, 0.9, 0.9]));
+const still = [0.9, 0.9, 0.9, 0.9], few = at(52, 2.1), good = at(60, 23);
+        console.log("governed", after(at(60, 2.1)), after(few), after(at(35, 2.1)), after(at(12, 2.1)), after(at(12, 2.1).concat(at(40, 4))),
+            after(at(12, 2.1).concat(at(40, 6.5))), after(at(12, 9)), after([0.9].concat(at(60, 2.1), [0.9])), after(still), after(still.concat(still)));
+        console.log("governed again", after(few.concat(good)), after(few.concat(good, few, good)), after(few.concat(good, few, good, good)));
     }
 }
 QML
   governed=$(WAYLAND_DISPLAY=$display XDG_CACHE_HOME=$scratch/governed/cache OMARCHY_AMBIENT_THEME_FILE=$theme_file QT_FORCE_STDERR_LOGGING=1 \
-    timeout 60 "$QML_BIN" --poster "$scratch/governed.png" --size 160x90 "$scratch/governed/scene.qml" 2>&1 | grep -o 'governed .*')
-  assert_eq "a view gives up pixels, then quality, as its speed asks for, none for a pause, and tries again" "$governed" "governed 2>2x1 2>2x0.85 2>2x0.72 2>1x0.72 2>0x0.5 2>2x1 2>2x0.85 2>2x1 2>0x0.5"
+    timeout 60 "$QML_BIN" --poster "$scratch/governed.png" --size 160x90 "$scratch/governed/scene.qml" 2>&1 | grep -o 'governed .*' | tr '\n' ' ')
+  assert_eq "a view gives up pixels, then quality, as its speed asks for, none for a pause, and tries again" "$governed" "governed 2>2x1 2>2x0.85 2>2x0.72 2>2x0.6 2>2x0.6 2>1x0.6 2>0x0.5 2>2x1 2>2x0.6 2>0x0.5 governed again 2>2x1 2>2x0.85 2>2x1 "
   export -f draw
   find "$ROOT"/sources/*/scene.qml -printf '%h\0' | xargs -0 -P 4 -I{} bash -c 'draw "$@"' _ {} "$theme_file" "$QML_BIN" "$scratch/drawn" "$display"
   for qml in "$ROOT"/sources/*/scene.qml; do

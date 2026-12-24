@@ -189,21 +189,27 @@ float foot;
 vec3 around(vec3 p, vec3 d, float rough)
 {
     float soft = max(0.02 + rough * 0.4, foot);
-    vec3 over = vec3(d.x, max(d.y, 0.0), d.z), c = (CLOUDS ? clouded(over, clouds(over)) : heaven(over)) * mix(0.8, 1.0, light);
-    c += mix(gas(hueB.rgb), gas(hueA.rgb), 0.5 + 0.5 * d.z) * exp(-abs(d.y) * 11.0) * mix(0.30, 0.10, light) * (1.0 + bass);
-    // The marks go by, and the walls.
-    float mid_ = -here.w, wall = max(0.5, 7.5 + (d.z < 0.0 ? p.z - mid_ : mid_ - p.z)) / max(abs(d.z), 1e-3);
-    float x = p.x + d.x * min(wall, 60.0), high = p.y + d.y * wall;
-    vec3 tube = tint((here.x + x) / GATE);
-    if (d.y > -soft) c += portals(p, d, rough) * 0.90 * power();
-    // The strips on the walls.
-    float thin_ = 0.070 + wall * (0.010 + rough * 0.2), strip = max(thin_, wall * foot);
-    c += tube * (thin_ / strip) * (exp(-pow((high - 0.80) / strip, 2.0)) * 1.3 + exp(-pow((high - 0.42) / strip, 2.0)) * (0.3 + 1.2 * bass)) * power() * exp(-wall * 0.02);
+    // Only the half that shows, and both where they meet.
+    float mid_ = -here.w;
+    vec3 c = vec3(0.0);
+    if (d.y > -soft) {
+        vec3 over = vec3(d.x, max(d.y, 0.0), d.z);
+        c = (CLOUDS ? clouded(over, clouds(over)) : heaven(over)) * mix(0.8, 1.0, light);
+        c += mix(gas(hueB.rgb), gas(hueA.rgb), 0.5 + 0.5 * d.z) * exp(-abs(d.y) * 11.0) * mix(0.30, 0.10, light) * (1.0 + bass);
+        // The marks go by, and the walls.
+        float wall = max(0.5, 7.5 + (d.z < 0.0 ? p.z - mid_ : mid_ - p.z)) / max(abs(d.z), 1e-3);
+        float x = p.x + d.x * min(wall, 60.0), high = p.y + d.y * wall;
+        c += portals(p, d, rough) * 0.90 * power();
+        // The strips on the walls.
+        float thin_ = 0.070 + wall * (0.010 + rough * 0.2), strip = max(thin_, wall * foot), upper = (high - 0.80) / strip, lower = (high - 0.42) / strip;
+        c += tint((here.x + x) / GATE) * (thin_ / strip) * (exp(-upper * upper) * 1.3 + exp(-lower * lower) * (0.3 + 1.2 * bass)) * power() * exp(-wall * 0.02);
+        if (d.y >= soft) return c;
+    }
     // Wet asphalt, with the tubes along its edges and the car's own light.
     float down = min(abs(p.y) / max(-d.y, 1e-3), 200.0), side = p.z + d.z * down - mid_, ahead = p.x + d.x * down;
     vec3 ground = mix(mix(sky.rgb, ink.rgb, 0.08) * 0.30, mix(sky.rgb, vec3(0.10), 0.80) * 0.60, light);
-    float edge = 0.10 + down * 0.05, broad = max(edge, down * foot);
-    ground += tint((here.x + ahead) / GATE) * (edge / broad) * exp(-pow((abs(side) - 5.86) / broad, 2.0)) * 1.5 * power() * exp(-down * 0.05);
+    float edge = 0.10 + down * 0.05, broad = max(edge, down * foot), off = (abs(side) - 5.86) / broad;
+    ground += tint((here.x + ahead) / GATE) * (edge / broad) * exp(-off * off) * 1.5 * power() * exp(-down * 0.05);
     ground += gas(hueA.rgb) * exp(-down * down * 1.6) * (0.10 + 0.35 * bass + 0.25 * nitro) * mix(1.0, 0.3, light);
     return mix(ground, c, smoothstep(-soft, soft, d.y));
 }

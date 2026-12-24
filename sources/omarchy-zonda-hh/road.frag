@@ -162,7 +162,7 @@ void POST_PROCESS()
     // Asphalt, drawn out by the speed, darker where the tyres run.
     float grit = (fine > 0.0 ? mix(0.5, lapnoise(vec2(along * 1.3125, at.y * 46.0), 8064.0), fine) : 0.5) * 0.6 + (hush > 0.0 ? mix(0.5, lapnoise(vec2(along * 0.3515625, at.y * 9.0), 2160.0), hush) : 0.5) * 0.4;
     vec3 base = mix(mix(sky.rgb, ink.rgb, 0.08) * 0.42 + 0.004, mix(sky.rgb, vec3(0.055, 0.060, 0.075), 0.90) * 0.62, light) * (0.72 + 0.56 * grit);
-    base *= 1.0 - 0.32 * exp(-pow((side - 1.6) / 0.9, 2.0));
+    base *= 1.0 - 0.32 * exp(-(side - 1.6) * (side - 1.6) / 0.81);
     // It has rained: water stands in long shallow pools.
     float pool = smoothstep(0.34, 0.66, lapnoise(vec2(along * 0.044921875, at.y * 0.55 + 7.0), 276.0) * 0.65 + lapnoise(vec2(along * 0.169921875, at.y * 1.5), 1044.0) * 0.35);
     float face = max(look.y, 0.0), wet = mix(0.45, 1.0, pool), mirror = wet * mix(0.10, 0.80, pow(1.0 - face, 3.0));
@@ -190,7 +190,7 @@ void POST_PROCESS()
     vec3 halo = gas(hueA.rgb) * exp(-under * under * 3.2) * (0.34 + 0.9 * bass + 0.7 * nitro) * mix(0.55, 0.30, light);
     glow += halo * (0.35 + 0.65 * grit);
     vec2 q = vec2(c.x - 2.1, abs(c.y) - 0.70);
-    float beam = q.x > 0.0 ? exp(-pow(q.y / (0.25 + q.x * 0.22), 2.0)) * smoothstep(0.0, 0.9, q.x) / (1.0 + q.x * q.x * 0.020) : 0.0;
+    float beam = q.x > 0.0 ? exp(-q.y * q.y / ((0.25 + q.x * 0.22) * (0.25 + q.x * 0.22))) * smoothstep(0.0, 0.9, q.x) / (1.0 + q.x * q.x * 0.020) : 0.0;
     glow += (base * 3.0 + 0.02) * vec3(1.0, 0.96, 0.90) * beam * mix(1.0, 0.10, light) * (1.0 + 0.6 * nitro);
     vec2 r2 = vec2((c.x + 2.9) * 0.55, c.y * 0.8);
     glow += (base * 2.0 + 0.015) * vec3(1.0, 0.05, 0.03) * exp(-dot(r2, r2)) * smoothstep(-1.5, -2.6, c.x) * (0.8 + 3.5 * rise.w) * mix(1.0, 0.4, light);

@@ -16,6 +16,7 @@ vec4 city(float a, float e, float soft)
     vec3 col = vec3(0.0);
     float cover = 0.0, part = fract(a / 6.2831853);
     float district = 0.30 + 0.70 * pow(0.5 + 0.5 * sin(part * 6.2831853 * 3.0 + 0.6), 2.0);
+    vec3 haze = heaven(vec3(cos(a), 0.03, sin(a)));
     for (int i = 0; i < 3; ++i) {
         float t = float(i) * 0.5, many = i == 0 ? 420.0 : i == 1 ? 300.0 : 210.0, u = part * many, id = floor(u), x = abs(fract(u) - 0.5);
         float h1 = hash2(vec2(id, 11.0 + float(i))), h2 = fract(h1 * 57.3), h3 = fract(h1 * 211.7);
@@ -34,7 +35,7 @@ vec4 city(float a, float e, float soft)
         float line_ = max(smoothstep(px * 1.4 + 0.02, 0.0, abs(x - wide)), smoothstep(soft * 1.6 + 0.0004, 0.0, abs(e - tall)));
         c += tube * line_ * step(0.40, h3) * mix(1.25, 0.55, light) * (0.6 + 0.8 * bass);
         c += tube * step(x, 0.05) * step(h3, 0.25) * step(e, tall * (0.25 + 0.75 * heard(h2))) * mix(1.1, 0.5, light);
-        c = mix(c, heaven(vec3(cos(a), 0.03, sin(a))), (1.0 - t) * mix(0.45, 0.62, light));
+        c = mix(c, haze, (1.0 - t) * mix(0.45, 0.62, light));
         col = mix(col, c, in_); cover = max(cover, in_);
     }
     return vec4(col, cover);

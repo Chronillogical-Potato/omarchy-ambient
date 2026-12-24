@@ -873,6 +873,7 @@ class AmbientContext : public QObject {
     Q_PROPERTY(QString output READ output CONSTANT)
     Q_PROPERTY(QString placement READ placement CONSTANT)
     Q_PROPERTY(int fps READ fps NOTIFY fpsChanged)
+    Q_PROPERTY(double rate READ rate NOTIFY fpsChanged)
     Q_PROPERTY(bool onBattery READ onBattery NOTIFY onBatteryChanged)
     Q_PROPERTY(QString batteryMode READ batteryMode CONSTANT)
     Q_PROPERTY(int width READ width NOTIFY sizeChanged)
@@ -1005,7 +1006,8 @@ public:
         m_lastFrame = std::chrono::steady_clock::now();
         m_running = true;
         attachAudio();
-        pace();
+        // `rate` knows the display from here on, and it starts the pace.
+        emit fpsChanged();
     }
 
     // One step of scene time; recordings call it with a fixed step.
@@ -1019,6 +1021,13 @@ public:
         int most = m_strip ? STRIP_FPS : 0;
         if (most == 0 && m_onBattery && m_batteryMode == QLatin1String("20fps")) most = 20;
         return most > 0 && (m_baseFps == 0 || m_baseFps > most) ? most : m_baseFps;
+    }
+
+    // The frames a second that `pace` really asks for: whole milliseconds, or the display's own.
+    double rate() const {
+        const int cap = fps() > 0 ? fps() : 60;
+        const double refresh = m_refresh > 1.0 ? m_refresh : 60.0;
+        return refresh > cap * 1.1 ? 1000.0 / std::max(1, int(std::lround(1000.0 / cap))) : refresh;
     }
 
     // See ModelStore: what `make` gives, made once and read from the cache since.
@@ -1366,7 +1375,7 @@ void trimShaderCache() {
 // An Apple GPU draws in tiles. With OpenGL the four samples of every pixel leave the
 // tile and come back to be averaged; with Vulkan that happens inside it, and the same
 // picture takes a third less of an M2 Pro, a tenth less of an M1, as much of an M3, and
-// a fifth less memory on all of them. Only for those, and with their driver there:
+// from a tenth to a fifth less memory. Only for those, and with their driver there:
 // the one that draws on the processor (lavapipe) is a Vulkan driver too. And only for
 // the scenes that say so with `graphics` in their source.conf: a shader that writes its
 // own POSITION comes out upside down unless it minds NDC_Y_UP.

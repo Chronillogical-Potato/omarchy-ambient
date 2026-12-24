@@ -160,7 +160,7 @@ void MAIN()
     // Its strokes are a dial of the music, from the low notes at the foot to the high
     // ones at the top; a light goes around it, and a ring opens as the car goes through.
     float turn_ = atan(own.x, -own.y), level = heard(abs(turn_) / 3.1416), r = length(own.xy);
-    float chase = pow(0.5 + 0.5 * cos(turn_ - time * 2.2 - k * 0.9), 10.0), open_ = exp(-pow((r - 3.5 + at.x * 0.22) * 0.8, 2.0)) * step(at.x, 0.0);
+    float chase = pow(0.5 + 0.5 * cos(turn_ - time * 2.2 - k * 0.9), 10.0), wide_ = (r - 3.5 + at.x * 0.22) * 0.8, open_ = exp(-wide_ * wide_) * step(at.x, 0.0);
     vec3 c = lit(mix(mix(sky.rgb, ink.rgb, 0.08) * 0.34 + 0.004, mix(sky.rgb, vec3(0.10, 0.12, 0.16), 0.82) * 0.50, light), n, lamps);
     c += gas_ * face * (0.05 + 0.85 * level * level + 0.28 * chase + 0.6 * open_) * mix(1.0, 0.55, light) * (0.5 + 0.5 * heat);
     c += gas_ * (1.0 - face) * 0.17 * heat * power();
