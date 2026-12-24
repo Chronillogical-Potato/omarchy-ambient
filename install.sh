@@ -346,7 +346,11 @@ uninstall() {
   unbind_shortcut
   rm -rf "${config:?}/omarchy/plugins/$plugin_id" "$selector" "${cache:?}/omarchy/ambient-selector" "${cache:?}/omarchy-ttfx-layer"
   if ! $ambient_stays; then
-    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient" "${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient-qml"
+    # The models may still be in the making, in the background: with its programs gone that
+    # ends with the scene at hand. A cache is no reason to stop before giving back what was kept.
+    made=${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient-qml
+    if [[ -e $made/models.lock ]]; then flock -w 20 "$made/models.lock" true 2>/dev/null || true; fi
+    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient" "$made" || true
     rmdir "$data/omarchy-ambient/vibes" "$data/omarchy-ambient/video" "$data/omarchy-ambient/ttfx" "$data/omarchy-ambient/screensaver" "$data/omarchy-ambient" 2>/dev/null || true
   fi
   rm -f "$bindir/omarchy-ambient-select" "$bindir/omarchy-ambient-background-select"

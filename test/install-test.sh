@@ -360,7 +360,19 @@ export OMARCHY_AMBIENT_PACKAGE=
 owed_systemd both
 assert "it installs for a menu that was already there" bash "$install_sh"
 rm -f "$data/selector/added-menu"
+# Right after an install the models are still being made.
+made=${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-ambient-qml
+mkdir -p "$made"
+(
+  exec 7>>"$made/models.lock"
+  flock 7
+  : >"$scratch/making"
+  for ((i = 0, end = SECONDS + 2; SECONDS < end; i++)); do mkdir -p "$made/scenes/$i" && : >"$made/scenes/$i/a"; done 2>/dev/null
+) &
+until [[ -e $scratch/making ]]; do sleep 0.02; done
 assert "it uninstalls without removing the menu rows" bash "$install_sh" --uninstall
+assert "with the models still in the making" test ! -e "$made"
+wait $!
 assert "and still hands OWE back" handed_back
 
 owed_systemd both
