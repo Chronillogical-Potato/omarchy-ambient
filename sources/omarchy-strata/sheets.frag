@@ -91,10 +91,14 @@ void MAIN()
         float air = 1.0 - exp(-deep * deep * 1.5); vec3 haze = mix(hue_((k0 + 9) % 6), mix(vec3(1.0), sky.rgb, light), 0.35) * (0.95 + 0.5 * bass); face = mix(face, haze, air);
         c += left * face * in_; left *= 1.0 - in_;
         // Its thickness: what is seen of the sides of the cut.
-        float wall = 0.0;
-        for (int j = 1; j <= 7 && left > 0.01; ++j) {
-            vec2 q = p + ray * wide * float(j) * (0.34 + 0.14 * z); float s = clamp(paper(k, q) / steep / px + 0.5, 0.0, 1.0), t = m > -0.9 ? clamp(mark(k, q) / px + 0.5, 0.0, 1.0) : 0.0, sum = max(s, t) * near;
-            if (sum > wall) { float day = 0.42 + 0.30 * max(dot(out_, L), 0.0) - 0.022 * float(j), x = (sum - wall) / max(1.0 - wall, 0.01); vec3 one = mix(s >= t ? hue : own, vec3(1.0), 0.05) * day * glow; one = mix(one, mix(one, hue, 0.4), light); c += left * mix(one, haze, air) * x; left *= 1.0 - x; wall = sum; }
+        // The nearer it is the finer the steps, so that no corner looks like a saw.
+        float wall = 0.0; int steps = int(mix(80.0, 7.0, smoothstep(0.3, 3.5, z)));
+        // Far from any edge there is nothing to look for, so it goes there at once.
+        float least = 1.0 / float(steps), run = max(length(ray) * wide * (2.4 + z), 1e-4), part = 0.0, off = min(-f * steep, -m);
+        for (int j = 1; j <= steps && left > 0.01 && part < 0.999; ++j) {
+            part += max(least, off * 0.35 / run); if (part > 1.0 + least) break; part = min(part, 1.0);
+            vec2 q = p + ray * wide * part * (2.4 + z); float there = paper(k, q), sign_ = m > -0.9 ? mark(k, q) : -1.0, s = clamp(there / steep / px + 0.5, 0.0, 1.0), t = clamp(sign_ / px + 0.5, 0.0, 1.0), sum = max(s, t) * near; off = min(-there, -sign_);
+            if (sum > wall) { float day = 0.42 + 0.30 * max(dot(out_, L), 0.0) - 0.15 * part, x = (sum - wall) / max(1.0 - wall, 0.01); vec3 one = mix(s >= t ? hue : own, vec3(1.0), 0.05) * day * glow; one = mix(one, mix(one, hue, 0.4), light); c += left * mix(one, haze, air) * x; left *= 1.0 - x; wall = sum; }
         }
         if (left < 0.01) break;
     }
