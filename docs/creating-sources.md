@@ -489,6 +489,7 @@ from listening at all.
 | Type | What it is |
 | - | - |
 | `ThemeColors` | The theme's colors as real `color` properties that ease from one theme to the next, lifted where too dark to glow; `light` is 0..1 |
+| `ThemeShift` | For scenes that make an event of a new theme: the palettes `before` and `after`, `progress` from 0 to 1 over `seconds`, the signal `shifted()`, and in each palette a `seed` of the theme's own and `pick(n)`, to give every theme its own shape and not only its colors |
 | `Pilot` | Pointer, controller and an idle autopilot merged into smoothed `steerX`, `steerY`, `orbitX`, `orbitY`, `boost`, `manual`, and the signals `fire(x, y)`, `cycle(step)`, `button(name)` |
 | `LogoGeometry` | The Omarchy mark as beveled geometry: `mark` (`"icon"` or `"wordmark"`), `depth`, `bevel`, `split`; `plain` for swarms of small copies |
 | `LogoMask`, `LogoCells` | The mark as a texture with its glow, and as a list of cells, for shaders |
