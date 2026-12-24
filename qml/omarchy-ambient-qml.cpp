@@ -1343,10 +1343,10 @@ QScreen *findScreenByName(const QString &outputName) {
 
 // Qt keeps every shader and pipeline it ever made in one file of each kind, holds all
 // of it in memory while it runs and never drops the ones of scenes that changed since.
-// So every scene has its own, named after its folder. The largest takes 1 MB; past 3 MB
-// a file is mostly leftovers, and starts over.
+// So every scene has its own, named after its folder. The largest, Cinque's, takes 5 MB
+// with every quality in it; past 12 MB a file is mostly leftovers, and starts over.
 void trimShaderCache() {
-    constexpr qint64 most = 3 * 1024 * 1024;
+    constexpr qint64 most = 12 * 1024 * 1024;
     const QStringList kinds{QStringLiteral("q3dshadercache-*"), QStringLiteral("qtpipelinecache-*")};
     const QDir own(QStandardPaths::writableLocation(QStandardPaths::CacheLocation));
     for (const QString &kind : own.entryList(kinds, QDir::Dirs | QDir::NoSymLinks)) {

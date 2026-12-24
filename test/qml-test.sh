@@ -134,11 +134,11 @@ mkdir -p "$shaders" "$old/q3dshadercache-test" "$old/qmlcache" "$old/models/some
 : >"$old/q3dshadercache-test/q3dshadercache.qsbc"
 : >"$old/qmlcache/some.qmlc"
 : >"$old/models/some/a.model"
-for size in 2M 4M; do
+for size in 6M 13M; do
   truncate -s "$size" "$shaders/q3dshadercache.qsbc"
   XDG_CACHE_HOME=$scratch/shaders QT_QPA_PLATFORM=offscreen OMARCHY_AMBIENT_THEME_FILE=$theme_file \
     "$QML_BIN" --scene "$poster_scene" --poster "$poster_out" --size 320x180 >/dev/null 2>&1
-  if [[ $size == 2M ]]; then
+  if [[ $size == 6M ]]; then
     assert "the shader cache is kept" test -s "$shaders/q3dshadercache.qsbc"
   else
     assert "an overgrown shader cache starts over" test ! -e "$shaders/q3dshadercache.qsbc"
