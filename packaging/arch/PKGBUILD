@@ -3,21 +3,20 @@
 pkgname=omarchy-ambient
 pkgver=0.9.9
 pkgrel=1
-pkgdesc='Live backgrounds and screensavers for Omarchy: programs drawing behind the windows or over everything'
+pkgdesc='Live backgrounds, screensavers and a background and theme selector for Omarchy'
 arch=('x86_64' 'aarch64')
 url='https://github.com/avillagran/omarchy-ambient'
 license=('MIT' 'HPND-sell-variant')
 depends=('glibc' 'gcc-libs' 'bash' 'jq' 'socat' 'inotify-tools' 'hyprland' 'wayland' 'libnotify' 'util-linux'
          'librsvg' 'cairo' 'pango' 'gdk-pixbuf2' 'glib2' 'libxml2' 'libglvnd' 'libxkbcommon'
          'qt6-base' 'qt6-declarative' 'mpv' 'ffmpeg' 'libepoxy' 'libva' 'webkit2gtk-4.1' 'gtk3' 'gstreamer'
+         'layer-shell-qt' 'qt6-quick3d'
          'omarchy-ttfx-layer>=0.5.4')
-makedepends=('wayland-protocols' 'pkgconf' 'qt6-shadertools' 'pipewire' 'layer-shell-qt')
+makedepends=('wayland-protocols' 'pkgconf' 'qt6-shadertools' 'pipewire')
 checkdepends=('python')
 optdepends=(
   'intel-media-driver: VAAPI for Broadwell and newer Intel GPUs (omarchy-ambient-vdirect)'
   'libva-intel-driver: VAAPI for Ivy Bridge and Haswell Intel GPUs (omarchy-ambient-vdirect)'
-  'layer-shell-qt: Qt Quick and Qt Quick 3D scenes (omarchy-ambient-qml)'
-  'qt6-quick3d: the Qt Quick 3D scenes'
   'fs-uae: the Amiga Demos source'
   'curl: downloading the Amiga demos'
   'libarchive: unpacking the Amiga demos'
@@ -26,7 +25,6 @@ optdepends=(
   'ghostty: the Terminal Effects source'
   'pipewire: optional RT Web Audio synth for Game Vibes (omarchy-ambient-jsgl)'
   'gst-plugin-pipewire: PipeWire audio output for WebKitGTK Web Audio scenes'
-  'omarchy-hyprland-ambient: pausing backgrounds that windows cover, not only fullscreen ones'
 )
 options=('!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
@@ -46,6 +44,7 @@ package() {
   # Fail the build rather than silently shipping a package missing a core engine.
   local req
   for req in \
+    "$pkgdir/usr/lib/omarchy-ambient/omarchy-ambient-qml" \
     "$pkgdir/usr/lib/omarchy-ambient/video/omarchy-ambient-video" \
     "$pkgdir/usr/lib/omarchy-ambient/video/omarchy-ambient-vdirect" \
     "$pkgdir/usr/lib/omarchy-ambient/web/omarchy-ambient-jsgl" \

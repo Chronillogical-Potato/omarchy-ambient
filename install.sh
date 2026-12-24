@@ -350,6 +350,7 @@ uninstall() {
   # The menu was already there: it must only list what is left.
   if [[ -n $packaged ]]; then
     "$packaged" install >/dev/null 2>&1 || true
+    "$packaged" selector enable >/dev/null 2>&1 || true
     "$packaged" restore >/dev/null 2>&1 || true
   elif $rebuild_menu && [[ -x $bindir/omarchy-ambient ]]; then
     "$bindir/omarchy-ambient" install >/dev/null 2>&1 || true

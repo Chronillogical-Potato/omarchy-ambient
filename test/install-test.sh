@@ -305,6 +305,7 @@ kept=$(basename "$(dirname "$(find "$scratch/pkg/usr/share/omarchy-ambient/sourc
 old_path=$PATH
 PATH=$PATH:$scratch/pkg/usr/bin
 owed_systemd both
+rm -rf "$plugin"
 assert "it installs beside the package" bash "$install_sh"
 printf 'source=%s\n' "$kept" >"$HOME/.config/omarchy/ambient/background.conf"
 printf 'source=demo\n' >"$HOME/.config/omarchy/ambient/screensaver.conf"
@@ -317,6 +318,7 @@ assert "a background the package has stays chosen" grep -qxF "source=$kept" "$HO
 assert "a scene that went is not" bash -c "! grep -qxF source=demo '$HOME/.config/omarchy/ambient/screensaver.conf'"
 assert_eq "the menu is the package's" "$("$packaged" installed | cut -d' ' -f1)" "menu=yes"
 assert "and names nothing of this copy" bash -c "! grep -qF '$HOME/.local/bin/omarchy-ambient' '$HOME/.config/omarchy/extensions/omarchy-menu.jsonc'"
+assert "the selector is the package's too" test "$(readlink "$plugin")" = "$scratch/pkg/usr/share/omarchy-ambient/plugin"
 assert "OWE stays replaced, by the package" grep -qF "$packaged" "$dropin"
 "$packaged" remove >/dev/null 2>&1
 "$packaged" owe-takeover off >/dev/null 2>&1

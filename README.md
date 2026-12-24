@@ -49,7 +49,7 @@ Two come with it, Crystal Drift and Signal Field, running at up to 60 fps on AC 
 
 ### Qt Quick 3D scenes
 
-Real 3D, drawn on the GPU by `omarchy-ambient-qml` and built around the Omarchy mark. All of them ease into a new theme live, move to the music that is playing, follow the pointer and a game controller, and fly themselves when nobody touches anything. They need `qt6-quick3d` and `layer-shell-qt`; starting one offers to install them.
+Real 3D, drawn on the GPU by `omarchy-ambient-qml` and built around the Omarchy mark. All of them ease into a new theme live, move to the music that is playing, follow the pointer and a game controller, and fly themselves when nobody touches anything. The package brings what they need; with `install.sh`, starting one offers to install `qt6-quick3d` and `layer-shell-qt`.
 
 | | | |
 |---|---|---|
@@ -96,9 +96,7 @@ a `source.conf` beside it is optional.
 
 ## Try the ASCII scenes
 
-On an Omarchy that ships omarchy-ambient, the scenes and their selector are
-already there: Super+Ctrl+Space or Appearance > Background opens them.
-Elsewhere, install them for your user:
+Install them for your user:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/avillagran/omarchy-ambient/main/install.sh | bash
@@ -120,6 +118,27 @@ Updates and the uninstall only replace or remove files that are still as the
 installer left them: a scene or shortcut you edit afterwards stays where it is,
 and anything it cannot check is moved to `~/.local/share/omarchy-ambient-saved`
 instead of deleted. A file you keep as a symlink is never written through.
+
+### As a system package
+
+The `omarchy-ambient` package, from a repository that carries it or built from
+`packaging/arch/PKGBUILD`, changes nothing until you turn it on:
+
+```sh
+omarchy-ambient install           # menu entries, the live screensaver, and OWE's place
+omarchy-ambient selector enable   # the background and theme selector
+```
+
+The shortcuts are one optional line in `~/.config/hypr/hyprland.lua`:
+
+```lua
+pcall(dofile, "/usr/share/omarchy-ambient/hypr/ambient-background-selector.lua")
+```
+
+Coming from `install.sh`, install the package first and then run its
+`--uninstall`: the package takes over with the background you had chosen. Run
+`omarchy-ambient remove` before removing the package, to take the menu entries
+and the selector out and hand OWE back.
 
 ```sh
 omarchy-ambient start sand-clock-galaxy            # try one
