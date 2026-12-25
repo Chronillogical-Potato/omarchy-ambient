@@ -422,7 +422,7 @@ function parts() {
     patch(m, 4, 28, SILVER, function (u, v) { var a = v * Math.PI * 2; return V(-.310 + Math.sin(a) * u * .016, .868 + .004 * (1 - u * u) - Math.sin(a) * u * .008, Math.cos(a) * u * .155); });
     // Dark under the tail.
     block(m, CABIN, function (x, y, z) { return V(-1.60 + x * .30, .290 + y * .060, z * .80); });
-    // The tub, the dash and the wheel, on the left as it left the factory.
+    // The tub and the dash. The steering wheel is apart: it turns.
     block(m, CABIN, function (x, y, z) { return V(.45 + x * .82, .30 + y * .06, z * .62); });
     block(m, LEATHER, function (x, y, z) { return V(-.255 + x * .02, .56 + y * .21, z * .54); });
     block(m, CARBON, function (x, y, z) { return V(.23 + x * .47, .50 + y * .035, z * .062); });
@@ -431,8 +431,6 @@ function parts() {
     [-1, 1].forEach(function (s) { block(m, AMBER, function (x, y, z) { return V(.22 + x * .018, .545 + y * .008, s * .085 + z * .010); }); lathe(m, V(1.085, .800, s * .060), V(1, .35, 0), [[.046, -.06], [.047, .010], [.043, .016], [.038, .012]], 24, SILVER); lathe(m, V(1.085, .800, s * .060), V(1, .35, 0), [[.038, .012], [.030, .004], [.001, .008]], 24, CARBON); });
     patch(m, 14, 20, CABIN, function (u, v) { var w = (v - .5) * 2; return V(1.480 - .47 * Math.pow(Math.abs(w), 2.83) - u * (.78 - .25 * w * w), .748 + .045 * Math.abs(w) + .035 * Math.sin(u * 2.4) - (u > .85 ? (u - .85) * 1.6 : 0), w * .640); });
     [-1, 1].forEach(function (s) { block(m, CABIN, function (x, y, z) { return V(.40 + x * .78, .55 + y * .22, s * .560 + z * .012); }); });
-    tube(m, Array.from({ length: 29 }, function (_, k) { var a = k / 28 * Math.PI * 2; return V(.700 + Math.sin(a) * .060, .768 + Math.sin(a) * .142, -.31 + Math.cos(a) * .155); }), .0135, 10, WOOD);
-    block(m, SILVER, function (x, y, z) { return V(.705 + x * .006, .768 + y * .022, -.31 + z * .142); });
     // The mirror under the header.
     egg(m, V(.560, 1.062, 0), V(.022, .030, .085), CABIN);
     // The frame of the windscreen: thick pillars, a thin foot.
@@ -460,6 +458,19 @@ function pane(u, v) {
 function glass() {
     var m = sheet();
     patch(m, 14, 28, 0, pane, true);
+    return m;
+}
+// The steering wheel around the origin, its column along +x: three spokes, and a mark at the top that tells how far it is turned.
+function helm() {
+    var m = sheet(), at = function (a, r) { return V(0, Math.sin(a) * r, Math.cos(a) * r); };
+    tube(m, Array.from({ length: 41 }, function (_, k) { return at(k / 40 * Math.PI * 2, .154); }), .0135, 10, WOOD);
+    tube(m, [-2, -1, 0, 1, 2].map(function (k) { return at(Math.PI / 2 + k * .045, .154); }), .0150, 10, LEATHER);
+    [0, Math.PI, Math.PI * 1.5].forEach(function (a) {
+        var out = at(a, 1), wide = at(a + Math.PI / 2, 1);
+        block(m, SILVER, function (x, y, z) { var u = (y + 1) / 2; return V(.022 * (1 - u) + x * .003, 0, 0).plus(out.times(.026 + u * (.154 - .026))).plus(wide.times(z * (.017 - .006 * u))); });
+    });
+    lathe(m, V(.022, 0, 0), V(-1, 0, 0), [[.020, -.115], [.020, -.012], [.036, -.010], [.036, .008], [.030, .013]], 24, CABIN);
+    lathe(m, V(.022, 0, 0), V(-1, 0, 0), [[.030, .013], [.024, .016], [.001, .017]], 24, SILVER);
     return m;
 }
 // One wheel around the origin, its face to +z, dished as deep as `dish`. The

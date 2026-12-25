@@ -38,6 +38,7 @@ Item {
     property real push: 0
     property real brake: 0
     property real steer: 0
+    property real held: 0
     property real spin: 0
     // The beat and the nitro as light: up in a few frames and not in one, or the
     // whole screen would flash with every drum.
@@ -336,6 +337,8 @@ Item {
         pitch += (Math.max(-1.0, Math.min(0.9, push * 0.045)) + Math.sin(time * 23) * 0.03 - pitch) * ease;
         yaw += (-(drift / Math.max(12, speed)) * (1.5 - 0.3 * game) * 180 / Math.PI - yaw) * ease;
         steer += (Math.max(-24, Math.min(24, Math.max(-16, Math.min(16, -side * 0.75)) - wheel * 20 / (1 + speed / 30))) - steer) * ease;
+        // The steering wheel goes five times as far, as fast as hands turn it.
+        held += (steer * -5 - held) * (1 - Math.exp(-dt * 8));
 
         here = Qt.vector4d(along, swing[0], swing[1], lane);
         rise = Qt.vector4d(climb[0], climb[1], speed / 40, brake);
@@ -542,6 +545,13 @@ Item {
             Model { geometry: hull; castsShadows: car.flip > 0; materials: Painted { flip: car.flip; vertexShader: "body.vert"; fragmentShader: car.flip < 0 ? "skin-wet.frag" : "skin.frag" } }
             Model { geometry: edges; castsShadows: car.flip > 0; materials: Painted { flip: car.flip; vertexShader: "body.vert"; fragmentShader: car.flip < 0 ? "body-wet.frag" : "body.frag" } }
             Model { geometry: fittings; castsShadows: car.flip > 0; materials: Painted { flip: car.flip } }
+            // The steering wheel turns with the tyres. The wet road does not show it.
+            Node {
+                position: Qt.vector3d(0.700, 0.768, -0.31)
+                eulerRotation.z: -22.9
+                visible: car.flip > 0
+                Model { eulerRotation.x: scene.held; geometry: helm; castsShadows: false; materials: Painted {} }
+            }
         }
         Repeater3D {
             model: [[1.365, 0.868, 0.335, 1], [1.365, -0.868, 0.335, -1], [-1.365, 0.838, 0.355, 1], [-1.365, -0.838, 0.355, -1]]
@@ -569,6 +579,7 @@ Item {
         Shape { id: hull; shape: view.skins.whole }
         Shape { id: edges; shape: view.skins.cut }
         Shape { id: fittings; shape: ambient.kept("parts", () => Car.parts()) }
+        Shape { id: helm; shape: ambient.kept("helm", () => Car.helm()) }
         Shape { id: beside; shape: ambient.kept("road-near", () => Track.road(true)) }
         Shape { id: ahead; shape: ambient.kept("road-far", () => Track.road(false)) }
         Shape { id: front; shape: ambient.kept("wheel-front", () => Car.wheel(0.335, 0.255, 0.02)) }

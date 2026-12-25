@@ -328,6 +328,7 @@ Item {
         opacity: Math.max(0, Math.min(1, (ambient.time - 0.4) / 0.9))
         Shape { id: hull; shape: ambient.kept("body", () => Car.body()) }
         Shape { id: fittings; shape: ambient.kept("parts", () => Car.parts()) }
+        Shape { id: helm; shape: ambient.kept("helm", () => Car.helm()) }
         Shape { id: frontWheel; shape: ambient.kept("wheel-front", () => Car.wheel(0.335, 0.255, 0.02)) }
         Shape { id: rearWheel; shape: ambient.kept("wheel-rear", () => Car.wheel(0.355, 0.335, 0.10)) }
         Shape { id: wood; shape: scene.grown.wood }
@@ -474,6 +475,12 @@ Item {
             eulerRotation.y: -scene.heading * 180 / Math.PI
             Model { geometry: hull; materials: hullMat }
             Model { geometry: fittings; materials: fittingsMat }
+            // The steering wheel turns with the tyres, five times as far.
+            Node {
+                position: Qt.vector3d(0.620, 0.815, -0.30)
+                eulerRotation.z: -20.1
+                Model { eulerRotation.x: pilot.steerX * 80; geometry: helm; castsShadows: false; materials: fittingsMat }
+            }
             Repeater3D {
                 model: [[1.365, 0.868, 0.335, 1], [1.365, -0.868, 0.335, -1], [-1.365, 0.838, 0.355, 1], [-1.365, -0.838, 0.355, -1]]
                 Model {
