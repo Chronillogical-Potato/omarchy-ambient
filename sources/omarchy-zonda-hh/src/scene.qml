@@ -16,12 +16,12 @@ import "track.js" as Track
 // click, LB or RB changes the camera. The music turns the marks and fills their
 // strokes, builds the city on the horizon, lights the walls and rocks the car.
 /*r*//*V*/// The car of Zonda HH on another road: the bridge that trembles, which in the old songs is
-// the way from here to where the gods live. It is made of the northern lights, three
-// strands of them plaited as the carvers of the ships did it, with runes along both sides
-// and curtains of light on its edges; its rail is the side of a long ship. The stems of ships
-// lean over it, rune stones and sailing ships go by, the serpent that lies around the world has
-// a coil over it, and two ravens fly ahead. The car stands at the origin with its nose to +x
-// and the road runs under it. The music goes through the strands, the runes and the curtains.
+// the way from here to where the gods live, as the north would build it today. Its floor is
+// the northern lights, three strands of them plaited, with runes along both sides and
+// curtains of light on its edges. It hangs by stays of light from blades of metal, slabs of
+// black glass float beside it, and a city stands on the shore of the fjord. The car stands
+// at the origin with its nose to +x and the road runs under it. The music goes through the
+// strands, the runes, the rail, the stays and the curtains.
 // The pointer, the clicks and the wheel do what they do on the circuit.
 /*v*///
 // With the desktop in focus, holding W A S D or the arrows makes a game of it: seen
@@ -67,9 +67,7 @@ Item {
     // How far the marks over the road have turned.
     property real turn: 0
     property matrix4x4 past
-/*V*/    // How far the car has left the ships behind, which have the wind with them.
-    property real sailed: 0
-/*v*/    // The marks near the car, for its paint: see lamp() and pose() in part.frag.
+    // The marks near the car, for its paint: see lamp() and pose() in part.frag.
     property var lamps: [Qt.matrix4x4(), Qt.matrix4x4(), Qt.matrix4x4()]
     property var poses: [Qt.matrix4x4(), Qt.matrix4x4(), Qt.matrix4x4()]
     property var laneBefore: []
@@ -299,8 +297,7 @@ Item {
         }
         along = (along + step) % Track.LAP;
         passed = (passed + step) % 140;
-/*V*/        sailed = (sailed + step - 17 * dt + 592) % 592;
-/*v*/        // Too fast for the eye, a wheel seems to turn slowly.
+        // Too fast for the eye, a wheel seems to turn slowly.
         spin = (spin + Math.min(speed / 0.345, 6.5) * dt * 180 / Math.PI) % 360;
         swing = Track.swing(along);
         climb = Track.climb(along);
@@ -532,7 +529,6 @@ Item {
         cullMode: Material.NoCulling
         property TextureInput runes: TextureInput { texture: carving }
         property TextureInput outline: TextureInput { texture: sdf }
-        property real sailed: scene.sailed
     }
 /*v*/    component Asphalt: Lit {
 /*V*/        property TextureInput runes: TextureInput { texture: carving }
@@ -691,11 +687,9 @@ Item {
             materials: Lit { shadingMode: CustomMaterial.Unshaded; property TextureInput outline: TextureInput { texture: LogoSdf {} } vertexShader: "gate.vert"; fragmentShader: "gate.frag" }
         }
 
-/*V*/        Model { geometry: Shape { shape: ambient.kept("stems", () => Norse.roll(16, 110)) } castsShadows: false; instancing: Copies { instanceCount: 24 } materials: Norse_ { vertexShader: "prow.vert"; fragmentShader: "prow.frag" } }
-        Model { geometry: Shape { shape: ambient.kept("stones", () => Norse.stone()) } castsShadows: false; instancing: Copies { instanceCount: 12 } materials: Norse_ { vertexShader: "stone.vert"; fragmentShader: "stone.frag" } }
-        Model { geometry: Shape { shape: ambient.kept("ships", () => Norse.ship()) } castsShadows: false; instancing: Copies { instanceCount: 4 } materials: Norse_ { vertexShader: "ship.vert"; fragmentShader: "ship.frag" } }
-        Model { geometry: Shape { shape: ambient.kept("serpent", () => Norse.roll(18, 150)) } castsShadows: false; instancing: Copies { instanceCount: 5 } materials: Norse_ { vertexShader: "serpent.vert"; fragmentShader: "serpent.frag" } }
-        Model { geometry: Shape { shape: ambient.kept("ravens", () => Norse.raven()) } castsShadows: false; instancing: Copies { instanceCount: 2 } materials: Norse_ { vertexShader: "raven.vert"; fragmentShader: "raven.frag" } }
+/*V*/        Model { geometry: Shape { shape: ambient.kept("blades", () => Norse.roll(20, 40)) } castsShadows: false; instancing: Copies { instanceCount: 14 } materials: Norse_ { vertexShader: "pylon.vert"; fragmentShader: "pylon.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("slabs", () => Norse.slab()) } castsShadows: false; instancing: Copies { instanceCount: 12 } materials: Norse_ { vertexShader: "slab.vert"; fragmentShader: "slab.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("stays", () => Norse.stays()) } castsShadows: false; instancing: Copies { instanceCount: 14 } materials: Glow { vertexShader: "cable.vert"; fragmentShader: "cable.frag" } }
 
 /*v*/        // The marks to pick up, and what the wet shows of them.
         Model {

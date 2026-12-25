@@ -115,7 +115,7 @@ vec3 bow(float t)
 }
 // The color of the bridge at a place: it drifts along it and is another one from each side.
 float shimmer(float along, float side) { return along * 0.00390625 + 0.045 * side + 0.10 * sin(along * 6.2831853 / 96.0 + time * 0.7) + time * 0.03; }
-// The marks stand every 96 m: between them it belongs to the ships.
+// The marks stand every 96 m: between them are the blades that carry the bridge.
 float stands(float k) { return step(mod(k, 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
@@ -169,16 +169,11 @@ void MAIN()
     // ones at the top; a light goes around it, and a ring opens as the car goes through.
     float turn_ = atan(own.x, -own.y), level = heard(abs(turn_) / 3.1416), r = length(own.xy);
     float chase = pow(0.5 + 0.5 * cos(turn_ - time * 2.2 - k * 0.9), 10.0), wide_ = (r - 3.5 + at.x * 0.22) * 0.8, open_ = exp(-wide_ * wide_) * step(at.x, 0.0);
-    // Here they are of forged iron, carved all along, and their light is that of the bridge.
-    // A chain of rings runs along every stroke, with a stud in each, as in the Borre style.
-    float half_ = 0.5 * SIZE, y = max(half_ - d, 0.0), s = (own.x + own.y) * 3.1416 / (SIZE * 1.0), thin = fwidth(s) * 0.12 + a;
-    float ring = abs(y - (half_ - 0.52) * abs(sin(s))) / sqrt(1.0 + 0.5 * cos(s) * cos(s)), stud = length(vec2(y, (fract(s / 3.1416) - 0.5) * SIZE));
-    float plait_ = max(smoothstep(0.055 + thin, 0.050, ring), smoothstep(0.10 + thin, 0.09, stud)) * smoothstep(0.38, 0.44, d);
-    plait_ = mix(plait_, 0.25, smoothstep(0.12, 0.35, thin));
+    // Here they are of the same metal as the blades, and their light is that of the bridge.
     vec3 own_gas = mix(gas_, bow(shimmer(here.x + at.x, own.x * 0.5) + 0.02 * own.y + k * 0.05), 0.65);
-    vec3 iron = mix(mix(sky.rgb, vec3(0.05, 0.055, 0.065), 0.6) * 0.45, mix(sky.rgb, vec3(0.16, 0.17, 0.20), 0.80) * 0.60, light), gold = mix(hueD.rgb, vec3(0.90, 0.62, 0.25), 0.45) * mix(0.30, 0.50, light);
-    vec3 c = lit(mix(iron, gold, plait_ * face), n, lamps * 1.2);
-    c += own_gas * face * (1.0 - plait_) * (0.02 + 0.70 * level * level + 0.22 * chase + 0.6 * open_) * mix(1.0, 0.55, light) * (0.5 + 0.5 * heat);
+    vec3 metal = mix(sky.rgb * 0.24 + ink.rgb * 0.010, mix(vec3(0.50, 0.53, 0.58), sky.rgb, 0.25), light), back_ = reflect(-look, n);
+    vec3 c = lit(metal, n, lamps * 1.2) + heaven(vec3(back_.x, abs(back_.y), back_.z)) * (0.10 + 0.5 * pow(1.0 - max(dot(n, look), 0.0), 3.0));
+    c += own_gas * face * (0.03 + 0.70 * level * level + 0.22 * chase + 0.6 * open_) * mix(1.0, 0.55, light) * (0.5 + 0.5 * heat);
     c += own_gas * (1.0 - face) * 0.17 * heat * power();
     c += (own_gas * (tube * 1.35 + halo * 0.20) + mix(own_gas, vec3(1.0), 0.45) * tube * (0.22 * heat + 0.6 * open_)) * face * heat * mix(1.0, 0.80, light);
     // Close by, it keeps its color and does not run into white.

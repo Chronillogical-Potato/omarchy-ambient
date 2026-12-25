@@ -1,6 +1,6 @@
 VARYING vec3 world;
 VARYING vec3 turned;
-VARYING vec3 own;
+VARYING vec4 own;
 VARYING vec3 lamps;
 
 // Whole numbers all the way: with sines two neighbours may not agree on a corner.
@@ -111,7 +111,7 @@ vec3 bow(float t)
 }
 // The color of the bridge at a place: it drifts along it and is another one from each side.
 float shimmer(float along, float side) { return along * 0.00390625 + 0.045 * side + 0.10 * sin(along * 6.2831853 / 96.0 + time * 0.7) + time * 0.03; }
-// The marks stand every 96 m: between them it belongs to the ships.
+// The marks stand every 96 m: between them are the blades that carry the bridge.
 float stands(float k) { return step(mod(k, 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
@@ -166,37 +166,24 @@ vec3 seen_(vec3 base, vec3 n, vec3 look, float away, vec3 lamps, vec3 edge, floa
     c = mix(c + glow, mix(c, glow / max(strong, 1e-3) * 0.8, clamp(strong, 0.0, 0.9)), light);
     return mix(c, heaven(vec3(-look.x, max(-look.y, 0.03), -look.z)), smoothstep(110.0, 258.0, away));
 }
-// Two threads plaited in a band: x along it, y across from -1 to 1. How raised, 0 to 1.
-float plait(vec2 p)
-{
-    float a = sin(p.x) * 0.55, soft = fwidth(p.x) * 0.5 + fwidth(p.y);
-    if (soft > 1.2) return 0.4;
-    vec2 d = abs(vec2(p.y - a, p.y + a)) * inversesqrt(1.0 + 0.3 * cos(p.x) * cos(p.x));
-    float over = step(0.0, cos(p.x) * sin(p.x)), top = over > 0.5 ? d.x : d.y, low_ = over > 0.5 ? d.y : d.x;
-    float t = smoothstep(0.26 + soft, 0.20, top), u = smoothstep(0.26 + soft, 0.20, low_) * smoothstep(0.30, 0.42 + soft, top);
-    float border = smoothstep(0.84 - soft, 0.90, abs(p.y));
-    return max(max(t, u), border);
-}
 void MAIN()
 {
     vec3 look = CAMERA_POSITION - world, n = normalize(turned);
-    float away = length(look), t = own.y, x = world.x, head = smoothstep(0.90, 0.925, t);
+    float away = length(look), x = world.x, id = own.w;
     look /= away;
-    // Its two broad faces are carved, its edges are plain.
-    float broad = smoothstep(0.45, 0.75, abs(n.x)), y = fract(own.x * 2.0) * 2.0 - 1.0;
-    float cut = plait(vec2(t * 120.0, y * 1.15)) * broad * (1.0 - head);
-    float grain = noise(vec2(t * 26.0, own.x * 60.0));
-    vec3 oak = mix(mix(vec3(0.060, 0.032, 0.017), vec3(0.140, 0.080, 0.042), grain), mix(vec3(0.24, 0.155, 0.09), vec3(0.42, 0.29, 0.18), grain), light);
-    oak = mix(oak, oak * (0.6 + 1.2 * sky.rgb) + sky.rgb * 0.05, 0.4) * mix(1.0, mix(0.45, 1.25, cut), broad);
-    vec3 gold = mix(hueD.rgb, vec3(0.90, 0.62, 0.25), 0.45), aurora = bow(shimmer(here.x + x, 0.0) + 0.10 + t * 0.5);
-    float near = 0.30 + 0.9 * exp(-abs(x) / 34.0) + 1.1 * wave(x), level = heard(t);
-    // Gold on the rim of the carving; the light of the bridge climbs in its grooves.
-    float climb_ = fract(t * 1.5 - time * 0.35 + own.z * 0.31), run = pow(climb_, 5.0) * smoothstep(1.0, 0.9, climb_);
-    vec3 glow = aurora * (1.0 - cut) * broad * (1.0 - head) * (0.04 + 0.7 * run + 0.9 * level * level) * near;
-    vec3 base = mix(oak, gold * mix(0.26, 0.55, light), smoothstep(0.82, 0.9, abs(y)) * broad * 0.85);
-    // The head: scales of gold, and an eye that burns.
-    float eye = smoothstep(0.034, 0.022, length(vec2((t - 0.945) * 9.0, (abs(fract(own.x * 2.0) - 0.5) - 0.06) * 0.7)));
-    base = mix(base, gold * mix(0.22, 0.50, light) * (0.6 + 0.6 * noise(vec2(t * 260.0, own.x * 22.0))), head);
-    glow += gas(mix(hueF.rgb, hueD.rgb, 0.3)) * eye * head * (1.2 + 1.5 * kick);
-    FRAGCOLOR = vec4(seen_(base, n, look, away, lamps, aurora, 0.35 + 0.5 * head, glow), 1.0);
+    vec3 aurora = bow(shimmer(here.x + x, 0.0) + 0.35 + 0.25 * own.y), base = mix(sky.rgb * 0.16 + 0.003, mix(sky.rgb, vec3(0.10, 0.12, 0.16), 0.55), light);
+    float near = 0.45 + 1.0 * exp(-pow((x - 14.0) / 40.0, 2.0)) + 1.2 * wave(x), level = heard(fract(id * 0.381966));
+    vec3 glow = aurora * (0.35 + 0.5 * level) * near;
+    if (own.z < 0.5) {
+        // In the glass: the mark, a line of runes below it, and a light that goes down it.
+        vec2 p = own.xy;
+        float soft = fwidth(p.y) + fwidth(p.x) + 1e-5, rim = min(min(0.20 - abs(p.x), p.y), 0.93 + p.x * 0.35 - p.y);
+        float line_ = smoothstep(0.0045 + soft, 0.0035, abs(rim - 0.018));
+        vec2 e = (p - vec2(0.0, 0.70)) / 0.0165;
+        float mark = max(abs(e.x), abs(e.y)) < 12.0 ? smoothstep(-0.1 - soft * 30.0, 0.1 + soft * 30.0, (0.5 - texture(outline, (e + 12.5) / 25.0).r) * 8.0) : 0.0;
+        float cut = abs(p.x) < 0.036 && p.y > 0.07 && p.y < 0.50 ? texture(runes, vec2(-p.y * 0.56 + id * 0.2, 0.5 + p.x / 0.072)).r : 0.0;
+        float scan = fract(p.y * 0.8 + time * 0.22 + id * 0.37), pass = pow(scan, 10.0) * smoothstep(1.0, 0.97, scan);
+        glow = aurora * (line_ * 0.45 + cut * (0.55 + 1.2 * level + pass) + mark * (0.60 + 1.0 * heard(own.y) + 0.5 * kick + pass) + 0.10 * pass + 0.03) * near;
+    }
+    FRAGCOLOR = vec4(seen_(base, n, look, away, lamps * 0.5, aurora * 0.4, 1.2, glow), 1.0);
 }

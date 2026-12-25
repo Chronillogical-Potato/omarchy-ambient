@@ -1,7 +1,6 @@
 VARYING vec3 world;
 VARYING vec3 turned;
-VARYING vec3 own;
-VARYING vec2 spot;
+VARYING vec3 own;   // around, along, which one
 VARYING vec3 lamps;
 
 // Whole numbers all the way: with sines two neighbours may not agree on a corner.
@@ -112,7 +111,7 @@ vec3 bow(float t)
 }
 // The color of the bridge at a place: it drifts along it and is another one from each side.
 float shimmer(float along, float side) { return along * 0.00390625 + 0.045 * side + 0.10 * sin(along * 6.2831853 / 96.0 + time * 0.7) + time * 0.03; }
-// The marks stand every 96 m: between them it belongs to the ships.
+// The marks stand every 96 m: between them are the blades that carry the bridge.
 float stands(float k) { return step(mod(k, 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
@@ -154,23 +153,25 @@ vec3 neon(vec3 p, vec3 n)
 }
 // `lamps` is what neon() gives there: it changes so slowly that the corners know it.
 vec3 lit(vec3 albedo, vec3 n, vec3 lamps) { return albedo * (sunshine() * max(dot(n, sun), 0.0) + shade(n) + lamps); }
-// Skidbladnir and her sisters: ships that have the wind wherever they go, in the air too.
-// They sail the way the car goes, and it overtakes them.
+// The bridge hangs from a pair of blades every 96 m, halfway between two marks. How far
+// out from the edge and how high one is, from its foot in the sea (0) to its tip (1).
+vec2 blade(float t) { return vec2(1.9 + 5.2 * sin(t * 2.35) * t, -14.0 + 50.0 * t); }
+float pylon(int i) { return (floor(here.x / 96.0) + float(i / 2) - 3.0) * 96.0 + 48.0 - here.x; }
+// Far ahead they rise out of the haze.
+float risen(float x) { return smoothstep(262.0, 190.0, x); }
 void MAIN()
 {
     int i = INSTANCE_INDEX;
-    float k = float(i), side = (i & 1) == 0 ? 1.0 : -1.0, h = hash(k * 3.0 + 0.5), x = mod(k * 148.0 - sailed, 592.0) - 296.0;
-    float roll_ = sin(time * 0.7 + k * 2.0) * 0.06, nose = sin(time * 0.5 + k) * 0.04, big = 0.85 + 0.35 * h;
-    vec3 v = VERTEX * big, n = NORMAL;
-    if (UV1.x > 0.5 && UV1.x < 1.5) v.x += sin(time * 2.1 + VERTEX.y * 0.8 + VERTEX.z * 0.5 + k) * 0.10 * big;
-    mat2 a = mat2(cos(roll_), sin(roll_), -sin(roll_), cos(roll_)), b = mat2(cos(nose), sin(nose), -sin(nose), cos(nose));
-    v.yz = a * v.yz; n.yz = a * n.yz;
-    v.xy = b * v.xy; n.xy = b * n.xy;
-    vec2 m = middle(x + v.x);
-    world = vec3(x + v.x, m.y + 2.6 + 3.0 * h + sin(time * 0.4 + k * 1.7) * 0.8 + v.y, m.x + side * (25.0 + 16.0 * h) + v.z);
-    turned = n;
-    own = vec3(UV1, k);
-    spot = UV1.x > 1.5 && UV1.x < 2.5 ? vec2(UV0.y, UV0.x) : UV0;
-    lamps = neon(world, n) * 1.2;
-    POSITION = VIEWPROJECTION_MATRIX * vec4(world, 1.0);
+    float side = (i & 1) == 0 ? 1.0 : -1.0, x = pylon(i), t = VERTEX.y, a = VERTEX.x * 6.2831853, e = 0.004;
+    vec2 c = blade(t), d = normalize(blade(t + e) - blade(t - e)), across = vec2(d.y, -d.x);
+    // Deep across the road and thin along it, with an edge on the side of the road.
+    float deep = mix(1.55, 0.10, pow(t, 0.8)), thin = mix(0.62, 0.06, t);
+    vec2 r = vec2(cos(a), sin(a) * (0.62 + 0.38 * cos(a)));
+    vec2 m = middle(x), s = normalize(vec2(cos(a) / deep, sin(a) / thin));
+    vec3 p = vec3(x + r.y * thin, m.y + c.y + across.y * r.x * deep - 52.0 * (1.0 - risen(x)), m.x + side * (7.3 + c.x + across.x * r.x * deep));
+    turned = normalize(vec3(s.y, across.y * s.x, side * across.x * s.x));
+    world = p;
+    own = vec3(VERTEX.x, t, float(i / 2) + floor(here.x / 96.0));
+    lamps = neon(p, turned) * 1.5;
+    POSITION = VIEWPROJECTION_MATRIX * vec4(p, 1.0);
 }

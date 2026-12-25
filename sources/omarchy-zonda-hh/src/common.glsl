@@ -117,7 +117,7 @@ float shimmer(float along, float side) { return along * 0.00390625 + 0.045 * sid
 /*v*//*R*/// Gates stand every 48 m, or every 16 m where they make a tunnel.
 bool tunnel(float k) { return hash(floor(mod(k, LAP / GATE) / 12.0) + 3.0) < 0.42; }
 float stands(float k) { return tunnel(k) ? 1.0 : step(mod(k, 3.0), 0.5); }
-/*r*//*V*/// The marks stand every 96 m: between them it belongs to the ships.
+/*r*//*V*/// The marks stand every 96 m: between them are the blades that carry the bridge.
 float stands(float k) { return step(mod(k, 6.0), 0.5); }
 /*v*/vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of

@@ -54,6 +54,7 @@ def cut(text, keep):
 
 track = between("// Whole numbers", "float hash2(") + between("// The track.", "// Rings of light")
 norse = (HERE / "bifrost" / "norse.glsl").read_text()
+blade = (HERE / "bifrost" / "blade.glsl").read_text()
 for road, (part, own) in ROADS.items():
     folder = OUT / road
     folder.mkdir(parents=True, exist_ok=True)
@@ -67,6 +68,6 @@ for road, (part, own) in ROADS.items():
     for name in WHOLE:
         (folder / name).write_text(cut((HERE / name).read_text(), part))
     for source in sources.values():
-        text = source.read_text().replace("@common\n", common).replace("@track\n", track).replace("@norse\n", norse)
+        text = source.read_text().replace("@common\n", common).replace("@track\n", track).replace("@norse\n", norse).replace("@blade\n", blade)
         for name, keep in CUTS.get(source.name, {source.name: ""}).items():
             (folder / name).write_text(cut(text, keep + part))

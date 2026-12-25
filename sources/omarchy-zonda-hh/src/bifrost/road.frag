@@ -11,8 +11,8 @@ void SPECULAR_LIGHT() {}
 
 /*n*/float band(float d, float wide) { float a = fwidth(d) + 1e-4; return 1.0 - smoothstep(wide, wide + a * 1.5, abs(d)); }
 // The bridge of the gods: "of three colors, and very strong, and made with more craft and
-// cunning than other works". Three strands of the northern light, plaited as the carvers
-// of the ships did it, in a floor as clear as ice; runes run along both sides.
+// cunning than other works". Three strands of the northern light, plaited in a
+// floor as clear as ice; runes run along both sides.
 /*N*/void MAIN() { SHARED.reach = 1.0; BASE_COLOR = vec4(1.0); }
 void POST_PROCESS()
 /*n*//*F*/void MAIN()

@@ -111,7 +111,7 @@ vec3 bow(float t)
 }
 // The color of the bridge at a place: it drifts along it and is another one from each side.
 float shimmer(float along, float side) { return along * 0.00390625 + 0.045 * side + 0.10 * sin(along * 6.2831853 / 96.0 + time * 0.7) + time * 0.03; }
-// The marks stand every 96 m: between them it belongs to the ships.
+// The marks stand every 96 m: between them are the blades that carry the bridge.
 float stands(float k) { return step(mod(k, 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
@@ -160,8 +160,8 @@ void SPECULAR_LIGHT() {}
 
 float band(float d, float wide) { float a = fwidth(d) + 1e-4; return 1.0 - smoothstep(wide, wide + a * 1.5, abs(d)); }
 // The bridge of the gods: "of three colors, and very strong, and made with more craft and
-// cunning than other works". Three strands of the northern light, plaited as the carvers
-// of the ships did it, in a floor as clear as ice; runes run along both sides.
+// cunning than other works". Three strands of the northern light, plaited in a
+// floor as clear as ice; runes run along both sides.
 void MAIN() { SHARED.reach = 1.0; BASE_COLOR = vec4(1.0); }
 void POST_PROCESS()
 {

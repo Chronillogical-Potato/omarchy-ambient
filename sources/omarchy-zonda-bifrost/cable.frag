@@ -1,6 +1,5 @@
-VARYING vec3 world;
-VARYING vec3 turned;
-VARYING vec3 own;
+VARYING vec3 at;
+VARYING vec2 lit_;
 
 // Whole numbers all the way: with sines two neighbours may not agree on a corner.
 uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
@@ -110,7 +109,7 @@ vec3 bow(float t)
 }
 // The color of the bridge at a place: it drifts along it and is another one from each side.
 float shimmer(float along, float side) { return along * 0.00390625 + 0.045 * side + 0.10 * sin(along * 6.2831853 / 96.0 + time * 0.7) + time * 0.03; }
-// The marks stand every 96 m: between them it belongs to the ships.
+// The marks stand every 96 m: between them are the blades that carry the bridge.
 float stands(float k) { return step(mod(k, 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
@@ -152,37 +151,11 @@ vec3 neon(vec3 p, vec3 n)
 }
 // `lamps` is what neon() gives there: it changes so slowly that the corners know it.
 vec3 lit(vec3 albedo, vec3 n, vec3 lamps) { return albedo * (sunshine() * max(dot(n, sun), 0.0) + shade(n) + lamps); }
-// One light for all that stands beside the bridge: the moon, the marks, and the bridge from
-// below; then the haze.
-vec3 seen_(vec3 base, vec3 n, vec3 look, float away, vec3 lamps, vec3 edge, float wet, vec3 glow)
-{
-    if (dot(n, look) < 0.0) n = -n;
-    float graze = pow(1.0 - max(dot(n, look), 0.0), 3.0);
-    vec3 r = reflect(-look, n), c = lit(base, n, lamps);
-    c += heaven(vec3(r.x, abs(r.y), r.z)) * wet * (0.08 + 0.6 * graze);
-    c += edge * graze * mix(0.55, 0.20, light) * (0.6 + 0.5 * bass);
-    float strong = max(glow.r, max(glow.g, glow.b));
-    c = mix(c + glow, mix(c, glow / max(strong, 1e-3) * 0.8, clamp(strong, 0.0, 0.9)), light);
-    return mix(c, heaven(vec3(-look.x, max(-look.y, 0.03), -look.z)), smoothstep(110.0, 258.0, away));
-}
-// Two threads plaited in a band: x along it, y across from -1 to 1. How raised, 0 to 1.
-float plait(vec2 p)
-{
-    float a = sin(p.x) * 0.55, soft = fwidth(p.x) * 0.5 + fwidth(p.y);
-    if (soft > 1.2) return 0.4;
-    vec2 d = abs(vec2(p.y - a, p.y + a)) * inversesqrt(1.0 + 0.3 * cos(p.x) * cos(p.x));
-    float over = step(0.0, cos(p.x) * sin(p.x)), top = over > 0.5 ? d.x : d.y, low_ = over > 0.5 ? d.y : d.x;
-    float t = smoothstep(0.26 + soft, 0.20, top), u = smoothstep(0.26 + soft, 0.20, low_) * smoothstep(0.30, 0.42 + soft, top);
-    float border = smoothstep(0.84 - soft, 0.90, abs(p.y));
-    return max(max(t, u), border);
-}
 void MAIN()
 {
-    vec3 look = CAMERA_POSITION - world, n = normalize(turned);
-    float away = length(look), feather = 0.75 + 0.25 * sin(own.z > 0.5 ? own.x * 70.0 : own.y * 30.0);
-    look /= away;
-    vec3 aurora = bow(shimmer(here.x + world.x, 0.0) + 0.5);
-    vec3 base = mix(vec3(0.010, 0.011, 0.016), vec3(0.035, 0.037, 0.048), light) * feather;
-    float eye = own.z < 0.5 ? smoothstep(0.05, 0.03, abs(own.y - 0.15)) * smoothstep(0.10, 0.06, abs(abs(fract(own.x) - 0.5) - 0.25)) : 0.0;
-    FRAGCOLOR = vec4(seen_(base, n, look, away, neon(world, n) * 0.4, aurora * 0.06, 0.05, aurora * eye * 1.5), 1.0);
+    // Plucked by the music: each has its own note, that runs up it.
+    float note = heard(fract(at.z * 0.381966)), run = fract(at.x * 0.8 - time * 0.45 + at.z * 0.27), pulse = pow(run, 8.0) * smoothstep(1.0, 0.95, run);
+    vec3 c = mix(bow(shimmer(here.x + lit_.y, 0.0) + 0.10 + 0.40 * at.x), vec3(1.0), 0.18);
+    c *= (1.0 - at.y * at.y) * lit_.x * (0.34 + 0.8 * note * note + 0.9 * pulse + 0.8 * wave(lit_.y) + 0.2 * nitro);
+    FRAGCOLOR = vec4(c * mix(1.0, 0.7, light), light * clamp(max(c.r, max(c.g, c.b)) * 1.2, 0.0, 0.85));
 }

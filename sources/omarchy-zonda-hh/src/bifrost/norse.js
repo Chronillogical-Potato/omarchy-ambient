@@ -47,69 +47,33 @@ function curtains() {
     });
     return wide(m);
 }
-// A rune stone, 1 high and 0.6 wide, its faces to +x and -x, on a stack of rock (kind 1).
-function stone() {
-    var m = sheet();
+// A slab of glass, 1 high and 0.4 wide, cut on the slant at its top; its faces look to +x
+// and -x. uv0 is the place on the face, uv1.x 1 on its edges.
+function slab() {
+    var m = sheet(), o = [[-.2, 0], [.2, 0], [.2, 1], [-.2, .86]], w = .022;
     [1, -1].forEach(function (s) {
-        patch(m, 14, 22, U(0, s), function (u, y) {
-            var k = u * 2 - 1, top = 1 - .10 * k * k - .06 * k, w = .27 * (1 - .16 * y) * (1 - Math.pow(Math.max(0, (y - .72) / .28), 2.6) * .62) * (1 + .03 * Math.sin(y * 9)), t = .085 * Math.pow(Math.max(0, 1 - Math.pow(Math.abs(k), 5)), .5) * Math.pow(Math.max(0, 1 - Math.pow(y, 9)), .5);
-            return V(s * t, y * top, k * w);
-        }, s < 0);
+        var first = m.positions.length;
+        o.forEach(function (p) { put(m, V(s * w, p[1], p[0]), V(s, 0, 0), U(p[0], p[1]), U(0, s)); });
+        m.indexes.push(first, first + 1, first + 2, first, first + 2, first + 3);
     });
-    patch(m, 20, 12, U(1, 0), function (u, v) {
-        var a = u * Math.PI * 2, e = 1 - v, r = v < .10 ? v / .10 * .46 : .46 + .20 * Math.pow((v - .10) / .9, 1.3) + .05 * Math.sin(a * 3 + v * 9) + .035 * Math.sin(a * 5 - v * 17);
-        return V(Math.cos(a) * r, .02 - 3.4 * Math.max(0, v - .07) + (v < .10 ? .03 * Math.sin(a * 2) : 0), Math.sin(a) * r);
+    o.forEach(function (p, i) {
+        var q = o[(i + 1) % 4], n = unit(V(0, p[0] - q[0], q[1] - p[1])), first = m.positions.length;
+        [[p, w], [q, w], [q, -w], [p, -w]].forEach(function (c) { put(m, V(c[1], c[0][1], c[0][0]), n, U(c[0][0], c[0][1]), U(1, 0)); });
+        m.indexes.push(first, first + 1, first + 2, first, first + 2, first + 3);
     });
     return wide(m);
 }
-// A long ship, 22 m from stem to stern, its bow to +x. Kinds: 0 the hull, 1 the sail, 2 spars and stems, 3 shields.
-function ship() {
+// Nine stays ahead of a blade and nine behind: x along one, y across it, z which one.
+function stays() {
     var m = sheet();
-    function keel(k) { return -1.1 + 1.9 * Math.pow(Math.abs(k), 4); }
-    function gunwale(k) { return .55 + 1.7 * Math.pow(Math.abs(k), 3); }
-    function beam(k) { return 2.35 * Math.pow(Math.max(0, 1 - Math.pow(Math.abs(k), 2.4)), .8); }
-    [1, -1].forEach(function (s) {
-        patch(m, 30, 8, U(0, s), function (u, v) {
-            var k = u * 2 - 1, y = keel(k) + (gunwale(k) - keel(k)) * v;
-            return V(k * 10.2, y, s * (beam(k) * Math.pow(v, .5) + .04));
-        }, s > 0);
-        for (var i = 0; i < 9; ++i) {
-            var x = -4.8 + i * 1.2, k = x / 10.2, y = gunwale(k) - .22, z = beam(k) + .12, c = put(m, V(x, y, s * (z + .16)), V(0, 0, s), U(0, 0), U(3, i)), first = m.positions.length;
-            for (var j = 0; j <= 12; ++j) { var a = j / 12 * Math.PI * 2; put(m, V(x + Math.cos(a) * .56, y + Math.sin(a) * .56, s * z), unit(V(Math.cos(a) * .4, Math.sin(a) * .4, s)), U(Math.cos(a), Math.sin(a)), U(3, i)); if (j) m.indexes.push(c, first + j - 1, first + j); }
+    for (var k = -9; k <= 9; ++k) if (k) {
+        var first = m.positions.length;
+        for (var i = 0; i <= 5; ++i) {
+            [-1, 1].forEach(function (y) { put(m, V(i / 5, y, k), V(0, 1, 0), U(0, 0), U(0, 0)); });
+            if (i) { var l = first + i * 2; m.indexes.push(l - 2, l - 1, l + 1, l - 2, l + 1, l); }
         }
-    });
-    // The deck.
-    patch(m, 14, 2, U(2, 0), function (u, v) { var k = (u * 2 - 1) * .92; return V(k * 10.2, gunwale(k) - .42, (v * 2 - 1) * beam(k) * .94); }, true);
-    // Both ends rise and curl; the one ahead ends in a head.
-    [1, -1].forEach(function (s) {
-        tube(m, 8, 34, U(2, s), function (t) {
-            if (t < .5) { var q = t / .5; return V(s * (9.0 + 2.1 * q - .5 * q * q * q), .2 + 4.6 * Math.pow(q, 1.35), 0); }
-            var w = (t - .5) / .5, a = w * (s > 0 ? 4.6 : 7.6), r = .95 * (1 - .72 * w);
-            return V(s * (10.6 - .95 + Math.cos(a) * r - .0), 4.8 + Math.sin(a) * r, 0);
-        }, function (t) { return .30 - .17 * t + (s > 0 && t > .90 ? .16 * Math.sin((t - .90) / .10 * Math.PI) : 0); }, .7);
-    });
-    tube(m, 7, 4, U(2, 0), function (t) { return V(.3, -.4 + 11.4 * t, 0); }, function (t) { return .17 - .07 * t; });
-    tube(m, 6, 4, U(2, 0), function (t) { return V(.55, 10.0, (t * 2 - 1) * 5.0); }, function (t) { return .11; });
-    // The sail, full of wind.
-    patch(m, 14, 12, U(1, 0), function (u, v) {
-        var k = u * 2 - 1, h = v, full = 1.9 * (1 - k * k * .8) * Math.sin(Math.PI * Math.min(1, .12 + h * .80));
-        return V(.6 + full, 2.5 + 7.4 * h, k * (4.5 + .3 * h));
-    });
-    return m;
-}
-// A raven: a body like a spindle and two wings that the shader beats. uv0.x is how far out on the wing.
-function raven() {
-    var m = sheet();
-    tube(m, 7, 14, U(0, 0), function (t) { return V(.34 - t * .72, .03 * Math.sin(t * 3), 0); }, function (t) { return t < .22 ? .012 + .045 * Math.pow(t / .22, .7) : t < .75 ? .057 + .03 * Math.sin((t - .22) / .53 * Math.PI) : .057 * (1 - .4 * (t - .75) / .25); }, .8);
-    // The tail, a wedge.
-    patch(m, 4, 2, U(2, 0), function (u, v) { var k = u * 2 - 1; return V(-.34 - v * (.26 - .10 * k * k), .0, k * (.03 + .11 * v)); });
-    [1, -1].forEach(function (s) {
-        patch(m, 12, 3, U(1, s), function (u, v) {
-            var front = .16 + .10 * Math.sin(u * 2.6) - .26 * u * u, chord = (.30 - .06 * u) * (1 - Math.pow(u, 5) * .75), notch = u > .55 ? .035 * Math.sin(u * 60) * v : 0;
-            return V(front - v * (chord + notch), .015 * (1 - v), s * (.04 + u * .74));
-        });
-    });
-    return m;
+    }
+    return wide(m);
 }
 // The letters of the Vikings (the sixteen of the younger row), as strokes in a box 0.6 wide and 1 high.
 var RUNES = {
@@ -125,8 +89,8 @@ var RUNES = {
     l: [[.20, 0, .20, 1], [.20, 1, .50, .70]],
     ":": [[.30, .28, .30, .36], [.30, .64, .30, .72]]
 };
-// Grimnismal 44, "Bilrost of bridges, the ash Yggdrasil of trees", as a carver would have
-// written it, and the name of the place this road leads to: "umarki".
+// Grimnismal 44, "Bilrost of bridges, the ash Yggdrasil of trees", as it would have been
+// written then, and the name of the place this road leads to: "umarki".
 var TEXT = "bilrust:brua:askr:uktrasils:umarki:";
 function strokes() {
     var out = [];

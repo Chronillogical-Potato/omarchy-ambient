@@ -1,7 +1,6 @@
 VARYING vec3 world;
 VARYING vec3 turned;
 VARYING vec3 own;
-VARYING vec2 spot;
 VARYING vec3 lamps;
 
 // Whole numbers all the way: with sines two neighbours may not agree on a corner.
@@ -112,7 +111,7 @@ vec3 bow(float t)
 }
 // The color of the bridge at a place: it drifts along it and is another one from each side.
 float shimmer(float along, float side) { return along * 0.00390625 + 0.045 * side + 0.10 * sin(along * 6.2831853 / 96.0 + time * 0.7) + time * 0.03; }
-// The marks stand every 96 m: between them it belongs to the ships.
+// The marks stand every 96 m: between them are the blades that carry the bridge.
 float stands(float k) { return step(mod(k, 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
@@ -167,47 +166,18 @@ vec3 seen_(vec3 base, vec3 n, vec3 look, float away, vec3 lamps, vec3 edge, floa
     c = mix(c + glow, mix(c, glow / max(strong, 1e-3) * 0.8, clamp(strong, 0.0, 0.9)), light);
     return mix(c, heaven(vec3(-look.x, max(-look.y, 0.03), -look.z)), smoothstep(110.0, 258.0, away));
 }
-// Two threads plaited in a band: x along it, y across from -1 to 1. How raised, 0 to 1.
-float plait(vec2 p)
-{
-    float a = sin(p.x) * 0.55, soft = fwidth(p.x) * 0.5 + fwidth(p.y);
-    if (soft > 1.2) return 0.4;
-    vec2 d = abs(vec2(p.y - a, p.y + a)) * inversesqrt(1.0 + 0.3 * cos(p.x) * cos(p.x));
-    float over = step(0.0, cos(p.x) * sin(p.x)), top = over > 0.5 ? d.x : d.y, low_ = over > 0.5 ? d.y : d.x;
-    float t = smoothstep(0.26 + soft, 0.20, top), u = smoothstep(0.26 + soft, 0.20, low_) * smoothstep(0.30, 0.42 + soft, top);
-    float border = smoothstep(0.84 - soft, 0.90, abs(p.y));
-    return max(max(t, u), border);
-}
+// Smooth metal, dark by night and white by day, with a line of light on the edge that
+// looks at the road and the notes climbing in it.
 void MAIN()
 {
-    vec3 look = CAMERA_POSITION - world, n = normalize(turned), glow = vec3(0.0);
-    float away = length(look);
+    vec3 look = CAMERA_POSITION - world, n = normalize(turned);
+    float away = length(look), t = own.y, x = world.x, round_ = abs(fract(own.x + 0.5) - 0.5), a = fwidth(round_) + 1e-4;
     look /= away;
-    int kind = int(own.x + 0.5);
-    vec3 dye = gas(pick(floor(own.z + 1.5))), aurora = bow(shimmer(here.x + world.x, 0.0) + 0.6), base;
-    vec3 oak = mix(vec3(0.075, 0.042, 0.023), vec3(0.33, 0.22, 0.135), light);
-    if (kind == 1) {
-        // Wool in broad stripes, with the mark on it; the lights behind shine through.
-        vec2 p = vec2(spot.x - 0.5, spot.y - 0.52) * vec2(9.2, 7.4);
-        float e = fwidth(p.x) + 1e-3, stripe = smoothstep(-e, e, sin(spot.x * 6.2831853 * 4.0) * 0.36);
-        vec3 wool = mix(mix(sky.rgb, ink.rgb, 0.70), vec3(0.80, 0.74, 0.62), 0.45);
-        base = mix(wool * mix(0.42, 0.72, light), dye * mix(0.30, 0.50, light), stripe);
-        vec2 q = p / 0.27;
-        float mark = (0.5 - texture(outline, (vec2(CAMERA_POSITION.x > world.x ? -q.x : q.x, q.y) + 12.5) / 25.0).r) * 8.0, on = max(abs(q.x), abs(q.y)) < 12.0 ? smoothstep(-e * 4.0, e * 4.0, mark) : 0.0;
-        base = mix(base, mix(sky.rgb * 0.25, ink.rgb * 0.2, light), on * 0.85);
-        glow = mix(wool, dye, stripe) * (0.10 + 0.30 * heard(spot.y)) * mix(1.0, 0.2, light) + dye * on * (0.45 + 0.9 * bass);
-        base *= 0.85 + 0.15 * smoothstep(0.0, 0.04, abs(fract(spot.y * 5.0) - 0.5));
-    } else if (kind == 3) {
-        float r = length(spot);
-        base = mod(floor(own.y + 0.5), 2.0) < 0.5 ? dye * mix(0.26, 0.5, light) : mix(sky.rgb, ink.rgb, 0.7) * mix(0.3, 0.7, light);
-        base = mix(base, vec3(0.20), step(r, 0.24));
-    } else {
-        // Strakes lapped over each other.
-        float lap_ = kind == 0 ? fract(spot.y * 7.0) : 0.5;
-        base = oak * mix(0.40, 1.15, smoothstep(0.0, 0.25, lap_));
-        if (kind == 2) base = mix(base, mix(hueD.rgb, vec3(0.9, 0.62, 0.25), 0.5) * mix(0.20, 0.5, light), step(0.5, abs(own.y)) * 0.7);
-        // Foam of light along the keel, where she cuts the air.
-        if (kind == 0) glow = aurora * exp(-spot.y * 5.0) * (0.45 + 0.8 * mid);
-    }
-    FRAGCOLOR = vec4(seen_(base, n, look, away, lamps, aurora, 0.10, glow), 1.0);
+    vec3 base = mix(sky.rgb * 0.30 + ink.rgb * 0.012, mix(vec3(0.60, 0.63, 0.68), sky.rgb, 0.25), light);
+    vec3 aurora = bow(shimmer(here.x + x, 0.0) + 0.10 + t * 0.45);
+    // uv 0.5 of the way around is the edge toward the road.
+    float edge = abs(round_ - 0.5), line_ = smoothstep(0.030 + a, 0.026, edge), halo = exp(-edge * 16.0);
+    float near = 0.45 + 0.8 * exp(-abs(x) / 50.0) + 1.0 * wave(x), climb_ = fract(t * 1.2 - time * 0.30 + own.z * 0.31), run = pow(climb_, 6.0) * smoothstep(1.0, 0.94, climb_);
+    vec3 glow = aurora * (line_ * (0.55 + 0.9 * heard(t) + 1.2 * run) + halo * 0.16 * (0.5 + run)) * near;
+    FRAGCOLOR = vec4(seen_(base, n, look, away, lamps, aurora * 0.6, 0.75, glow), 1.0);
 }

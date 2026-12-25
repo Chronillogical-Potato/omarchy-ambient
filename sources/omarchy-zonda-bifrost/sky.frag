@@ -108,7 +108,7 @@ vec3 bow(float t)
 }
 // The color of the bridge at a place: it drifts along it and is another one from each side.
 float shimmer(float along, float side) { return along * 0.00390625 + 0.045 * side + 0.10 * sin(along * 6.2831853 / 96.0 + time * 0.7) + time * 0.03; }
-// The marks stand every 96 m: between them it belongs to the ships.
+// The marks stand every 96 m: between them are the blades that carry the bridge.
 float stands(float k) { return step(mod(k, 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
@@ -158,51 +158,33 @@ vec3 swell(vec2 p)
     float a = h.x, b = h.y, c = h.z, d = h.w;
     return vec3(a + (b - a) * u.x + (c - a) * u.y + (a - b - c + d) * u.x * u.y, du * (vec2(b - a, c - a) + (a - b - c + d) * u.yx));
 }
-// How far p is above the outline of a gable with its foot at (0, y).
-float gable(vec2 p, float y, float wide, float tall) { return max((p.y - y) / tall + abs(p.x) / wide - 1.0, (y - p.y) / tall); }
-// Halls and stave churches along the shore, in two rows, with fire in their windows. The
-// music lights beacons on some. a is a turn around the horizon, e the height over it.
+// A city of the north along the shore: slender houses of glass under roofs on the slant,
+// three rows of them, as tall as the music makes them. a is a turn around the horizon, e
+// the height over it.
 vec4 city(float a, float e, float soft)
 {
     vec3 col = vec3(0.0);
-    float cover = 0.0, part = fract(a / 6.2831853), district = smoothstep(0.35, 0.75, 0.5 + 0.5 * sin(part * 6.2831853 * 5.0 + 0.6));
+    float cover = 0.0, part = fract(a / 6.2831853), district = 0.35 + 0.65 * smoothstep(0.25, 0.80, 0.5 + 0.5 * sin(part * 6.2831853 * 5.0 + 0.6));
     vec3 haze = heaven(vec3(cos(a), 0.03, sin(a)));
-    for (int i = 0; i < 2; ++i) {
-        float many = i == 0 ? 168.0 : 112.0, u = part * many, id = floor(u), x = fract(u) - 0.5, h1 = hash2(vec2(id, 11.0 + float(i))), h2 = fract(h1 * 57.3), h3 = fract(h1 * 211.7);
-        if (h3 > 0.35 + 0.65 * district) continue;
-        // In units of the house: as wide as one place, y to the same scale.
-        float unit_ = 6.2831853 / many;
-        vec2 p = vec2(x, e / unit_);
-        float px = soft / unit_ + 0.004, tall = 0.45 + 0.30 * h1, d;
-        if (h2 > 0.62) {
-            // A stave church: roof over roof, each smaller.
-            d = min(gable(p, 0.10, 0.40, 0.42), max(abs(p.x) - 0.30, p.y - 0.16));
-            d = min(d, min(gable(p, 0.40, 0.27, 0.40), max(abs(p.x) - 0.17, p.y - 0.46)));
-            d = min(d, min(gable(p, 0.72, 0.16, 0.62), max(abs(p.x) - 0.09, p.y - 0.76)));
-            tall = 1.34;
-        } else {
-            // A long hall with a bent ridge.
-            float ridge = tall * (0.80 + 0.55 * x * x);
-            d = max(p.y - ridge + 1.6 * max(abs(p.x) - 0.34, 0.0) , abs(p.x) - 0.47);
-        }
-        // Crossed boards where the gable ends.
-        vec2 q = vec2(abs(p.x), p.y - tall * (h2 > 0.62 ? 1.0 : 0.80));
-        d = min(d, max(abs(q.x - q.y * 0.55) - 0.010, max(-q.y - 0.05, q.y - 0.11)));
-        float in_ = smoothstep(px, -px, d);
-        vec3 fire = mix(mix(hueD.rgb, hueF.rgb, 0.35), vec3(1.0, 0.62, 0.25), 0.5);
-        // A beacon beside it, as high as its note.
-        float loud = heard(mod(id, 16.0) / 15.0), beam = h3 < 0.22 ? exp(-abs(x - 0.42) * 26.0 / (1.0 + p.y)) * exp(-p.y / (0.15 + 1.6 * loud)) : 0.0;
-        col += fire * beam * mix(0.9, 0.35, light) * (1.0 - cover);
-        if (in_ > 0.0) {
-            vec3 c = mix(sky.rgb * 0.24 + hueA.rgb * 0.010, mix(sky.rgb, hueA.rgb, 0.25) * 0.50, light);
-            // Snow on the roofs, seen as a pale rim, and lit windows below.
-            c += mix(sky.rgb, ink.rgb, 0.6) * smoothstep(-0.055, -0.01, d) * mix(0.20, 0.45, light);
-            vec2 g = vec2(p.x * 9.0, p.y * 9.0), w = abs(fract(g) - 0.5);
-            c += fire * step(p.y, 0.24) * step(abs(p.x), 0.30) * step(hash2(floor(g) + vec2(id * 13.0, float(i))), 0.45) * step(max(w.x * 1.4, w.y), 0.34) * smoothstep(0.30, 0.10, px * 2.0) * mix(1.3, 0.4, light) * (0.8 + 0.5 * bass);
-            c = mix(c, haze, (i == 0 ? 0.42 : 0.12) * mix(1.0, 1.3, light));
-            col = mix(col, c, in_); cover = max(cover, in_);
-        }
-        cover = max(cover, min(beam * 0.8, 1.0) * light);
+    for (int i = 0; i < 3; ++i) {
+        float t = float(i) * 0.5, many = i == 0 ? 330.0 : i == 1 ? 250.0 : 180.0, unit_ = 6.2831853 / many, u = part * many, id = floor(u), x = fract(u) - 0.5;
+        float h1 = hash2(vec2(id, 11.0 + float(i))), h2 = fract(h1 * 57.3), h3 = fract(h1 * 211.7), wide_ = 0.24 + 0.22 * h2;
+        float tall = (0.012 + 0.070 * h1 * h1 * (1.2 - 0.4 * t)) * district + heard(mod(id, 16.0) / 15.0) * 0.012 * h2;
+        // One slope, to either side, or two that meet.
+        tall += unit_ * (h3 < 0.38 ? 0.9 * x : h3 < 0.70 ? -0.9 * x : 0.35 - 1.5 * abs(x));
+        float px = soft / unit_, in_ = smoothstep(px, -px, abs(x) - wide_) * smoothstep(soft, -soft, e - tall);
+        if (in_ <= 0.0) continue;
+        vec3 fire = mix(mix(hueD.rgb, hueF.rgb, 0.25), vec3(1.0, 0.72, 0.42), 0.6), tube = bow(shimmer(here.x, 0.0) + part * 3.0 + 0.2 * h2);
+        vec3 c = mix(sky.rgb * 0.26 + hueA.rgb * 0.012, mix(sky.rgb, hueA.rgb, 0.25) * 0.66, light);
+        // Floors of light behind the glass, some of them dark.
+        vec2 g = vec2(x * 11.0, e / unit_ * 13.0), w = abs(fract(g) - 0.5);
+        float lamp = step(hash2(vec2(floor(g.x / 3.0) + id * 13.0, floor(g.y) + float(i) * 7.0)), 0.30) * step(w.y, 0.17) * (0.55 + 0.45 * step(w.x, 0.40)) * smoothstep(1.2, 0.4, px * 13.0);
+        c += mix(fire, tube, 0.35 * h2) * lamp * mix(0.42, 0.10, light);
+        // A thin light along the roof, and up the side of some.
+        float line_ = max(smoothstep(soft * 1.5 + 0.0004, 0.0, abs(e - tall)), smoothstep(px * 1.4 + 0.015, 0.0, abs(abs(x) - wide_)) * step(0.75, h2));
+        c += tube * line_ * mix(0.80, 0.35, light) * (0.6 + 0.8 * bass);
+        c = mix(c, haze, (1.0 - t) * mix(0.42, 0.60, light));
+        col = mix(col, c, in_); cover = max(cover, in_);
     }
     return vec4(col, cover);
 }
