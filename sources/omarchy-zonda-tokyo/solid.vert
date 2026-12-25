@@ -103,8 +103,8 @@ vec3 gas(vec3 c)
     c /= most;
     return mix(pow(c, vec3(1.7)), c, 0.25) * mix(mix(0.78, 0.55, light), 1.0, smoothstep(0.04, 0.18, hue));
 }
-// The marks stand every 192 m, by turns with the torii.
-float stands(float k) { return step(mod(k, 12.0), 0.5); }
+// A torii stands every 192 m; nothing turns over this road.
+float stands(float k) { return step(abs(mod(k, 12.0) - 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
 // the one before: a tunnel of them is a spiral. They swing around as the car passes.

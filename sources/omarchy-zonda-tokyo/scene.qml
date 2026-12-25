@@ -590,6 +590,7 @@ Item {
         property TextureInput words: TextureInput { texture: writing }
         property TextureInput exits: TextureInput { texture: ways }
         property TextureInput outline: TextureInput { texture: sdf }
+        property TextureInput title: TextureInput { texture: name }
         property real rail: scene.rail
     }
     component Racer: Lit {
@@ -685,6 +686,7 @@ Item {
                 textureData: Track.dice(64)
             }
         }
+        LogoSdf { id: name; mark: "wordmark" }
         // What the signs say, sixteen words from top to bottom, and the ways off the expressway:
         // see letters.sh.
         Texture { id: writing; source: "words.png"; generateMipmaps: true; mipFilter: Texture.Linear; tilingModeHorizontal: Texture.ClampToEdge; tilingModeVertical: Texture.ClampToEdge }
@@ -726,16 +728,9 @@ Item {
             castsShadows: false
             materials: Lit { shadingMode: CustomMaterial.Unshaded; cullMode: Material.NoCulling; property real curve: scene.swing[2]; vertexShader: "road.vert"; fragmentShader: "wall.frag" }
         }
-        // The marks the road goes through, whole: what is under it shows through the wet.
-        Model {
-            geometry: LogoGeometry { plain: true; depth: 0.5 }
-            castsShadows: false
-            instancing: Copies { instanceCount: 33 }
-            materials: Lit { shadingMode: CustomMaterial.Unshaded; property TextureInput outline: TextureInput { texture: LogoSdf {} } vertexShader: "gate.vert"; fragmentShader: "gate.frag" }
-        }
-
         Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 72 } materials: Town { vertexShader: "city.vert"; fragmentShader: "city.frag" } }
         Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 92 } materials: Town { vertexShader: "sign.vert"; fragmentShader: "sign.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 9 } materials: Town { vertexShader: "bill.vert"; fragmentShader: "bill.frag" } }
         Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 22 } materials: Town { vertexShader: "post.vert"; fragmentShader: "beam.frag" } }
         Model { geometry: Shape { shape: ambient.kept("beam", () => Track.wide(Track.strips([[-13.6, 4.5], [-13.6, 5.2], [-11.6, 5.2], [-11.6, 4.5], [-13.6, 4.5]], Track.steps()))) } castsShadows: false; materials: Town { vertexShader: "road.vert"; fragmentShader: "beam.frag" } }
         Model { visible: Math.abs(scene.rail) < 330; geometry: Shape { shape: ambient.kept("train", () => Tokyo.train()) } castsShadows: false; materials: Town { vertexShader: "train.vert"; fragmentShader: "train.frag" } }

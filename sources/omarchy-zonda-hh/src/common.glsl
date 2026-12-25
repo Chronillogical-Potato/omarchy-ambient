@@ -119,8 +119,8 @@ bool tunnel(float k) { return hash(floor(mod(k, LAP / GATE) / 12.0) + 3.0) < 0.4
 float stands(float k) { return tunnel(k) ? 1.0 : step(mod(k, 3.0), 0.5); }
 /*r*//*V*/// The marks stand every 96 m: between them are the blades that carry the bridge.
 float stands(float k) { return step(mod(k, 6.0), 0.5); }
-/*v*//*T*/// The marks stand every 192 m, by turns with the torii.
-float stands(float k) { return step(mod(k, 12.0), 0.5); }
+/*v*//*T*/// A torii stands every 192 m; nothing turns over this road.
+float stands(float k) { return step(abs(mod(k, 12.0) - 6.0), 0.5); }
 /*t*/vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
 // the one before: a tunnel of them is a spiral. They swing around as the car passes.

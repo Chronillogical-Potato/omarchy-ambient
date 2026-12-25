@@ -101,8 +101,8 @@ vec3 gas(vec3 c)
     c /= most;
     return mix(pow(c, vec3(1.7)), c, 0.25) * mix(mix(0.78, 0.55, light), 1.0, smoothstep(0.04, 0.18, hue));
 }
-// The marks stand every 192 m, by turns with the torii.
-float stands(float k) { return step(mod(k, 12.0), 0.5); }
+// A torii stands every 192 m; nothing turns over this road.
+float stands(float k) { return step(abs(mod(k, 12.0) - 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
 // the one before: a tunnel of them is a spiral. They swing around as the car passes.
@@ -148,7 +148,7 @@ vec2 heading(float x) { return normalize(vec2(1.0, middle(x + 1.0).x - middle(x 
 vec3 put(float x, vec3 p, vec2 t) { vec2 m = middle(x); return vec3(x + p.x * t.x - p.z * t.y, p.y + m.y, m.x + p.x * t.y + p.z * t.x); }
 // Far ahead the town comes up out of the haze.
 float risen(float x) { return smoothstep(285.0, 200.0, x); }
-// A gate every 192 m, halfway between two marks.
+// A gate every 192 m.
 void MAIN()
 {
     float k = floor(here.x / 192.0) + float(INSTANCE_INDEX) - 1.0, x = (k + 0.5) * 192.0 - here.x;

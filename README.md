@@ -74,7 +74,7 @@ Real 3D, drawn on the GPU by `omarchy-ambient-qml` and built around the Omarchy 
 | ![Calabi](sources/omarchy-calabi/poster.jpg) | ![Worldline](sources/omarchy-worldline/poster.jpg) | ![Zonda HH Bifrost](sources/omarchy-zonda-bifrost/poster.jpg) |
 | **Calabi**: one Omarchy mark that opens through the fourth dimension and turns out to be many, joined in the folded shape of string theory, with as many folds as the theme says; click to close or open it, right click for the next shape | **Worldline**: the mark flies and leaves behind it, solid, everything it was, with the music you played carved in it; click to send a pulse into the past, right click for the next dance | **Zonda HH Bifrost**: the same car and game on the bridge of the gods as the north would build it today: a road plaited from the northern lights with runes along it, hung by stays of light over a fjord |
 | ![Zonda HH Tokyo](sources/omarchy-zonda-tokyo/poster.jpg) | | |
-| **Zonda HH Tokyo**: the same car on an expressway through a Tokyo of the years to come, under neon signs, torii, a bullet train, the tower and Mount Fuji. Hold WASD or the arrows on an empty workspace and seven rivals come out: a race without end, lap after lap, with slipstreams and nitro to earn | | |
+| **Zonda HH Tokyo**: the same car on an expressway through a Tokyo of the years to come, among neon signs that say Omarchy, under torii, a bullet train, the tower and Mount Fuji. Hold WASD or the arrows on an empty workspace and seven rivals come out: a race without end, lap after lap, with slipstreams and nitro to earn | | |
 
 | | Pointer | Controller |
 |---|---|---|

@@ -104,8 +104,8 @@ vec3 gas(vec3 c)
     c /= most;
     return mix(pow(c, vec3(1.7)), c, 0.25) * mix(mix(0.78, 0.55, light), 1.0, smoothstep(0.04, 0.18, hue));
 }
-// The marks stand every 192 m, by turns with the torii.
-float stands(float k) { return step(mod(k, 12.0), 0.5); }
+// A torii stands every 192 m; nothing turns over this road.
+float stands(float k) { return step(abs(mod(k, 12.0) - 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
 // the one before: a tunnel of them is a spiral. They swing around as the car passes.
@@ -182,29 +182,6 @@ vec3 street(vec3 p, vec3 r, float z, float rough)
 // ahead it stands, `poseN` its turn and the middle of the road there.
 vec4 lamp(int i) { return i < 4 ? lamp0[i] : i < 8 ? lamp1[i - 4] : lamp2[i - 8]; }
 vec4 pose(int i) { return i < 4 ? pose0[i] : i < 8 ? pose1[i - 4] : pose2[i - 8]; }
-// Those that a ray from p meets, as light: two squares, one in the other.
-vec3 portals(vec3 p, vec3 d, float rough)
-{
-    vec3 sum = vec3(0.0);
-    float way = d.x < 0.0 ? -1.0 : 1.0, run = max(abs(d.x), 0.02), at_ = fract(here.x / GATE) + p.x / GATE;
-    int first = int(way > 0.0 ? ceil(at_) : floor(at_)) + 5;
-    for (int i = 0; i < 4; ++i) {
-        int j = first + int(way) * i;
-        if (j < 0 || j > 11) break;
-        vec4 l = lamp(j);
-        float t = abs(l.w - p.x) / run;
-        if (t > 90.0) break;
-        if (l.r + l.g + l.b <= 0.0) continue;
-        vec4 w = pose(j);
-        vec2 h = vec2(p.z + d.z * t, p.y + d.y * t) - w.zw - vec2(0.0, HUB);
-        if (h.y < -HUB) continue;
-        h = abs(vec2(h.x * w.x + h.y * w.y, h.y * w.x - h.x * w.y)) / SIZE;
-        float c = max(h.x, h.y), wide = 0.55 + t * (0.012 + rough * 0.25) / run;
-        vec2 e = (vec2(c) - vec2(7.0, 5.0)) / wide;
-        sum += l.rgb * (exp(-e.x * e.x) + exp(-e.y * e.y)) * min(1.0, 0.9 / wide) * exp(-t * 0.018);
-    }
-    return sum;
-}
 // At night the clouds are too dark for the clear coat to show, and what the road
 // mirrors is too faint for them.
 #define CLOUDS (light > 0.02)
@@ -226,7 +203,6 @@ vec3 around(vec3 p, vec3 d, float rough)
         // The marks go by, and the walls.
         float wall = max(0.5, 7.5 + (d.z < 0.0 ? p.z - mid_ : mid_ - p.z)) / max(abs(d.z), 1e-3);
         float x = p.x + d.x * min(wall, 60.0), high = p.y + d.y * wall;
-        c += portals(p, d, rough) * 0.90 * power();
         // The strips on the walls.
         float thin_ = 0.070 + wall * (0.010 + rough * 0.2), strip = max(thin_, wall * foot), upper = (high - 0.80) / strip, lower = (high - 0.42) / strip;
         c += tint((here.x + x) / GATE) * (thin_ / strip) * (exp(-upper * upper) * 1.3 + exp(-lower * lower) * (0.3 + 1.2 * bass)) * power() * exp(-wall * 0.02);

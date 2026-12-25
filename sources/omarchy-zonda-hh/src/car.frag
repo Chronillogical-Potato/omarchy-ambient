@@ -14,7 +14,7 @@ VARYING vec3 lampsB;
 // ahead it stands, `poseN` its turn and the middle of the road there.
 vec4 lamp(int i) { return i < 4 ? lamp0[i] : i < 8 ? lamp1[i - 4] : lamp2[i - 8]; }
 vec4 pose(int i) { return i < 4 ? pose0[i] : i < 8 ? pose1[i - 4] : pose2[i - 8]; }
-// Those that a ray from p meets, as light: two squares, one in the other.
+/*Q*/// Those that a ray from p meets, as light: two squares, one in the other.
 vec3 portals(vec3 p, vec3 d, float rough)
 {
     vec3 sum = vec3(0.0);
@@ -37,7 +37,7 @@ vec3 portals(vec3 p, vec3 d, float rough)
     }
     return sum;
 }
-// At night the clouds are too dark for the clear coat to show, and what the road
+/*q*/// At night the clouds are too dark for the clear coat to show, and what the road
 // mirrors is too faint for them.
 #define CLOUDS (/*N*/light > 0.02/*n*//*F*/false/*f*/)
 // How far the mirrored way turns from a pixel to the next: a tube thinner than that
@@ -58,8 +58,8 @@ vec3 around(vec3 p, vec3 d, float rough)
         // The marks go by, and the walls.
         float wall = max(0.5, 7.5 + (d.z < 0.0 ? p.z - mid_ : mid_ - p.z)) / max(abs(d.z), 1e-3);
         float x = p.x + d.x * min(wall, 60.0), high = p.y + d.y * wall;
-        c += portals(p, d, rough) * 0.90 * power();
-/*U*/        // The strips on the walls.
+/*Q*/        c += portals(p, d, rough) * 0.90 * power();
+/*q*//*U*/        // The strips on the walls.
         float thin_ = 0.070 + wall * (0.010 + rough * 0.2), strip = max(thin_, wall * foot), upper = (high - 0.80) / strip, lower = (high - 0.42) / strip;
         c += tint((here.x + x) / GATE) * (thin_ / strip) * (exp(-upper * upper) * 1.3 + exp(-lower * lower) * (0.3 + 1.2 * bass)) * power() * exp(-wall * 0.02);
 /*u*//*V*/        // The rim of the rail, and the curtain of light that stands on it.

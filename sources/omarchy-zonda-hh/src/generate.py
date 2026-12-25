@@ -27,6 +27,8 @@ ROADS = {
     "omarchy-zonda-bifrost": ("VDQ", HERE / "bifrost"),
     "omarchy-zonda-tokyo": ("TUD", HERE / "tokyo"),
 }
+# Shared shaders that a road has no use for.
+WITHOUT = {"omarchy-zonda-tokyo": ["gate.vert", "gate.frag"]}
 WHOLE = ["scene.qml", "track.js"]
 COPIED = ["car.js", "Hud.qml", "flame.frag", "glass.vert"]
 # source: {shader: the parts it keeps}
@@ -62,6 +64,7 @@ track = between("// Whole numbers", "float hash2(") + between("// The track.", "
 norse = (HERE / "bifrost" / "norse.glsl").read_text()
 blade = (HERE / "bifrost" / "blade.glsl").read_text()
 street = (HERE / "tokyo" / "street.glsl").read_text()
+word = (HERE / "tokyo" / "word.glsl").read_text()
 place = (HERE / "tokyo" / "place.glsl").read_text()
 for road, (part, own) in ROADS.items():
     folder = OUT / road
@@ -78,6 +81,8 @@ for road, (part, own) in ROADS.items():
     for name in WHOLE:
         (folder / name).write_text(cut((HERE / name).read_text(), part))
     for source in sources.values():
-        text = source.read_text().replace("@common\n", common).replace("@track\n", track).replace("@norse\n", norse).replace("@blade\n", blade).replace("@street\n", street).replace("@place\n", place)
+        if source.name in WITHOUT.get(road, []):
+            continue
+        text = source.read_text().replace("@common\n", common).replace("@track\n", track).replace("@norse\n", norse).replace("@blade\n", blade).replace("@street\n", street).replace("@place\n", place).replace("@word\n", word)
         for name, keep in CUTS.get(source.name, {source.name: ""}).items():
             (folder / name).write_text(cut(text, keep + part))

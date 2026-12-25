@@ -69,7 +69,7 @@ function hash(n) {
     return ((x >>> 0) >>> 8) / 16777216;
 }
 function mod(a, b) { return a - b * Math.floor(a / b); }
-/*R*/function stands(k) { return hash(Math.floor(mod(k, LAP / GATE) / 12) + 3) < .42 || mod(k, 3) < .5; }/*r*//*V*/function stands(k) { return mod(k, 6) < .5; }/*v*//*T*/function stands(k) { return mod(k, 12) < .5; }/*t*/
+/*R*/function stands(k) { return hash(Math.floor(mod(k, LAP / GATE) / 12) + 3) < .42 || mod(k, 3) < .5; }/*r*//*V*/function stands(k) { return mod(k, 6) < .5; }/*v*//*T*/function stands(k) { return Math.abs(mod(k, 12) - 6) < .5; }/*t*/
 // The marks to pick up, as the shaders know them: how far aside each is, 99 for none.
 var COIN = 12;
 function coin(k) {

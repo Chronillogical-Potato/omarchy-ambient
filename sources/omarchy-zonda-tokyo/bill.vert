@@ -1,10 +1,7 @@
 VARYING vec3 world;
 VARYING vec3 turned;
-VARYING vec3 own;
-VARYING vec3 at;
-VARYING vec3 gas_;
-VARYING vec2 burn;
-VARYING vec3 lamps;
+VARYING vec3 own;   // across and up in meters from its middle, 1 on its face, 0 on an edge
+VARYING vec4 which; // its number, half its width, half its height, 1 on a roof
 
 // Whole numbers all the way: with sines two neighbours may not agree on a corner.
 uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
@@ -103,8 +100,8 @@ vec3 gas(vec3 c)
     c /= most;
     return mix(pow(c, vec3(1.7)), c, 0.25) * mix(mix(0.78, 0.55, light), 1.0, smoothstep(0.04, 0.18, hue));
 }
-// The marks stand every 192 m, by turns with the torii.
-float stands(float k) { return step(mod(k, 12.0), 0.5); }
+// A torii stands every 192 m; nothing turns over this road.
+float stands(float k) { return step(abs(mod(k, 12.0) - 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
 // the one before: a tunnel of them is a spiral. They swing around as the car passes.
@@ -144,24 +141,59 @@ vec3 neon(vec3 p, vec3 n)
 }
 // `lamps` is what neon() gives there: it changes so slowly that the corners know it.
 vec3 lit(vec3 albedo, vec3 n, vec3 lamps) { return albedo * (sunshine() * max(dot(n, sun), 0.0) + shade(n) + lamps); }
+// The street on both sides of the road: a house every 24 m and a sign every 12.
+const float LOT = 24.0, SIGN = 12.0;
+float side_(float s) { return s > 0.0 ? 0.25 : 0.5; }
+// Now and then the houses are low, and the tower and the mountain show over them.
+float open_(float x) { float b = mod(floor(x / 384.0), 8.0); return b == 1.0 || b == 5.0 || b == 6.0 ? 1.0 : 0.0; }
+// How far from the middle of the road the front of a house is, and how high its roof. On
+// the left there is room for the railway.
+vec2 front(float k, float s)
+{
+    float n = mod(k, LAP / LOT) + side_(s), h = hash(n + 300.0);
+    return vec2(15.0 + 3.0 * hash(n) + (s < 0.0 ? 3.5 : 0.0), mix(14.0 + 34.0 * h * h, 7.0 + 9.0 * h, open_(k * LOT + 1.0)));
+}
+// A sign that stands out of it: how high its foot is, how tall and how wide it is, its number.
+vec4 board(float k, float s)
+{
+    float h = hash(mod(k, LAP / SIGN) + side_(s) + 900.0);
+    return vec4(4.5 + 5.5 * fract(h * 57.3), 6.0 + 4.5 * fract(h * 211.7), 1.7 + 0.8 * fract(h * 91.3), h);
+}
+vec3 paint(float h) { return gas(pick(floor(fract(h * 13.7) * 4.0))); }
+// What of it a ray meets that leaves p, z meters off the middle of the road: soft patches
+// of the signs and the glow of the windows.
+vec3 street(vec3 p, vec3 r, float z, float rough)
+{
+    float s = r.z < 0.0 ? -1.0 : 1.0, t = max(17.0 - s * z, 1.0) / max(abs(r.z), 0.03);
+    if (t > 150.0) return vec3(0.0);
+    float x = here.x + p.x + r.x * t, y = p.y + r.y * t, w = 0.9 + t * (0.02 + rough * 0.3);
+    if (y > 40.0) return vec3(0.0);
+    float k = floor(x / SIGN), u = (fract(x / SIGN) - 0.5) * SIGN;
+    vec4 b = board(k, s);
+    vec3 c = paint(b.w) * exp(-u * u / (w * w)) * smoothstep(b.x - w, b.x + w, y) * smoothstep(b.x + b.y + w, b.x + b.y - w, y) * 1.5 * min(1.0, 1.6 / w);
+    c += mix(paint(b.w + 0.31), hueD.rgb, 0.5) * step(y, front(floor(x / LOT), s).y) * (0.05 + 0.09 * fract(floor(y / 3.1) * 0.37 + b.w * 5.0));
+    return c * exp(-t * 0.009) * power();
+}
+// Puts a piece whose own middle lies x meters ahead: `aside` meters off the middle of the
+// road, turned with it. p is along it, up, and away from the road's middle.
+vec2 heading(float x) { return normalize(vec2(1.0, middle(x + 1.0).x - middle(x - 1.0).x) * vec2(2.0, 1.0)); }
+vec3 put(float x, vec3 p, vec2 t) { vec2 m = middle(x); return vec3(x + p.x * t.x - p.z * t.y, p.y + m.y, m.x + p.x * t.y + p.z * t.x); }
+// Far ahead the town comes up out of the haze.
+float risen(float x) { return smoothstep(285.0, 200.0, x); }
+// The big signs, one every 48 m, by turns on each side: over the street where the house is tall
+// enough to hang them from, on its roof where it is not.
 void MAIN()
 {
-    // One mark for each copy, as wide as the road and more: the car goes through its
-    // middle. Seen from ahead of it, it is turned over so that it reads the right way.
-    float k = floor(here.x / GATE) + float(INSTANCE_INDEX) - 16.0, x = k * GATE - here.x, s = SIZE * (1.0 + 0.03 * kick);
-    if (stands(k) < 0.5) { POSITION = vec4(2.0, 2.0, 2.0, 1.0); return; }
-    float side = CAMERA_POSITION.x > x ? -1.0 : 1.0;
-    vec2 r = wheel(k, x), m = middle(x), p = vec2(VERTEX.x * side, VERTEX.y), n = vec2(NORMAL.x * side, NORMAL.y);
-    p = vec2(p.x * r.x - p.y * r.y, p.x * r.y + p.y * r.x) * s;
-    n = vec2(n.x * r.x - n.y * r.y, n.x * r.y + n.y * r.x);
-    own = vec3(VERTEX.xy, k);
-    at = vec3(x, p.y + HUB, p.x);
-    VERTEX = vec3(x - VERTEX.z * side * SIZE, at.y + m.y, p.x + m.x);
-    turned = vec3(-NORMAL.z * side, n.y, n.x);
-    world = VERTEX;
-    gas_ = tint(k);
-    burn = vec2(burning(k, x), 0.0);
-    burn.y = min(burn.x, 0.9 + 0.22 * burn.x);
-    lamps = neon(world, turned);
-    POSITION = VIEWPROJECTION_MATRIX * vec4(VERTEX, 1.0);
+    float i = floor(here.x / 48.0) + float(INSTANCE_INDEX) - 2.0, s = mod(i, 2.0) < 0.5 ? 1.0 : -1.0, x = i * 48.0 + 36.0 - here.x, k = i * 2.0 + 1.0;
+    vec2 f = front(k, s), t = heading(x);
+    bool roof = f.y < 19.0;
+    vec2 size = roof ? vec2(17.0, 5.0) : vec2(10.0, 3.1);
+    float up = roof ? f.y - 0.2 : 11.8 + 3.0 * hash(mod(k, LAP / LOT) + side_(s) + 77.0), from = roof ? f.x + 0.4 : f.x - size.x + 0.2;
+    world = put(x, vec3(VERTEX.x * 0.7, up + VERTEX.y * size.y - 70.0 * (1.0 - risen(x)), s * (from + VERTEX.z * size.x)), t);
+    turned = vec3(NORMAL.x * t.x - NORMAL.z * s * t.y, NORMAL.y, NORMAL.x * t.y + NORMAL.z * s * t.x);
+    // To be read from left to right on both faces.
+    float across = (VERTEX.z - 0.5) * size.x * s * (NORMAL.x > 0.0 ? -1.0 : 1.0);
+    own = vec3(across, (VERTEX.y - 0.5) * size.y, abs(NORMAL.x));
+    which = vec4(hash(mod(k, LAP / LOT) + side_(s) + 1700.0), size * 0.5, roof ? 1.0 : 0.0);
+    POSITION = VIEWPROJECTION_MATRIX * vec4(world, 1.0);
 }

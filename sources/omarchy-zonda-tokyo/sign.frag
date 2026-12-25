@@ -100,8 +100,8 @@ vec3 gas(vec3 c)
     c /= most;
     return mix(pow(c, vec3(1.7)), c, 0.25) * mix(mix(0.78, 0.55, light), 1.0, smoothstep(0.04, 0.18, hue));
 }
-// The marks stand every 192 m, by turns with the torii.
-float stands(float k) { return step(mod(k, 12.0), 0.5); }
+// A torii stands every 192 m; nothing turns over this road.
+float stands(float k) { return step(abs(mod(k, 12.0) - 6.0), 0.5); }
 vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
 // the one before: a tunnel of them is a spiral. They swing around as the car passes.
@@ -174,6 +174,22 @@ vec3 street(vec3 p, vec3 r, float z, float rough)
     c += mix(paint(b.w + 0.31), hueD.rgb, 0.5) * step(y, front(floor(x / LOT), s).y) * (0.05 + 0.09 * fract(floor(y / 3.1) * 0.37 + b.w * 5.0));
     return c * exp(-t * 0.009) * power();
 }
+// The logo and the name of Omarchy as omarchy.org/brand has them, side by side, in cells
+// from their middle: 106 across and 19 up. How far inside their strokes a place is, how much of
+// the pixel they cover, and what is lit for the music, a letter for each note.
+float name_in(vec2 m) { return abs(m.x) < 45.0 && abs(m.y) < 14.0 ? (0.5 - textureLod(title, (m + vec2(45.5, 14.5)) / vec2(91.0, 29.0), 0.0).r) * 8.0 : -4.0; }
+float mark_in(vec2 m) { m /= 1.26667; return max(abs(m.x), abs(m.y)) < 12.0 ? (0.5 - textureLod(outline, (m + 12.5) / 25.0, 0.0).r) * 10.1 : -4.0; }
+float inside(vec2 m) { return m.x < -31.0 ? mark_in(m - vec2(-43.5, 0.0)) : name_in(m - vec2(12.5, 0.0)); }
+// Down a sign: the logo upright on top, and the name below it, turned.
+float inside_down(vec2 m) { return m.y > 31.0 ? mark_in(m - vec2(0.0, 43.5)) : name_in(vec2(-m.y - 12.5, m.x)); }
+float stroke(float d, float cells) { float w = max(cells * 0.7, 0.12); return smoothstep(-w, w, d); }
+float sung(float x) { return heard(floor(clamp((x - 12.5) / 81.0 + 0.5, 0.0, 0.999) * 7.0) / 7.0); }
+// Its five bands of light, from the palest on top to the darkest.
+vec3 banded(vec3 c, float y)
+{
+    float t = 0.5 - y / 19.0;
+    return t < 0.263 ? mix(c, vec3(1.0), 0.66) : t < 0.368 ? mix(c, vec3(1.0), 0.34) : t < 0.579 ? c : t < 0.737 ? c * 0.68 : c * 0.44;
+}
 void MAIN()
 {
     vec3 look = CAMERA_POSITION - world;
@@ -190,10 +206,16 @@ void MAIN()
         vec2 q = vec2(own.x * 1.12 - 0.06, own.y * 1.06 - 0.03), uv = vec2((mod(word, 8.0) + clamp(q.x, 0.02, 0.98)) / 8.0, 1.0 - (row + 1.0 - clamp(q.y, 0.005, 0.995)) / 2.0);
         float text = texture(words, uv).r;
         text = mix(text, 0.34, smoothstep(0.25, 0.70, a));
+        // Every third one is Omarchy's, its name written down the sign.
+        bool ours = fract(h * 53.7) < 0.34;
+        float cell = min(which.z / 113.0, which.w / 25.0);
+        vec2 at = (m - which.wz * 0.5) / cell;
+        if (ours) text = stroke(inside_down(at), a / cell);
         // Light on dark, or dark on light.
         vec3 lit_ = h > 0.55 ? mix(tube * 0.95, mix(tube * 0.03, vec3(0.01), 0.5), text) : mix(tube * 0.05 + c * 0.6, mix(other, vec3(1.0), 0.45) * 1.25, text);
+        if (ours) lit_ = mix(tube * 0.06 + c * 0.5, banded(tube, at.y > 31.0 ? at.y - 43.5 : at.x) * (1.0 + 0.5 * sung(-at.y)), text);
         c = lit_ * power_ + c * 0.1;
-        c += tube * smoothstep(0.05 + a, 0.03, abs(rim - 0.10)) * (h > 0.55 ? 0.0 : 1.3) * power_;
+        c += tube * smoothstep(0.05 + a, 0.03, abs(rim - 0.10)) * (h > 0.55 && !ours ? 0.0 : 1.3) * power_;
         c *= 0.86 + 0.14 * mix(sin(m.y * 90.0), 0.0, smoothstep(0.01, 0.04, a));
     } else c += tube * 0.55 * power_;
     c = mix(c, heaven(vec3(-look.x, 0.05, -look.z)), smoothstep(130.0, 265.0, away) * 0.92);

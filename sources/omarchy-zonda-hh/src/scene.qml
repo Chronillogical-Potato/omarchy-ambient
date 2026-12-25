@@ -624,6 +624,7 @@ import "tokyo.js" as Tokyo
         property TextureInput words: TextureInput { texture: writing }
         property TextureInput exits: TextureInput { texture: ways }
         property TextureInput outline: TextureInput { texture: sdf }
+        property TextureInput title: TextureInput { texture: name }
         property real rail: scene.rail
     }
     component Racer: Lit {
@@ -749,7 +750,8 @@ import "tokyo.js" as Tokyo
             }
         }
 
-/*v*//*T*/        // What the signs say, sixteen words from top to bottom, and the ways off the expressway:
+/*v*//*T*/        LogoSdf { id: name; mark: "wordmark" }
+        // What the signs say, sixteen words from top to bottom, and the ways off the expressway:
         // see letters.sh.
         Texture { id: writing; source: "words.png"; generateMipmaps: true; mipFilter: Texture.Linear; tilingModeHorizontal: Texture.ClampToEdge; tilingModeVertical: Texture.ClampToEdge }
         Texture { id: ways; source: "exits.png"; generateMipmaps: true; mipFilter: Texture.Linear; tilingModeHorizontal: Texture.ClampToEdge; tilingModeVertical: Texture.ClampToEdge }
@@ -790,7 +792,7 @@ import "tokyo.js" as Tokyo
             castsShadows: false
             materials: Lit { shadingMode: CustomMaterial.Unshaded; cullMode: Material.NoCulling; property real curve: scene.swing[2]; vertexShader: "road.vert"; fragmentShader: "wall.frag" }
         }
-        // The marks the road goes through, whole: what is under it shows through the wet.
+/*Q*/        // The marks the road goes through, whole: what is under it shows through the wet.
         Model {
             geometry: LogoGeometry { plain: true; depth: 0.5 }
             castsShadows: false
@@ -798,12 +800,13 @@ import "tokyo.js" as Tokyo
             materials: Lit { shadingMode: CustomMaterial.Unshaded; property TextureInput outline: TextureInput { texture: LogoSdf {} } vertexShader: "gate.vert"; fragmentShader: "gate.frag" }
         }
 
-/*V*/        Model { geometry: Shape { shape: ambient.kept("blades", () => Norse.roll(20, 40)) } castsShadows: false; instancing: Copies { instanceCount: 14 } materials: Norse_ { vertexShader: "pylon.vert"; fragmentShader: "pylon.frag" } }
+/*q*//*V*/        Model { geometry: Shape { shape: ambient.kept("blades", () => Norse.roll(20, 40)) } castsShadows: false; instancing: Copies { instanceCount: 14 } materials: Norse_ { vertexShader: "pylon.vert"; fragmentShader: "pylon.frag" } }
         Model { geometry: Shape { shape: ambient.kept("slabs", () => Norse.slab()) } castsShadows: false; instancing: Copies { instanceCount: 12 } materials: Norse_ { vertexShader: "slab.vert"; fragmentShader: "slab.frag" } }
         Model { geometry: Shape { shape: ambient.kept("stays", () => Norse.stays()) } castsShadows: false; instancing: Copies { instanceCount: 14 } materials: Glow { vertexShader: "cable.vert"; fragmentShader: "cable.frag" } }
 
 /*v*//*T*/        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 72 } materials: Town { vertexShader: "city.vert"; fragmentShader: "city.frag" } }
         Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 92 } materials: Town { vertexShader: "sign.vert"; fragmentShader: "sign.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 9 } materials: Town { vertexShader: "bill.vert"; fragmentShader: "bill.frag" } }
         Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 22 } materials: Town { vertexShader: "post.vert"; fragmentShader: "beam.frag" } }
         Model { geometry: Shape { shape: ambient.kept("beam", () => Track.wide(Track.strips([[-13.6, 4.5], [-13.6, 5.2], [-11.6, 5.2], [-11.6, 4.5], [-13.6, 4.5]], Track.steps()))) } castsShadows: false; materials: Town { vertexShader: "road.vert"; fragmentShader: "beam.frag" } }
         Model { visible: Math.abs(scene.rail) < 330; geometry: Shape { shape: ambient.kept("train", () => Tokyo.train()) } castsShadows: false; materials: Town { vertexShader: "train.vert"; fragmentShader: "train.frag" } }

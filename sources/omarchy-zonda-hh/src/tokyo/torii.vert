@@ -6,7 +6,7 @@ VARYING vec3 lamps;
 
 @common
 @place
-// A gate every 192 m, halfway between two marks.
+// A gate every 192 m.
 void MAIN()
 {
     float k = floor(here.x / 192.0) + float(INSTANCE_INDEX) - 1.0, x = (k + 0.5) * 192.0 - here.x;

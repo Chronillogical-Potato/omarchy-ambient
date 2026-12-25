@@ -5,6 +5,7 @@ VARYING vec3 which;
 
 @common
 vec3 paint_(float h) { return gas(pick(floor(fract(h * 13.7) * 4.0))); }
+@word
 void MAIN()
 {
     vec3 look = CAMERA_POSITION - world, n = normalize(turned);
@@ -34,8 +35,10 @@ void MAIN()
         float shop = which.z < 0.5 ? smoothstep(3.4, 3.2, own.y) * smoothstep(-0.2, 0.0, own.y) : 0.0;
         if (shop > 0.0) { float u = own.x / 4.0 + id, v = own.y / 3.3; vec3 hue = paint_(floor(u) * 0.37 + h);
             // What each sells, in four letters over its window.
-            float n = floor(fract(floor(u) * 0.618 + h) * 3.0), word = n < 0.5 ? 6.0 : n < 1.5 ? 9.0 : 15.0, l = clamp(fract(u) * 5.2 - 0.6, 0.0, 3.999), t = clamp((v - 0.735) / 0.25, 0.0, 1.0);
+            float n = floor(fract(floor(u) * 0.618 + h) * 4.0), word = n < 0.5 ? 6.0 : n < 1.5 ? 9.0 : 15.0, l = clamp(fract(u) * 5.2 - 0.6, 0.0, 3.999), t = clamp((v - 0.735) / 0.25, 0.0, 1.0);
             float text = turn_ > 0.5 || which.z > 0.5 ? 0.0 : textureLod(words, vec2((mod(word, 8.0) + fract(world.z < 0.0 ? l : 3.999 - l)) / 8.0, 1.0 - (floor(word / 8.0) + (floor(world.z < 0.0 ? l : 3.999 - l) + 1.0 - t) * 0.25) * 0.5), log2(max(b * 115.0, 1.0))).r * step(0.735, v) * step(0.6, fract(u) * 5.2) * step(fract(u) * 5.2, 4.6);
+            // One in four is Omarchy's.
+            if (n > 2.5 && turn_ < 0.5 && which.z < 0.5) { vec2 m = vec2((fract(u) - 0.5) * 4.0 * sign(world.z) * -1.0, own.y - 2.86) / 0.0355; text = stroke(inside(m), (a + b) / 0.0355); }
             hue = mix(hue, mix(sky.rgb * 0.05, vec3(1.0), step(0.5, fract(h * 5.0 + floor(u) * 0.5))), text * 0.9);
             c = mix(c, hue * (step(0.72, v) * (0.75 + 0.3 * heard(fract(floor(u) * 0.29))) + 0.26 * step(v, 0.66) * smoothstep(0.02, 0.05, abs(fract(u * 2.0) - 0.5))) * mix(1.0, 0.7, light), shop * (1.0 - turn_ * 0.5) * 0.9); }
         // A wall of light on some fronts, that shows the music; others have a tube up each corner.
@@ -44,13 +47,21 @@ void MAIN()
             float in_ = step(max(q.x, q.y), 0.0) * (1.0 - turn_);
             if (in_ > 0.0) {
                 vec2 u = vec2(own.x / 10.4 + 0.5, (own.y - 6.4) / 9.2);
-                float bar = floor(u.x * 16.0), level = heard(bar / 15.0), lit_ = step(u.y, 0.12 + 0.85 * level) * step(0.15, fract(u.x * 16.0)) * mix(step(0.25, fract(u.y * 22.0)), 0.7, smoothstep(0.02, 0.06, a));
-                vec2 m = (vec2(own.x * sign(world.z), own.y - 11.0)) / 0.52;
-                float mark = smoothstep(-0.15, 0.15, (0.5 - texture(outline, (m + 12.5) / 25.0).r) * 8.0) * step(max(abs(m.x), abs(m.y)), 12.0);
-                vec3 screen = h2 > 0.5 ? mix(tube, gas(hueB.rgb), u.y) * (0.10 + 0.9 * lit_) : mix(tube * (0.16 + 0.10 * sin(own.y * 6.0 + time * 3.0)), mix(tube, vec3(1.0), 0.35), mark * (0.75 + 0.5 * kick));
+                float bar = floor(u.x * 16.0), level = heard(bar / 15.0), lit_ = step(u.y, 0.06 + 0.44 * level) * step(0.15, fract(u.x * 16.0)) * mix(step(0.25, fract(u.y * 22.0)), 0.7, smoothstep(0.02, 0.06, a));
+                // The name of Omarchy on all of them, over the notes or on a slow tide of color.
+                vec2 m = vec2(own.x * -sign(world.z), own.y - (h2 > 0.5 ? 13.4 : 11.0)) / 0.092;
+                float d = inside(m), name_ = stroke(d, (a + b) / 0.092);
+                vec3 screen = h2 > 0.5 ? mix(tube, gas(hueB.rgb), u.y) * (0.10 + 0.9 * lit_ * step(u.y, 0.50)) : tube * (0.07 + 0.04 * sin(own.y * 6.0 + time * 3.0)) + tube * exp(-max(-d, 0.0) * 0.7) * 0.25;
+                screen = mix(screen, banded(tube, m.y) * (1.10 + 0.45 * sung(m.x) + 0.3 * kick), name_);
                 c = mix(c, screen * mix(0.95, 0.75, light), 0.94);
             }
             c += tube * smoothstep(0.10 + a + b, 0.05, abs(max(q.x, q.y) - 0.15)) * (1.0 - turn_) * 0.9;
+        }
+        // Across the side of some towers, for who comes down the road.
+        if (which.z > 0.5 && turn_ > 0.5 && h2 > 0.35 && roof > 1.0 && roof < 9.0 && own.z > 30.0) {
+            vec2 m = vec2((own.x - 13.0) * sign(world.z) * -sign(turned.x), 5.0 - roof) / 0.225;
+            float d = inside(m), wide_ = (a + b) / 0.225;
+            c = mix(c, banded(tube, m.y) * (0.90 + 0.5 * sung(m.x) + 0.3 * kick), stroke(d, wide_) * 0.95) + tube * exp(-max(-d, 0.0) * 0.8) * 0.16 * step(-3.9, d);
         }
         // The light of the street comes up the walls, and there is a line under the roof.
         c += mix(gas(hueB.rgb), gas(hueA.rgb), h) * exp(-max(own.y + 4.0, 0.0) / 11.0) * mix(0.26, 0.05, light) * (0.7 + 0.6 * bass);
