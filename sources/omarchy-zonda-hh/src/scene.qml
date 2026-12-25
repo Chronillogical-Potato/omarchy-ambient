@@ -931,7 +931,9 @@ import "tokyo.js" as Tokyo
         nitro: scene.surge
         shown: scene.game
         hint: reminder.running ? 0.9 : 0
-        Behavior on hint { NumberAnimation { duration: 500 } }
+/*T*/        // Over the tank of the board.
+        low: 186
+/*t*/        Behavior on hint { NumberAnimation { duration: 500 } }
     }
 /*T*/    Board {
         id: board

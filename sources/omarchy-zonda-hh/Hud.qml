@@ -14,6 +14,8 @@ Item {
     // 0..1, how much of it is there.
     property real shown: 0
     property real hint: 0
+    // How far above the bottom the keys are told, clear of a dock and of what else is there.
+    property real low: 84
     readonly property real most: 420
     readonly property real unit: Math.max(0.45, Math.min(height / 1080, width / 1400))
     readonly property color tone: Qt.tint(colors.accent, Qt.rgba(colors.red.r, colors.red.g, colors.red.b, Math.max(0, Math.min(1, (speed - 270) / 110))))
@@ -371,7 +373,7 @@ Item {
     }
 
     Label {
-        anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: 84 * hud.unit }
+        anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: hud.low * hud.unit }
         text: "WASD or arrows: drive   ·   Space: nitro   ·   Right button: look around   ·   Esc: leave"
         font { pixelSize: 19 * hud.unit; bold: false }
         opacity: hud.hint

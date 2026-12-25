@@ -850,6 +850,8 @@ Item {
         nitro: scene.surge
         shown: scene.game
         hint: reminder.running ? 0.9 : 0
+        // Over the tank of the board.
+        low: 186
         Behavior on hint { NumberAnimation { duration: 500 } }
     }
     Board {
