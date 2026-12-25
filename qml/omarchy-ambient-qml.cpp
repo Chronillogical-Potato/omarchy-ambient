@@ -1284,6 +1284,16 @@ private:
     double m_ms = 0;
 };
 
+// Never ends and changes nothing. While nothing moves Qt goes back to the time of the wall,
+// and what began after a rest was over in its first frame.
+class Endless : public QAbstractAnimation {
+public:
+    int duration() const override { return -1; }
+
+protected:
+    void updateCurrentTime(int) override {}
+};
+
 // Draws the scene into a texture in its own time: the frames come out evenly
 // spaced however long each one takes to draw.
 int captureOnGpu(QGuiApplication &app, AmbientContext &ambient, OffscreenGl &gl, QQuickWindow *window,
@@ -1299,6 +1309,8 @@ int captureOnGpu(QGuiApplication &app, AmbientContext &ambient, OffscreenGl &gl,
 
     CaptureClock clock;
     clock.install();
+    Endless going;
+    going.start();
 
     auto draw = [&]() {
         app.processEvents();
