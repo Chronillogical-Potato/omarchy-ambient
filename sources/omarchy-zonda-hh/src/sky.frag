@@ -9,7 +9,7 @@ vec3 swell(vec2 p)
     float a = h.x, b = h.y, c = h.z, d = h.w;
     return vec3(a + (b - a) * u.x + (c - a) * u.y + (a - b - c + d) * u.x * u.y, du * (vec2(b - a, c - a) + (a - b - c + d) * u.yx));
 }
-/*s*/// The city along the shore: three rows of towers all the way around, as tall as
+/*s*//*R*/// The city along the shore: three rows of towers all the way around, as tall as
 // the music makes them. a is a turn around the horizon, e the height over it.
 vec4 city(float a, float e, float soft)
 {
@@ -40,7 +40,55 @@ vec4 city(float a, float e, float soft)
     }
     return vec4(col, cover);
 }
-/*S*/vec3 water(vec3 d, vec3 eye, float fine_)
+/*r*//*V*/// How far p is above the outline of a gable with its foot at (0, y).
+float gable(vec2 p, float y, float wide, float tall) { return max((p.y - y) / tall + abs(p.x) / wide - 1.0, (y - p.y) / tall); }
+// Halls and stave churches along the shore, in two rows, with fire in their windows. The
+// music lights beacons on some. a is a turn around the horizon, e the height over it.
+vec4 city(float a, float e, float soft)
+{
+    vec3 col = vec3(0.0);
+    float cover = 0.0, part = fract(a / 6.2831853), district = smoothstep(0.35, 0.75, 0.5 + 0.5 * sin(part * 6.2831853 * 5.0 + 0.6));
+    vec3 haze = heaven(vec3(cos(a), 0.03, sin(a)));
+    for (int i = 0; i < 2; ++i) {
+        float many = i == 0 ? 168.0 : 112.0, u = part * many, id = floor(u), x = fract(u) - 0.5, h1 = hash2(vec2(id, 11.0 + float(i))), h2 = fract(h1 * 57.3), h3 = fract(h1 * 211.7);
+        if (h3 > 0.35 + 0.65 * district) continue;
+        // In units of the house: as wide as one place, y to the same scale.
+        float unit_ = 6.2831853 / many;
+        vec2 p = vec2(x, e / unit_);
+        float px = soft / unit_ + 0.004, tall = 0.45 + 0.30 * h1, d;
+        if (h2 > 0.62) {
+            // A stave church: roof over roof, each smaller.
+            d = min(gable(p, 0.10, 0.40, 0.42), max(abs(p.x) - 0.30, p.y - 0.16));
+            d = min(d, min(gable(p, 0.40, 0.27, 0.40), max(abs(p.x) - 0.17, p.y - 0.46)));
+            d = min(d, min(gable(p, 0.72, 0.16, 0.62), max(abs(p.x) - 0.09, p.y - 0.76)));
+            tall = 1.34;
+        } else {
+            // A long hall with a bent ridge.
+            float ridge = tall * (0.80 + 0.55 * x * x);
+            d = max(p.y - ridge + 1.6 * max(abs(p.x) - 0.34, 0.0) , abs(p.x) - 0.47);
+        }
+        // Crossed boards where the gable ends.
+        vec2 q = vec2(abs(p.x), p.y - tall * (h2 > 0.62 ? 1.0 : 0.80));
+        d = min(d, max(abs(q.x - q.y * 0.55) - 0.010, max(-q.y - 0.05, q.y - 0.11)));
+        float in_ = smoothstep(px, -px, d);
+        vec3 fire = mix(mix(hueD.rgb, hueF.rgb, 0.35), vec3(1.0, 0.62, 0.25), 0.5);
+        // A beacon beside it, as high as its note.
+        float loud = heard(mod(id, 16.0) / 15.0), beam = h3 < 0.22 ? exp(-abs(x - 0.42) * 26.0 / (1.0 + p.y)) * exp(-p.y / (0.15 + 1.6 * loud)) : 0.0;
+        col += fire * beam * mix(0.9, 0.35, light) * (1.0 - cover);
+        if (in_ > 0.0) {
+            vec3 c = mix(sky.rgb * 0.24 + hueA.rgb * 0.010, mix(sky.rgb, hueA.rgb, 0.25) * 0.50, light);
+            // Snow on the roofs, seen as a pale rim, and lit windows below.
+            c += mix(sky.rgb, ink.rgb, 0.6) * smoothstep(-0.055, -0.01, d) * mix(0.20, 0.45, light);
+            vec2 g = vec2(p.x * 9.0, p.y * 9.0), w = abs(fract(g) - 0.5);
+            c += fire * step(p.y, 0.24) * step(abs(p.x), 0.30) * step(hash2(floor(g) + vec2(id * 13.0, float(i))), 0.45) * step(max(w.x * 1.4, w.y), 0.34) * smoothstep(0.30, 0.10, px * 2.0) * mix(1.3, 0.4, light) * (0.8 + 0.5 * bass);
+            c = mix(c, haze, (i == 0 ? 0.42 : 0.12) * mix(1.0, 1.3, light));
+            col = mix(col, c, in_); cover = max(cover, in_);
+        }
+        cover = max(cover, min(beam * 0.8, 1.0) * light);
+    }
+    return vec4(col, cover);
+}
+/*v*//*S*/vec3 water(vec3 d, vec3 eye, float fine_)
 {
     // Where the look meets the sea, far below the road.
     float far = (eye.y + 26.0 + rise.x) / max(-d.y, 1e-4);
@@ -89,7 +137,7 @@ vec4 city(float a, float e, float soft)
     c += town.rgb * town.a * mix(1.15, 0.25, light) * exp(d.y * 9.0);
     return mix(c, mix(heaven(vec3(d.x, 0.02, d.z)), sea * mix(0.25, 0.7, light), 0.38), smoothstep(500.0, 9000.0, far));
 }
-/*s*/// Dry hills behind it, with the light of a tube along each ridge.
+/*s*//*R*/// Dry hills behind it, with the light of a tube along each ridge.
 vec4 land(float a, float e, float soft)
 {
     vec3 col = vec3(0.0);
@@ -124,7 +172,54 @@ vec3 curtains(vec3 d)
     }
     return sum * (0.16 + 0.42 * treble + 0.14 * nitro);
 }
-void MAIN()
+/*r*//*V*/// The walls of the fjord: steep, with snow down to where it is too steep to hold it.
+float crest(float part, float k)
+{
+    float w = part * 6.2831853, r = 1.0 - abs(2.0 * lapnoise(vec2(part * 23.0 + 7.0 * k, k), 23.0) - 1.0), s = 1.0 - abs(2.0 * lapnoise(vec2(part * 61.0 + 11.0 * k, k + 4.0), 61.0) - 1.0), t = lapnoise(vec2(part * 240.0, k + 9.0), 240.0) * 0.7 + lapnoise(vec2(part * 700.0, k + 2.0), 700.0) * 0.3;
+    return (0.30 - 0.11 * k) * (0.30 + 0.42 * r * r + 0.17 * s * s + 0.09 * t) * (0.72 + 0.28 * sin(w * 3.0 + 2.1 * k)) ;
+}
+vec4 land(float a, float e, float soft)
+{
+    vec3 col = vec3(0.0);
+    float cover = 0.0, part = fract(a / 6.2831853);
+    for (int i = 0; i < 2; ++i) {
+        float k = float(i), top = crest(part, k), on = smoothstep(soft, -soft, e - top);
+        if (on <= 0.0) continue;
+        float below = top - e, tilt = (crest(part + 0.0012, k) - top) / 0.0012 * 0.16;
+        // Gullies that run down from the ridge, wandering a little.
+        float drift = lapnoise(vec2(part * 90.0, below * 9.0 + k * 3.0), 90.0) * 3.0;
+        float gully = lapnoise(vec2(part * 520.0 + drift, below * 17.0 + k * 5.0), 520.0), fine = lapnoise(vec2(part * 2200.0 + drift * 2.0, below * 130.0), 2200.0);
+        float snow = smoothstep(0.03, -0.09, below - 0.13 * gully) * smoothstep(0.22, 0.52, gully * 0.65 + fine * 0.45);
+        vec3 lights = bow(shimmer(here.x, 0.0) + part * 2.0 + 0.3) ;
+        vec3 rock = mix(sky.rgb * (0.26 - 0.06 * k) + hueA.rgb * 0.008, mix(sky.rgb, mix(hueA.rgb, vec3(0.30, 0.34, 0.42), 0.6), 0.55) * (0.84 - 0.12 * k), light) * (0.75 + 0.5 * fine);
+        // The moon is on one side of each ridge.
+        float lit_ = smoothstep(0.6, -0.6, tilt + 0.9 * (gully - 0.5));
+        rock *= 0.65 + 0.6 * lit_;
+        vec3 white = mix(mix(sky.rgb, ink.rgb, 0.50) * (0.16 + 0.44 * lit_) + lights * 0.07 * (1.0 + 2.0 * mid), vec3(0.93, 0.95, 0.98), light);
+        vec3 c = mix(rock, white, snow);
+        c += lights * exp(-abs(below) / (soft * 1.5 + 0.0012)) * mix(0.22, 0.05, light) * (0.5 + 0.9 * mid);
+        c = mix(c, heaven(vec3(cos(a), 0.04, sin(a))), mix(0.40, 0.55, light) * (1.0 - 0.75 * k) * exp(-e * 5.0) + 0.25 * exp(-e * 40.0));
+        col = mix(col, c, on); cover = max(cover, on);
+    }
+    return vec4(col, cover);
+}
+// The northern lights over all of it: folded bands with rays that reach high up.
+vec3 curtains(vec3 d)
+{
+    float a = atan(d.z, d.x), fold = a / 6.2831853, e = d.y;
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 3; ++i) {
+        float k = float(i), foot = 0.16 + 0.13 * k + 0.075 * sin(a * (2.0 + k) + time * 0.06 + 2.0 * k) + 0.030 * sin(a * (7.0 + 2.0 * k) - time * 0.17) + 0.010 * sin(a * (19.0 + k) + time * 0.4);
+        float up = e - foot;
+        if (up <= -0.015) continue;
+        float rays = lapnoise(vec2(fold * (220.0 + 60.0 * k) + sin(a * 9.0 + time * 0.1) * 3.0, time * 0.25 + 3.5 * k), 220.0 + 60.0 * k), tall = 0.09 + 0.38 * lapnoise(vec2(fold * 37.0 + time * 0.05, time * 0.08 + 5.0 * k), 37.0);
+        float veil = smoothstep(-0.015, 0.012, up) * exp(-max(up, 0.0) / (tall * (0.45 + 0.8 * rays)));
+        float t = shimmer(here.x, 0.0) + 0.17 * k + fold * 2.0;
+        sum += mix(bow(t + 0.35), bow(t + 0.62), clamp(up / 0.35, 0.0, 1.0)) * veil * (0.35 + 0.85 * rays) * (0.62 + 0.38 * sin(a * 3.0 + k * 2.0 + time * 0.05)) * (0.7 + 0.8 * heard(0.2 + 0.3 * k));
+    }
+    return sum * (0.95 + 0.40 * treble + 0.14 * nitro);
+}
+/*v*/void MAIN()
 {
     // The road turns and climbs, so the world turns around it.
     vec3 d = normalize(way), col;
@@ -135,16 +230,18 @@ void MAIN()
 /*m*/    float a = atan(d.z, d.x), fine_ = fwidth(d.y);
     if (d.y > -soft) {
         // What stands in front first: there is no sky to work out behind a tower.
-        vec4 t = d.y < 0.16 ? city(a, d.y, soft) : vec4(0.0), l = d.y < 0.19 && t.a < 0.999 ? land(a, d.y, soft) : vec4(0.0);
+        vec4 t = d.y < /*R*/0.16/*r*//*V*/0.11/*v*/ ? city(a, d.y, soft) : vec4(0.0), l = d.y < /*R*/0.19/*r*//*V*/0.31/*v*/ && t.a < 0.999 ? land(a, d.y, soft) : vec4(0.0);
         l.a = min(l.a, 1.0);
         col = vec3(0.0);
         if (t.a + l.a * (1.0 - t.a) < 0.999) {
-        vec2 cover = clouds(d);
+        vec2 cover = clouds(d)/*V*/ * vec2(mix(0.40, 1.0, light), 1.0)/*v*/;
         col = clouded(d, cover);
         vec2 g = vec2(a * 60.0, d.y * 70.0), i = floor(g);
         float h = hash2(i), star = step(0.955, h) * smoothstep(0.10, 0.0, length(fract(g) - 0.5 - 0.6 * (vec2(fract(h * 91.0), fract(h * 57.0)) - 0.5)));
         if (star > 0.0 && light < 0.99) col += ink.rgb * star * (0.6 + 0.4 * sin(time * (1.0 + h) + h * 90.0)) * smoothstep(0.12, 0.4, d.y) * (1.0 - light) * (1.0 - 0.8 * cover.x);
-        vec3 veils = curtains(d);
+/*V*/        // A clear winter night, so that the lights have it to themselves.
+        col *= mix(0.55, 1.0, light);
+/*v*/        vec3 veils = curtains(d);
         col = mix(col + veils, col * (0.775 + 0.5 * veils), light);
         }
         col = mix(mix(col, l.rgb, l.a), t.rgb, t.a);

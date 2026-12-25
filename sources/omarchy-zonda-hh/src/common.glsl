@@ -2,7 +2,7 @@
 uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
 float hash(float n) { return float(scramble(uint(int(floor(n * 256.0 + 0.5))) + 0x9e3779b9u) >> 8) / 16777216.0; }
 float hash2(vec2 p) { ivec2 i = ivec2(floor(p * 64.0 + 0.5)); return float(scramble(uint(i.x) + scramble(uint(i.y) + 0x3c6ef372u)) >> 8) / 16777216.0; }
-// The corners of a cell of noise, from (0,0) by (1,0) and (0,1) to (1,1).
+/*R*/// The corners of a cell of noise, from (0,0) by (1,0) and (0,1) to (1,1).
 vec4 corners(vec2 i)
 {
     uvec2 c = uvec2(ivec2(i)) * uvec2(0x8da6b343u, 0xd8163841u);
@@ -10,7 +10,10 @@ vec4 corners(vec2 i)
     h ^= h >> 15; h *= 0x7feb352du; h ^= h >> 14;
     return vec4(h >> 8) / 16777216.0;
 }
-float noise(vec2 p)
+/*r*//*V*/// The corners of a cell of noise, from (0,0) by (1,0) and (0,1) to (1,1): thrown once
+// for 64 by 64 cells and read from there, which costs far less than working them out.
+vec4 corners(vec2 i) { return texture(dice, (mod(i, 64.0) + 0.5) / 64.0); }
+/*v*/float noise(vec2 p)
 {
     vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
@@ -21,7 +24,8 @@ float noise(vec2 p)
 // The same along the lap, which ends where it began: `cells` of it make one.
 float lapnoise(vec2 p, float cells)
 {
-    vec2 i = floor(p), f = fract(p);
+/*V*/    if (mod(cells, 64.0) == 0.0) return noise(p);
+/*v*/    vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
     vec4 a = corners(vec2(mod(i.x, cells), i.y)), b = corners(vec2(mod(i.x + 1.0, cells), i.y));
     return mix(mix(a.x, b.x, f.x), mix(a.z, b.z, f.x), f.y);
@@ -99,10 +103,23 @@ vec3 gas(vec3 c)
     c /= most;
     return mix(pow(c, vec3(1.7)), c, 0.25) * mix(mix(0.78, 0.55, light), 1.0, smoothstep(0.04, 0.18, hue));
 }
-// Gates stand every 48 m, or every 16 m where they make a tunnel.
+/*V*/// The six colors of the theme in a circle, as the bow has them: t goes around it once.
+// The scene works them out, as they are the same for every pixel.
+vec3 bow(float t)
+{
+    float x = fract(t) * 6.0, f = fract(x);
+    int i = min(int(x), 5);
+    f = f * f * (3.0 - 2.0 * f);
+    return i < 3 ? mix(bowA[i].rgb, bowA[i + 1].rgb, f) : mix(bowB[i - 3].rgb, bowB[i - 2].rgb, f);
+}
+// The color of the bridge at a place: it drifts along it and is another one from each side.
+float shimmer(float along, float side) { return along * 0.00390625 + 0.045 * side + 0.10 * sin(along * 6.2831853 / 96.0 + time * 0.7) + time * 0.03; }
+/*v*//*R*/// Gates stand every 48 m, or every 16 m where they make a tunnel.
 bool tunnel(float k) { return hash(floor(mod(k, LAP / GATE) / 12.0) + 3.0) < 0.42; }
 float stands(float k) { return tunnel(k) ? 1.0 : step(mod(k, 3.0), 0.5); }
-vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
+/*r*//*V*/// The marks stand every 96 m: between them it belongs to the ships.
+float stands(float k) { return step(mod(k, 6.0), 0.5); }
+/*v*/vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
 // the one before: a tunnel of them is a spiral. They swing around as the car passes.
 // At any turn their strokes stay outside the walls: the road is never crossed.
@@ -136,8 +153,10 @@ vec3 neon(vec3 p, vec3 n)
         float d2 = dot(way, way);
         sum += tint(k) * burning(k, x) * (0.25 + 0.75 * max(dot(n, way / sqrt(d2)), 0.0)) / (1.0 + d2 * 0.030);
     }
-    vec3 side = tint((here.x + p.x) / GATE) * (0.10 + 0.22 * abs(n.z)) * (0.8 + 0.8 * bass + 1.2 * wave(p.x));
-    return (sum * 0.62 + side) * power();
+/*R*/    vec3 side = tint((here.x + p.x) / GATE) * (0.10 + 0.22 * abs(n.z)) * (0.8 + 0.8 * bass + 1.2 * wave(p.x));
+/*r*//*V*/    // Most of it comes from the bridge itself.
+    vec3 side = bow(shimmer(here.x + p.x, p.z)) * (0.12 + 0.20 * abs(n.z) + 0.40 * max(-n.y, 0.0)) * (0.8 + 0.8 * bass + 1.2 * wave(p.x));
+/*v*/    return (sum * 0.62 + side) * power();
 }
 // `lamps` is what neon() gives there: it changes so slowly that the corners know it.
 vec3 lit(vec3 albedo, vec3 n, vec3 lamps) { return albedo * (sunshine() * max(dot(n, sun), 0.0) + shade(n) + lamps); }

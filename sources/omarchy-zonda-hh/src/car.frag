@@ -58,17 +58,22 @@ vec3 around(vec3 p, vec3 d, float rough)
         float wall = max(0.5, 7.5 + (d.z < 0.0 ? p.z - mid_ : mid_ - p.z)) / max(abs(d.z), 1e-3);
         float x = p.x + d.x * min(wall, 60.0), high = p.y + d.y * wall;
         c += portals(p, d, rough) * 0.90 * power();
-        // The strips on the walls.
+/*R*/        // The strips on the walls.
         float thin_ = 0.070 + wall * (0.010 + rough * 0.2), strip = max(thin_, wall * foot), upper = (high - 0.80) / strip, lower = (high - 0.42) / strip;
         c += tint((here.x + x) / GATE) * (thin_ / strip) * (exp(-upper * upper) * 1.3 + exp(-lower * lower) * (0.3 + 1.2 * bass)) * power() * exp(-wall * 0.02);
-        if (d.y >= soft) return c;
+/*r*//*V*/        // The rim of the rail, and the curtain of light that stands on it.
+        float thin_ = 0.070 + wall * (0.010 + rough * 0.2), strip = max(thin_, wall * foot), upper = (high - 0.94) / strip;
+        vec3 veil = bow(shimmer(here.x + x, 0.0) + 0.10 + 0.05 * high);
+        c += veil * ((thin_ / strip) * exp(-upper * upper) * 1.2 + smoothstep(0.8, 1.2, high) * exp(-max(high - 0.9, 0.0) * 0.30) * (0.16 + 0.25 * mid) * (0.6 + 0.4 * sin((here.x + x) * 1.9))) * power() * exp(-wall * 0.02);
+/*v*/        if (d.y >= soft) return c;
     }
     // Wet asphalt, with the tubes along its edges and the car's own light.
     float down = min(abs(p.y) / max(-d.y, 1e-3), 200.0), side = p.z + d.z * down - mid_, ahead = p.x + d.x * down;
     vec3 ground = mix(mix(sky.rgb, ink.rgb, 0.08) * 0.30, mix(sky.rgb, vec3(0.10), 0.80) * 0.60, light);
     float edge = 0.10 + down * 0.05, broad = max(edge, down * foot), off = (abs(side) - 5.86) / broad;
-    ground += tint((here.x + ahead) / GATE) * (edge / broad) * exp(-off * off) * 1.5 * power() * exp(-down * 0.05);
-    ground += gas(hueA.rgb) * exp(-down * down * 1.6) * (0.10 + 0.35 * bass + 0.25 * nitro) * mix(1.0, 0.3, light);
+/*R*/    ground += tint((here.x + ahead) / GATE) * (edge / broad) * exp(-off * off) * 1.5 * power() * exp(-down * 0.05);
+/*r*//*V*/    ground += bow(shimmer(here.x + ahead, side)) * (0.20 + 0.18 * sin((here.x + ahead) * 6.2831853 / 24.0 + side) + (edge / broad) * exp(-off * off) * 0.9) * step(abs(side), 7.0) * power() * exp(-down * 0.05);
+/*v*/    ground += gas(hueA.rgb) * exp(-down * down * 1.6) * (0.10 + 0.35 * bass + 0.25 * nitro) * mix(1.0, 0.3, light);
     return mix(ground, c, smoothstep(-soft, soft, d.y));
 }
 // How much of the car a pixel covers: every edge is as soft as that.
