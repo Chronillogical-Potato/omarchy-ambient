@@ -2,9 +2,11 @@ VARYING vec3 world;
 VARYING vec3 turned;
 VARYING vec3 own;
 VARYING vec4 which;
+VARYING float along;
 
 @common
 @street
+@haze
 @word
 void MAIN()
 {
@@ -30,5 +32,5 @@ void MAIN()
         c *= mix(1.0, 0.86, light);
     } else c += tube * 0.40 * live;
     c = mix(c, heaven(vec3(-look.x, 0.05, -look.z)), smoothstep(135.0, 268.0, away) * 0.92);
-    FRAGCOLOR = vec4(c, 1.0);
+    FRAGCOLOR = vec4(c, 1.0) * mist(along);
 }

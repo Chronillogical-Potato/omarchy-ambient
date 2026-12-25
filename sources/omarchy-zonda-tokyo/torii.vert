@@ -3,6 +3,7 @@ VARYING vec3 turned;
 VARYING vec3 own;
 VARYING vec3 which;
 VARYING vec3 lamps;
+VARYING float along;
 
 // Whole numbers all the way: with sines two neighbours may not agree on a corner.
 uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
@@ -146,18 +147,24 @@ vec3 lit(vec3 albedo, vec3 n, vec3 lamps) { return albedo * (sunshine() * max(do
 // road, turned with it. p is along it, up, and away from the road's middle.
 vec2 heading(float x) { return normalize(vec2(1.0, middle(x + 1.0).x - middle(x - 1.0).x) * vec2(2.0, 1.0)); }
 vec3 put(float x, vec3 p, vec2 t) { vec2 m = middle(x); return vec3(x + p.x * t.x - p.z * t.y, p.y + m.y, m.x + p.x * t.y + p.z * t.x); }
-// Far ahead the town comes up out of the haze.
-float risen(float x) { return smoothstep(285.0, 200.0, x); }
+// The town neither rises nor ends: it is lost in the haze, ahead of the car and behind it.
+// Pieces closer than HAZY are solid. A second model, that lets the sky through, draws the ones
+// beyond it, so that only those few are blended.
+const float HAZY = 290.0;
+bool mine(float x) { return (abs(x) < HAZY) == (beyond < 0.5); }
+float mist(float x) { return smoothstep(384.0, 312.0, abs(x)); }
+// 0, 1, -1, 2, -2...: from the car outwards, so that what is near covers what is not.
+float outwards(int i) { return float((i & 1) == 1 ? (i + 1) / 2 : -(i / 2)); }
 // A gate every 192 m.
 void MAIN()
 {
-    float k = floor(here.x / 192.0) + float(INSTANCE_INDEX) - 1.0, x = (k + 0.5) * 192.0 - here.x;
+    float k = floor(here.x / 192.0) + outwards(INSTANCE_INDEX), x = (k + 0.5) * 192.0 - here.x;
     vec2 t = heading(x);
     world = put(x, VERTEX, t);
-    world.y -= 60.0 * (1.0 - risen(x));
     turned = vec3(NORMAL.x * t.x - NORMAL.z * t.y, NORMAL.y, NORMAL.x * t.y + NORMAL.z * t.x);
     own = VERTEX;
     which = vec3(UV1.x, UV0);
     lamps = neon(world, turned);
-    POSITION = VIEWPROJECTION_MATRIX * vec4(world, 1.0);
+    along = x;
+    POSITION = !mine(x) ? vec4(2.0, 2.0, 2.0, 1.0) : VIEWPROJECTION_MATRIX * vec4(world, 1.0);
 }

@@ -3,8 +3,10 @@ VARYING vec3 turned;
 VARYING vec3 own;
 VARYING vec3 which;
 VARYING vec3 lamps;
+VARYING float along;
 
 @common
+@haze
 void MAIN()
 {
     vec3 look = CAMERA_POSITION - world, n = normalize(cross(dFdx(world), dFdy(world)));
@@ -26,5 +28,5 @@ void MAIN()
     float roof = 10.6 + 1.15 * pow(side / 12.0, 2.6), line_ = max(smoothstep(0.05 + a, 0.03, abs(own.y - roof - 0.06)) * step(side, 12.1) * step(10.4, own.y), max(smoothstep(0.05 + a, 0.03, abs(own.y - 8.16)) * step(side, 11.2), smoothstep(0.07 + a, 0.04, abs(own.y + 1.2) - 0.03) * step(own.y, 0.0)));
     c += mix(gas_, vec3(1.0), 0.25) * line_ * 1.5 * near * step(kind, 1.5) * mix(1.0, 0.7, light);
     c = mix(c, heaven(vec3(-look.x, 0.05, -look.z)), smoothstep(130.0, 262.0, away));
-    FRAGCOLOR = vec4(c, 1.0);
+    FRAGCOLOR = vec4(c, 1.0) * mist(along);
 }

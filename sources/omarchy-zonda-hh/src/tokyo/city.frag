@@ -2,8 +2,10 @@ VARYING vec3 world;
 VARYING vec3 turned;
 VARYING vec3 own;
 VARYING vec3 which;
+VARYING float along;
 
 @common
+@haze
 vec3 paint_(float h) { return gas(pick(floor(fract(h * 13.7) * 4.0))); }
 @word
 void MAIN()
@@ -70,5 +72,5 @@ void MAIN()
         if (which.z > 0.5) { vec2 q = vec2(abs(abs(own.x) - 11.0), roof - 1.5); c += mix(hueF.rgb, vec3(1.0, 0.08, 0.05), 0.6) * exp(-dot(q, q) * 0.9) * (0.5 + 0.5 * sin(time * 1.9 + id)) * mix(2.2, 0.8, light); }
     }
     c = mix(c, heaven(vec3(-look.x, 0.05, -look.z)), smoothstep(90.0, 262.0, away) * 0.92);
-    FRAGCOLOR = vec4(c, 1.0);
+    FRAGCOLOR = vec4(c, 1.0) * mist(along);
 }

@@ -25,8 +25,8 @@ function wide(m) {
 }
 // Along the lap: close together by the car, further apart away from it.
 function steps() {
-    var out = [], x = -264;
-    while (x < 268) { out.push(x); x += 1 + Math.abs(x) * .035; }
+    var out = [], x = -396;
+    while (x < 400) { out.push(x); x += 1 + Math.abs(x) * .035; }
     return out;
 }
 // A strip along the road for each pair of points of a profile [z, y].

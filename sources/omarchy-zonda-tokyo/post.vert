@@ -145,11 +145,9 @@ vec3 lit(vec3 albedo, vec3 n, vec3 lamps) { return albedo * (sunshine() * max(do
 // road, turned with it. p is along it, up, and away from the road's middle.
 vec2 heading(float x) { return normalize(vec2(1.0, middle(x + 1.0).x - middle(x - 1.0).x) * vec2(2.0, 1.0)); }
 vec3 put(float x, vec3 p, vec2 t) { vec2 m = middle(x); return vec3(x + p.x * t.x - p.z * t.y, p.y + m.y, m.x + p.x * t.y + p.z * t.x); }
-// Far ahead the town comes up out of the haze.
-float risen(float x) { return smoothstep(285.0, 200.0, x); }
 void MAIN()
 {
-    float x = (floor(here.x / 24.0) + float(INSTANCE_INDEX) - 9.0) * 24.0 - here.x;
+    float x = (floor(here.x / 24.0) + float(INSTANCE_INDEX) - 16.0) * 24.0 - here.x;
     vec2 t = heading(x);
     world = put(x, vec3(VERTEX.x * 1.1, mix(-34.0, 4.5, VERTEX.y), -12.0 - VERTEX.z * 1.2), t);
     turned = vec3(NORMAL.x * t.x - NORMAL.z * t.y, NORMAL.y, NORMAL.x * t.y + NORMAL.z * t.x);

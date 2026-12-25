@@ -3,8 +3,10 @@ VARYING vec3 turned;
 VARYING vec3 own;
 VARYING vec3 which;
 VARYING vec3 lamps;
+VARYING float along;
 
 @common
+@haze
 void MAIN()
 {
     vec3 look = CAMERA_POSITION - world, n = normalize(turned);
@@ -20,5 +22,5 @@ void MAIN()
         c = mix(green * mix(0.62, 0.85, light), vec3(0.95, 1.0, 0.97) * mix(0.95, 1.0, light), max(rim, text));
     }
     c = mix(c, heaven(vec3(-look.x, 0.05, -look.z)), smoothstep(130.0, 262.0, away));
-    FRAGCOLOR = vec4(c, 1.0);
+    FRAGCOLOR = vec4(c, 1.0) * mist(along);
 }

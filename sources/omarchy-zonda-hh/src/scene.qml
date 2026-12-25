@@ -393,10 +393,10 @@ import "tokyo.js" as Tokyo
 /*T*/    // The others drive, and the car feels them.
     function race(dt) {
         rail += (76 - speed) * dt;
-        if (Math.abs(rail) > 420) {
+        if (Math.abs(rail) > 450) {
             due -= dt;
             // From behind while the car is slower than it, or else from ahead.
-            if (due < 0) { due = 7 + Math.random() * 9; rail = speed < 72 ? -400 : 400; }
+            if (due < 0) { due = 7 + Math.random() * 9; rail = speed < 72 ? -450 : 450; }
         }
         if (game === 0) { if (cars.length) cars = []; return; }
         const me = { d: driven, z: lane, v: speed };
@@ -626,6 +626,10 @@ import "tokyo.js" as Tokyo
         property TextureInput outline: TextureInput { texture: sdf }
         property TextureInput title: TextureInput { texture: name }
         property real rail: scene.rail
+        property real beyond: 0
+        sourceBlend: beyond ? CustomMaterial.One : CustomMaterial.NoBlend
+        destinationBlend: beyond ? CustomMaterial.OneMinusSrcAlpha : CustomMaterial.NoBlend
+        depthDrawMode: beyond ? Material.AlwaysDepthDraw : Material.OpaqueOnlyDepthDraw
     }
     component Racer: Lit {
         shadingMode: CustomMaterial.Unshaded
@@ -804,14 +808,18 @@ import "tokyo.js" as Tokyo
         Model { geometry: Shape { shape: ambient.kept("slabs", () => Norse.slab()) } castsShadows: false; instancing: Copies { instanceCount: 12 } materials: Norse_ { vertexShader: "slab.vert"; fragmentShader: "slab.frag" } }
         Model { geometry: Shape { shape: ambient.kept("stays", () => Norse.stays()) } castsShadows: false; instancing: Copies { instanceCount: 14 } materials: Glow { vertexShader: "cable.vert"; fragmentShader: "cable.frag" } }
 
-/*v*//*T*/        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 72 } materials: Town { vertexShader: "city.vert"; fragmentShader: "city.frag" } }
-        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 92 } materials: Town { vertexShader: "sign.vert"; fragmentShader: "sign.frag" } }
-        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 9 } materials: Town { vertexShader: "bill.vert"; fragmentShader: "bill.frag" } }
-        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 22 } materials: Town { vertexShader: "post.vert"; fragmentShader: "beam.frag" } }
+/*v*//*T*/        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 100 } materials: Town { vertexShader: "city.vert"; fragmentShader: "city.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; depthBias: 5e4; instancing: Copies { instanceCount: 100 } materials: Town { beyond: 1; vertexShader: "city.vert"; fragmentShader: "city.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 96 } materials: Town { vertexShader: "sign.vert"; fragmentShader: "sign.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 17 } materials: Town { vertexShader: "bill.vert"; fragmentShader: "bill.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; depthBias: 5e4; instancing: Copies { instanceCount: 17 } materials: Town { beyond: 1; vertexShader: "bill.vert"; fragmentShader: "bill.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 33 } materials: Town { vertexShader: "post.vert"; fragmentShader: "beam.frag" } }
         Model { geometry: Shape { shape: ambient.kept("beam", () => Track.wide(Track.strips([[-13.6, 4.5], [-13.6, 5.2], [-11.6, 5.2], [-11.6, 4.5], [-13.6, 4.5]], Track.steps()))) } castsShadows: false; materials: Town { vertexShader: "road.vert"; fragmentShader: "beam.frag" } }
-        Model { visible: Math.abs(scene.rail) < 330; geometry: Shape { shape: ambient.kept("train", () => Tokyo.train()) } castsShadows: false; materials: Town { vertexShader: "train.vert"; fragmentShader: "train.frag" } }
-        Model { geometry: Shape { shape: ambient.kept("torii", () => Tokyo.torii()) } castsShadows: false; instancing: Copies { instanceCount: 3 } materials: Town { vertexShader: "torii.vert"; fragmentShader: "torii.frag" } }
-        Model { geometry: Shape { shape: ambient.kept("gantry", () => Tokyo.gantry()) } castsShadows: false; instancing: Copies { instanceCount: 2 } materials: Town { vertexShader: "gantry.vert"; fragmentShader: "gantry.frag" } }
+        Model { visible: Math.abs(scene.rail) < 440; geometry: Shape { shape: ambient.kept("train", () => Tokyo.train()) } castsShadows: false; depthBias: 5e4; materials: Town { beyond: 1; vertexShader: "train.vert"; fragmentShader: "train.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("torii", () => Tokyo.torii()) } castsShadows: false; instancing: Copies { instanceCount: 5 } materials: Town { vertexShader: "torii.vert"; fragmentShader: "torii.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("torii", () => Tokyo.torii()) } castsShadows: false; depthBias: 5e4; instancing: Copies { instanceCount: 5 } materials: Town { beyond: 1; vertexShader: "torii.vert"; fragmentShader: "torii.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("gantry", () => Tokyo.gantry()) } castsShadows: false; instancing: Copies { instanceCount: 3 } materials: Town { vertexShader: "gantry.vert"; fragmentShader: "gantry.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("gantry", () => Tokyo.gantry()) } castsShadows: false; depthBias: 5e4; instancing: Copies { instanceCount: 3 } materials: Town { beyond: 1; vertexShader: "gantry.vert"; fragmentShader: "gantry.frag" } }
         Model { geometry: Shape { shape: ambient.kept("tower", () => Tokyo.tower()) } castsShadows: false; materials: Glow { vertexShader: "tower.vert"; fragmentShader: "tower.frag" } }
 
         // The others and the line, only while someone plays.

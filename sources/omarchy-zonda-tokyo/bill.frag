@@ -2,6 +2,7 @@ VARYING vec3 world;
 VARYING vec3 turned;
 VARYING vec3 own;
 VARYING vec4 which;
+VARYING float along;
 
 // Whole numbers all the way: with sines two neighbours may not agree on a corner.
 uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
@@ -174,6 +175,14 @@ vec3 street(vec3 p, vec3 r, float z, float rough)
     c += mix(paint(b.w + 0.31), hueD.rgb, 0.5) * step(y, front(floor(x / LOT), s).y) * (0.05 + 0.09 * fract(floor(y / 3.1) * 0.37 + b.w * 5.0));
     return c * exp(-t * 0.009) * power();
 }
+// The town neither rises nor ends: it is lost in the haze, ahead of the car and behind it.
+// Pieces closer than HAZY are solid. A second model, that lets the sky through, draws the ones
+// beyond it, so that only those few are blended.
+const float HAZY = 290.0;
+bool mine(float x) { return (abs(x) < HAZY) == (beyond < 0.5); }
+float mist(float x) { return smoothstep(384.0, 312.0, abs(x)); }
+// 0, 1, -1, 2, -2...: from the car outwards, so that what is near covers what is not.
+float outwards(int i) { return float((i & 1) == 1 ? (i + 1) / 2 : -(i / 2)); }
 // The logo and the name of Omarchy as omarchy.org/brand has them, side by side, in cells
 // from their middle: 106 across and 19 up. How far inside their strokes a place is, how much of
 // the pixel they cover, and what is lit for the music, a letter for each note.
@@ -214,5 +223,5 @@ void MAIN()
         c *= mix(1.0, 0.86, light);
     } else c += tube * 0.40 * live;
     c = mix(c, heaven(vec3(-look.x, 0.05, -look.z)), smoothstep(135.0, 268.0, away) * 0.92);
-    FRAGCOLOR = vec4(c, 1.0);
+    FRAGCOLOR = vec4(c, 1.0) * mist(along);
 }

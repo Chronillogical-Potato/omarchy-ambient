@@ -65,6 +65,7 @@ norse = (HERE / "bifrost" / "norse.glsl").read_text()
 blade = (HERE / "bifrost" / "blade.glsl").read_text()
 street = (HERE / "tokyo" / "street.glsl").read_text()
 word = (HERE / "tokyo" / "word.glsl").read_text()
+haze = (HERE / "tokyo" / "haze.glsl").read_text()
 place = (HERE / "tokyo" / "place.glsl").read_text()
 for road, (part, own) in ROADS.items():
     folder = OUT / road
@@ -83,6 +84,6 @@ for road, (part, own) in ROADS.items():
     for source in sources.values():
         if source.name in WITHOUT.get(road, []):
             continue
-        text = source.read_text().replace("@common\n", common).replace("@track\n", track).replace("@norse\n", norse).replace("@blade\n", blade).replace("@street\n", street).replace("@place\n", place).replace("@word\n", word)
+        text = source.read_text().replace("@common\n", common).replace("@track\n", track).replace("@norse\n", norse).replace("@blade\n", blade).replace("@street\n", street).replace("@place\n", place).replace("@word\n", word).replace("@haze\n", haze)
         for name, keep in CUTS.get(source.name, {source.name: ""}).items():
             (folder / name).write_text(cut(text, keep + part))

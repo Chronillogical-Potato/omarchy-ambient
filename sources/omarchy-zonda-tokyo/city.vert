@@ -2,6 +2,7 @@ VARYING vec3 world;
 VARYING vec3 turned;
 VARYING vec3 own;   // meters across the front and up, how high the roof is
 VARYING vec3 which; // the face (0 the front, 1 the sides, 2 the roof), its number, its row
+VARYING float along; // how far ahead
 
 // Whole numbers all the way: with sines two neighbours may not agree on a corner.
 uint scramble(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ (x >> 16); }
@@ -178,17 +179,23 @@ vec3 street(vec3 p, vec3 r, float z, float rough)
 // road, turned with it. p is along it, up, and away from the road's middle.
 vec2 heading(float x) { return normalize(vec2(1.0, middle(x + 1.0).x - middle(x - 1.0).x) * vec2(2.0, 1.0)); }
 vec3 put(float x, vec3 p, vec2 t) { vec2 m = middle(x); return vec3(x + p.x * t.x - p.z * t.y, p.y + m.y, m.x + p.x * t.y + p.z * t.x); }
-// Far ahead the town comes up out of the haze.
-float risen(float x) { return smoothstep(285.0, 200.0, x); }
+// The town neither rises nor ends: it is lost in the haze, ahead of the car and behind it.
+// Pieces closer than HAZY are solid. A second model, that lets the sky through, draws the ones
+// beyond it, so that only those few are blended.
+const float HAZY = 290.0;
+bool mine(float x) { return (abs(x) < HAZY) == (beyond < 0.5); }
+float mist(float x) { return smoothstep(384.0, 312.0, abs(x)); }
+// 0, 1, -1, 2, -2...: from the car outwards, so that what is near covers what is not.
+float outwards(int i) { return float((i & 1) == 1 ? (i + 1) / 2 : -(i / 2)); }
 void MAIN()
 {
     // A row of houses on both sides, and towers behind it, one for every other house.
     int i = INSTANCE_INDEX;
-    bool back = i >= 48;
-    float s = (i & 1) == 0 ? 1.0 : -1.0, lot = back ? 48.0 : LOT, k = floor(here.x / lot) + float(back ? (i - 48) / 2 : i / 2) - (back ? 6.0 : 11.0), x = (k + 0.5) * lot - here.x;
+    bool back = i >= 66;
+    float s = (i & 1) == 0 ? 1.0 : -1.0, lot = back ? 48.0 : LOT, k = floor(here.x / lot) + outwards((back ? i - 66 : i) / 2), x = (k + 0.5) * lot - here.x;
     vec2 f = front(back ? k + 700.0 : k, s);
     float n = mod(k, LAP / lot) + side_(s) + (back ? 1500.0 : 1200.0), h = hash(n), deep = back ? 26.0 : 17.0, wide_ = back ? 24.0 + 14.0 * h : 17.0 + 6.0 * h, high = back ? mix(46.0 + 62.0 * hash(n + 0.125), 4.0, open_(k * lot + 1.0)) : f.y, foot = -34.0;
-    high = mix(foot, high, risen(x)) + (back ? 1.5 : 0.8) * heard(fract(h * 7.0)) * step(0.5, h);
+    high += (back ? 1.5 : 0.8) * heard(fract(h * 7.0)) * step(0.5, h);
     vec3 v = VERTEX;
     float z = back ? 46.0 + 10.0 * h : f.x;
     vec2 t = heading(x);
@@ -198,5 +205,7 @@ void MAIN()
     turned = vec3(q.x * t.x - q.z * t.y, q.y, q.x * t.y + q.z * t.x);
     own = vec3(NORMAL.z != 0.0 ? v.x * wide_ : v.z * deep, mix(foot, high, v.y), high);
     which = vec3(NORMAL.y > 0.5 ? 2.0 : NORMAL.x != 0.0 ? 1.0 : 0.0, n, back ? 1.0 : 0.0);
-    POSITION = VIEWPROJECTION_MATRIX * vec4(world, 1.0);
+    along = x + v.x * wide_;
+    // A face that looks away is left out here: where the sky shows through it would be seen.
+    POSITION = !mine(x) || dot(turned, CAMERA_POSITION - world) < 0.0 ? vec4(2.0, 2.0, 2.0, 1.0) : VIEWPROJECTION_MATRIX * vec4(world, 1.0);
 }
