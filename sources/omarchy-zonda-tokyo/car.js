@@ -175,10 +175,12 @@ function lathe(m, at, axis, profile, sides, kind) {
     weave(m, first, profile.length - 1, sides);
 }
 function tube(m, path, r, sides, kind) {
-    var first = m.positions.length;
+    // Each ring takes its bearings from the one before: with a fixed one the tube wrings where it turns upright.
+    var first = m.positions.length, s = null;
     path.forEach(function (p, i) {
         var d = path[Math.min(path.length - 1, i + 1)].minus(path[Math.max(0, i - 1)]).normalized();
-        var s = d.crossProduct(Math.abs(d.y) < 0.9 ? V(0, 1, 0) : V(1, 0, 0)).normalized(), t = d.crossProduct(s);
+        s = (s ? s.minus(d.times(s.dotProduct(d))) : d.crossProduct(Math.abs(d.y) < 0.9 ? V(0, 1, 0) : V(1, 0, 0))).normalized();
+        var t = d.crossProduct(s);
         for (var k = 0; k <= sides; ++k) {
             var g = k / sides * Math.PI * 2, out = s.times(Math.cos(g)).plus(t.times(Math.sin(g)));
             put(m, p.plus(out.times(r)), out, kind, k / sides, i);
@@ -245,6 +247,18 @@ function lip(z) { return -.450 + 2.0 * z * z * z; }
 var SPINE = [[-.25, .440], [-.54, .418], [-.80, .330], [-1.00, .262], [-1.26, .200], [-1.50, .165], [-1.93, .152]];
 var RIDGE = [[-.25, .915], [-.45, .930], [-.62, .932], [-.90, .912], [-1.20, .878], [-1.50, .846], [-1.93, .800]];
 var FLOOR = [[-.25, .80], [-.70, .845], [-1.05, .830], [-1.40, .805], [-1.70, .780], [-1.93, .755]];
+// The line of a seat's middle at u: where it is, which way it faces, half its width and its
+// thickness there, and how far its sides stand forward to hold who sits in it.
+function seat(u) {
+    var A = [.500, .430], C = [-.010, .395], B = [-.150, .978], p, q, k;
+    var P = [C[0] + (A[0] - C[0]) * .22, C[1] + (A[1] - C[1]) * .22], Q = [C[0] + (B[0] - C[0]) * .20, C[1] + (B[1] - C[1]) * .20];
+    if (u < .28) { k = u / .28; p = [A[0] + (P[0] - A[0]) * k, A[1] + (P[1] - A[1]) * k]; q = [P[0] - A[0], P[1] - A[1]]; }
+    else if (u < .40) { k = (u - .28) / .12; p = [0, 1].map(function (i) { return (1 - k) * (1 - k) * P[i] + 2 * k * (1 - k) * C[i] + k * k * Q[i]; }); q = [0, 1].map(function (i) { return (1 - k) * (C[i] - P[i]) + k * (Q[i] - C[i]); }); }
+    else { k = (u - .40) / .60; p = [Q[0] + (B[0] - Q[0]) * k, Q[1] + (B[1] - Q[1]) * k]; q = [B[0] - Q[0], B[1] - Q[1]]; }
+    var l = Math.hypot(q[0], q[1]), b = Math.max(0, (u - .40) / .60), head = smooth(.52, .74, b);
+    var round = Math.sqrt(Math.max(0, 1 - Math.pow(Math.max(0, (b - .84) / .16), 2))) * Math.sqrt(Math.max(0, 1 - Math.pow(Math.max(0, 1 - u / .05), 2)));
+    return { x: p[0], y: p[1], nx: q[1] / l, ny: -q[0] / l, half: (.238 - .126 * head) * (.12 + .88 * round) * Math.min(1, round * 8 + 1e-3), thick: (.030 + .012 * head) * round, lean: .062 * (1 - head) * round };
+}
 // Everything that is bolted to the body.
 function parts() {
     var m = sheet();
@@ -288,13 +302,14 @@ function parts() {
             var x = 1.785 + .365 * u, y = .475 - .125 * (1 - Math.pow(1 - u, 1.9));
             return on(x, y - .012 * v, .965 + .020 * Math.sin(u * 3) - .075 * u * u + (v - .4) * .060 * Math.sin(Math.PI * Math.min(1, .05 + u * .95)));
         });
-        // The ear on the rear wing that feeds the engine.
-        patch(m, 14, 18, CARBON, function (u, v) {
-            var a = v * Math.PI, w = .062 * Math.pow(Math.cos(u * 1.5), .55), h = .125 * Math.pow(Math.cos(u * 1.5), .8);
-            return on(-.435 - .35 * u - .05 * Math.sin(a) * (1 - u), .915 + .02 * u + Math.sin(a) * h, .815 - s * Math.cos(a) * w * s);
+        // The ear on the rear wing that feeds the engine: an arch on two legs that go down into the wing.
+        var arch = function (v) { var a = Math.max(0, Math.min(1, (v - .14) / .72)) * Math.PI, d = Math.max(0, .14 - v, v - .86) / .14; return [Math.cos(a), Math.sin(a), -.080 * d]; };
+        patch(m, 14, 30, CARBON, function (u, v) {
+            var q = arch(v), w = .062 * Math.pow(Math.cos(u * 1.5), .55), h = .125 * Math.pow(Math.cos(u * 1.5), .8);
+            return on(-.435 - .35 * u - .05 * q[1] * (1 - u), .915 + .02 * u + q[1] * h + q[2], .782 - q[0] * w);
         });
-        patch(m, 2, 18, CABIN, function (u, v) { var a = v * Math.PI; return on(-.450 - .05 * Math.sin(a), .915 + Math.sin(a) * .112 * (1 - u), .815 - Math.cos(a) * .052 * (1 - u)); });
-        tube(m, Array.from({ length: 19 }, function (_, k) { var a = k / 18 * Math.PI; return on(-.436 - .05 * Math.sin(a), .915 + Math.sin(a) * .125, .815 - Math.cos(a) * .062); }), .0055, 8, SILVER);
+        patch(m, 2, 30, CABIN, function (u, v) { var q = arch(v); return on(-.450 - .05 * q[1], .840 + (.075 + q[1] * .112 + q[2]) * (1 - u), .782 - q[0] * .052 * (1 - u)); });
+        tube(m, Array.from({ length: 27 }, function (_, k) { var q = arch(k / 26); return on(-.436 - .05 * q[1], .915 + q[1] * .125 + q[2], .782 - q[0] * .062); }), .0055, 8, SILVER);
         // The column of the lamps at each side of the tail, set apart by a groove.
         patch(m, 24, 24, PANEL, function (u, v) {
             var a = .634 + v * .224, y = .757 - .046 * Math.pow(Math.max(0, (a - .808) / .050), 2.4) - (.757 - .295 - .125 * smooth(.690, .735, a) - .03 * smooth(.78, .858, a)) * u, edge = v < .02 ? .03 : 0;
@@ -353,13 +368,17 @@ function parts() {
             var low = .715, turn = Math.min(1, v / .72), in_ = Math.max(0, (v - .72) / .28);
             return on(x, low + (top - low) * Math.sin(turn * 1.5708) - in_ * .16, (.870 * waist(x, .870) - .16 * smooth(.15, -.55, x)) - (.310 - .13 * smooth(.15, -.55, x)) * (1 - Math.cos(turn * 1.5708)) - .035 * in_);
         });
-        // Seats, and the hoops behind them.
-        patch(m, 26, 20, SEAT, function (u, v) {
-            var w = (v - .5) * 2, a = Math.abs(w), b = u < .38 ? 0 : (u - .38) / .62, side = .050 * smooth(.55, .85, a);
-            var x = u < .38 ? .50 - u / .38 * .50 : -.02 * b - .20 * b, y = u < .38 ? .415 + side * 1.2 : .415 + b * .530;
-            return on(x + side * 1.6 * smooth(0, .3, b), y, .345 + w * (.245 - .075 * smooth(.62, 1, b) - .085 * Math.pow(b, 6)));
+        // Seats, whole shells: u from the front of the cushion over its back to the top of the
+        // headrest, v around it. The hoops stand behind them.
+        var hide = m.uv0s.length;
+        patch(m, 64, 40, SEAT, function (u, v) {
+            var l = seat(u), g = v * Math.PI * 2, c = Math.cos(g), w = Math.sign(c) * Math.pow(Math.abs(c), .7), a = Math.abs(w);
+            var out = l.lean * smooth(.40, .92, a) + l.thick * Math.sign(Math.sin(g)) * Math.sqrt(Math.max(0, 1 - Math.pow(a, 3.2)));
+            return on(l.x + l.nx * out, l.y + l.ny * out, .345 + w * l.half);
         });
-        tube(m, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(function (k) { var a = k / 12 * Math.PI; return on(-.215 - .02 * Math.sin(a), .78 + .240 * Math.sin(a), .350 - Math.cos(a) * .128); }), .034, 14, CARBON);
+        // Its front is told by how far across a place is; the back is black, as its sides are.
+        for (var k = hide; k < m.uv0s.length; ++k) { var c = Math.cos(m.uv0s[k].y * Math.PI * 2); m.uv0s[k] = U(m.uv0s[k].x, m.uv0s[k].y < .5 ? .5 + .5 * Math.sign(c) * Math.pow(Math.abs(c), .7) : c < 0 ? 0 : 1); }
+        tube(m, Array.from({ length: 25 }, function (_, k) { var a = k / 24 * Math.PI; return on(-.215 - .02 * Math.sin(a), .78 + .240 * Math.sin(a), .350 - Math.cos(a) * .128); }), .034, 14, CARBON);
         // The braces from the hoops to the engine's bulkhead.
         tube(m, [on(-.205, .860, .462), on(-.352, .892, .392)], .0085, 8, SILVER);
         tube(m, [on(-.205, .850, .232), on(-.352, .892, .392)], .0085, 8, SILVER);
