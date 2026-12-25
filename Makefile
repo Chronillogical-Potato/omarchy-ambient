@@ -341,7 +341,7 @@ install-core: $(LAYER) $(DISMISS) $(SVG) $(GL) web jsgl qml video vdirect wpe
 		for f in source.conf index.html scene.js scene.svg poster.jpg; do \
 			if [ -f "$$d$$f" ]; then install -Dm644 "$$d$$f" "$(DESTDIR)$(PREFIX)/share/omarchy-ambient/sources/$$name/$$f" || exit 1; fi; \
 		done; \
-		for f in "$$d"*.qml "$$d"*.js "$$d"*.vert "$$d"*.frag; do \
+		for f in "$$d"*.qml "$$d"*.js "$$d"*.vert "$$d"*.frag "$$d"*.png; do \
 			if [ -f "$$f" ]; then install -m644 "$$f" "$(DESTDIR)$(PREFIX)/share/omarchy-ambient/sources/$$name/" || exit 1; fi; \
 		done; \
 	done

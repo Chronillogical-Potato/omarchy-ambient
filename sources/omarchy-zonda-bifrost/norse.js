@@ -98,23 +98,6 @@ function strokes() {
     return out;
 }
 
-// n by n places at random, each with the ones after it: across, up and both.
-function dice(n) {
-    const one = new Uint8Array(n * n), all = new Uint8Array(n * n * 4);
-    let seed = 0x2f6e2b1;
-    for (let i = 0; i < one.length; ++i) {
-        seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
-        one[i] = seed >>> 11;
-    }
-    for (let y = 0, k = 0; y < n; ++y)
-        for (let x = 0; x < n; ++x) {
-            const u = (x + 1) % n, v = (y + 1) % n * n;
-            all[k++] = one[y * n + x]; all[k++] = one[y * n + u];
-            all[k++] = one[v + x]; all[k++] = one[v + u];
-        }
-    return all.buffer;
-}
-
 // As gas() in the shaders: a color without its grey, softer where there is none.
 function bows(colors, light) {
     const line = v => v <= .04045 ? v / 12.92 : Math.pow((v + .055) / 1.055, 2.4), step = (a, b, x) => { const t = Math.min(Math.max((x - a) / (b - a), 0), 1); return t * t * (3 - 2 * t); };

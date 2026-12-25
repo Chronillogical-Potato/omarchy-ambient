@@ -40,10 +40,10 @@ float shelf(float x)
         a += l.rgb * (0.25 + 0.75 * max(facing, 0.0));
         b += l.rgb * (0.25 + 0.75 * max(-facing, 0.0));
     }
-/*R*/    vec3 side = tint((here.x + world.x) / GATE) * (0.10 + 0.22 * abs(n.z)) * (0.8 + 0.8 * bass + 1.2 * wave(world.x));
+/*U*/    vec3 side = tint((here.x + world.x) / GATE) * (0.10 + 0.22 * abs(n.z)) * (0.8 + 0.8 * bass + 1.2 * wave(world.x));
     lampsA = (a * 0.62 + side) * power();
     lampsB = (b * 0.62 + side) * power();
-/*r*//*V*/    vec3 side = bow(shimmer(here.x + world.x, world.z)) * (0.8 + 0.8 * bass + 1.2 * wave(world.x));
+/*u*//*V*/    vec3 side = bow(shimmer(here.x + world.x, world.z)) * (0.8 + 0.8 * bass + 1.2 * wave(world.x));
     lampsA = (a * 0.62 + side * (0.12 + 0.20 * abs(n.z) + 0.40 * max(-n.y, 0.0))) * power();
     lampsB = (b * 0.62 + side * (0.12 + 0.20 * abs(n.z) + 0.40 * max(n.y, 0.0))) * power();
 /*v*/#endif

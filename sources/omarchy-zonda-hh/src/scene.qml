@@ -6,7 +6,9 @@ import Omarchy.Ambient
 import "car.js" as Car
 import "track.js" as Track
 /*V*/import "norse.js" as Norse
-/*v*/
+/*v*//*T*/import "race.js" as Race
+import "tokyo.js" as Tokyo
+/*t*/
 /*R*/// A blue racing car on a wet circuit over the sea, at night, all neon. The car
 // stands at the origin with its nose to +x and the road runs under it, through giant
 // Omarchy marks that turn about it: they and the strips of light on the walls wake as
@@ -23,12 +25,20 @@ import "track.js" as Track
 // at the origin with its nose to +x and the road runs under it. The music goes through the
 // strands, the runes, the rail, the stays and the curtains.
 // The pointer, the clicks and the wheel do what they do on the circuit.
-/*v*///
+/*v*//*T*/// The car of Zonda HH in a race through Tokyo, some years from now: an expressway on
+// stilts between houses with signs from top to bottom, under the gates of a shrine and the
+// green signs of the exits, with the tower beside it, a train on its own track, and the
+// mountain with its snow under the moon. The car stands at the origin with its nose to +x
+// and the road runs under it. The music climbs the screens on the houses and the tower.
+// The pointer, the clicks and the wheel do what they do on the circuit.
+/*t*///
 // With the desktop in focus, holding W A S D or the arrows makes a game of it: seen
 // from behind, with a speedometer, the distance, a bar that sets it against the longest
 // drive before, and Omarchy marks on the road that fly to their counter when picked up. Space is the nitro, the right button turns the camera around the car, and ten
 // seconds with nobody at the wheel, or Escape, give the background back.
-Item {
+/*T*/// Only then are there others on the road: seven of them, and a race of five kilometers after
+// another. Driving behind one of them, passing them and the marks fill the nitro.
+/*t*/Item {
     id: scene
 
     property real time: 0
@@ -71,7 +81,26 @@ Item {
     property var lamps: [Qt.matrix4x4(), Qt.matrix4x4(), Qt.matrix4x4()]
     property var poses: [Qt.matrix4x4(), Qt.matrix4x4(), Qt.matrix4x4()]
     property var laneBefore: []
-    property vector3d sun: Qt.vector3d(0.34, 0.62, -0.62).normalized()
+/*T*/
+    // The race: the others, the lap it is on and where it ends, how hard they are to beat,
+    // the laps won, the place, how much nitro there is and how good the slipstream.
+    property var cars: []
+    property int lap: 1
+    property real finish: Race.LAP
+    property real hard: 1
+    property int wins: 0
+    property int position: Race.CARS + 1
+    property real tank: 0.5
+    property real wake: 0
+    property int counted: 0
+    property real told: 0
+    // For the shaders, a column for each: where it is, how far aside, its heading and its
+    // color; its brakes, its nitro, how it leans and how much of it there is.
+    property var cast: [Qt.matrix4x4(), Qt.matrix4x4(), Qt.matrix4x4(), Qt.matrix4x4()]
+    // How far ahead the middle of the train is, and how long until the next one.
+    property real rail: 1e4
+    property real due: 4
+/*t*/    property vector3d sun: Qt.vector3d(0.34, 0.62, -0.62).normalized()
 
     // The game. `game` eases between the background (0) and it (1).
     property bool playing: false
@@ -119,7 +148,14 @@ Item {
         turned = [0, 0];
         rested = 9;
         if (records.value("nitro", "") === "") reminder.restart();
-    }
+/*T*/        lap = hard = 1;
+        wins = counted = wake = 0;
+        tank = 0.5;
+        finish = Race.LAP;
+        cars = Race.grid(1, 1, 0, speed);
+        position = cars.length + 1;
+        board.say("OVERTAKE THEM ALL", "\u30ec\u30fc\u30b9\u958b\u59cb");
+/*t*/    }
     // Only the longest drive is kept, and the most marks, those on their way included.
     function keep() {
         const all = marks + picked.length;
@@ -278,11 +314,12 @@ Item {
         if (playing) {
             // Hard off the line, harder with the nitro, until the air holds it: 350 km/h
             // on the throttle, some 400 with both.
-            const gas = down("w", "up"), stop = down("s", "down"), top = 97 + 16 * rev;
-            a = (gas ? 26 : 0) + 22 * rev;
+            const gas = down("w", "up"), stop = down("s", "down")/*Q*/, top = 97 + 16 * rev/*q*/;
+/*Q*/            a = (gas ? 26 : 0) + 22 * rev;
             a *= Math.max(0, 1 - speed / top);
             if (speed > top) a = (top - speed) * 0.8;
-            if (!gas && rev < 0.05) a = -1.5 - speed * 0.07;
+/*q*//*T*/            a = Race.engine(speed, gas, rev, wake);
+/*t*/            if (!gas && rev < 0.05) a = -1.5 - speed * 0.07;
             if (stop) a = -34;
         }
         speed = playing ? Math.max(0, speed + a * dt) : Math.max(Math.min(6, speed + 12 * dt), speed + a * dt);
@@ -353,7 +390,45 @@ Item {
         const c = Math.atan(swing[1]);
         sun = Qt.vector3d(0.34 * Math.cos(c) - 0.62 * Math.sin(c), 0.62, -0.62 * Math.cos(c) - 0.34 * Math.sin(c)).normalized();
     }
-    // What burning(), wheel() and middle() give in the shaders for the twelve marks
+/*T*/    // The others drive, and the car feels them.
+    function race(dt) {
+        rail += (76 - speed) * dt;
+        if (Math.abs(rail) > 420) {
+            due -= dt;
+            // From behind while the car is slower than it, or else from ahead.
+            if (due < 0) { due = 7 + Math.random() * 9; rail = speed < 72 ? -400 : 400; }
+        }
+        if (game === 0) { if (cars.length) cars = []; return; }
+        const me = { d: driven, z: lane, v: speed };
+        Race.step(cars, me, dt, x => Track.swing(along + x)[2]);
+        if (!playing) { wake = 0; return; }
+        const t = Race.touch(cars, me), now = Race.rank(cars, driven);
+        speed = t.v;
+        lane = t.z;
+        drift += t.push;
+        jolt = Math.max(jolt, t.hard);
+        wake += (t.wake * Math.min(1, speed / 40) - wake) * (1 - Math.exp(-dt * 5));
+        tank = Math.min(1, tank + Race.refill(dt, wake, Math.max(0, position - now), marks - counted));
+        counted = marks;
+        position = now;
+        if (driven >= finish) {
+            if (now === 1) {
+                wins += 1;
+                if (wins > (Number(records.value("wins", 0)) || 0)) records.setValue("wins", wins);
+            }
+            hard = Race.level(hard, now);
+            lap += 1;
+            finish += Race.LAP;
+            Race.renew(cars, lap, hard, driven, speed);
+            position = Race.rank(cars, driven);
+            rings = Qt.vector4d(0, 1.2, rings.z, rings.w);
+            board.say(now === 1 ? "LAP WON" : Race.nth(now) + " PLACE", now === 1 ? "\u512a\u52dd" : "\u65b0\u3057\u3044\u6311\u6226\u8005", now === 1);
+        }
+        // The list is read, not watched: a few times a second is enough.
+        told -= dt;
+        if (told < 0) { told = 0.2; board.tell(cars, driven); }
+    }
+/*t*/    // What burning(), wheel() and middle() give in the shaders for the twelve marks
     // around the car, once a frame and not for every point of its paint.
     function light() {
         // As the shaders know the place, or they would not agree on the mark by the car.
@@ -372,7 +447,16 @@ Item {
         }
         // A column for each mark.
         const pack = (v, o) => Qt.matrix4x4(v[o], v[o + 4], v[o + 8], v[o + 12], v[o + 1], v[o + 5], v[o + 9], v[o + 13], v[o + 2], v[o + 6], v[o + 10], v[o + 14], v[o + 3], v[o + 7], v[o + 11], v[o + 15]);
-        if (game > 0) {
+/*T*/        if (game > 0) {
+            const a = [], b = [];
+            for (const r of cars) {
+                a.push(r.d - driven, r.z, Math.atan2(r.vz + r.bump, Math.max(14, r.v)) * 1.6, r.hue);
+                b.push(r.brake, r.boost, r.vz * 0.007, r.show);
+            }
+            while (a.length < 32) { a.push(0, 0, 0, 0); b.push(0, 0, 0, 0); }
+            cast = [pack(a, 0), pack(a, 16), pack(b, 0), pack(b, 16)];
+        }
+/*t*/        if (game > 0) {
             const from = Math.floor(s / Track.COIN) - 2, places = Track.LAP / Track.COIN, q = [];
             let bits = 0;
             for (let i = 0; i < 24; ++i) if (emptied[(from + i + places) % places]) bits += 2 ** i;
@@ -396,7 +480,9 @@ Item {
     function nitro() {
         if (!playing) return roar();
         if (rev >= 0.35) return;
-        roar();
+/*T*/        if (tank < Race.SHOT) return board.empty();
+        tank -= Race.SHOT;
+/*t*/        roar();
         reminder.stop();
         if (records.value("nitro", "") === "") { records.setValue("nitro", 1); records.sync(); }
     }
@@ -418,7 +504,7 @@ Item {
     }
     // Only for who has never found the nitro, and not for long.
     Timer { id: reminder; interval: 8000 }
-    Settings { id: records; location: StandardPaths.writableLocation(StandardPaths.GenericStateLocation) + "/omarchy-ambient/zonda-hh.conf" }
+    Settings { id: records; location: StandardPaths.writableLocation(StandardPaths.GenericStateLocation) + "/omarchy-ambient/zonda-/*Q*/hh/*q*//*T*/tokyo/*t*/.conf" }
     Component.onDestruction: if (playing) keep()
     Connections {
         target: ambient.keys ?? null
@@ -447,7 +533,8 @@ Item {
             scene.stay = pilot.manual > 0.4 || scene.game > 0 ? 0 : scene.stay + dt;
             if (scene.stay > 16) { scene.stay = 0; scene.shot = (scene.shot + 1) % scene.shots.length; }
             scene.play(dt);
-            scene.drive(dt);
+/*T*/            scene.race(dt);
+/*t*/            scene.drive(dt);
             scene.walk(dt);
             scene.light();
             camera.position = scene.eye;
@@ -461,8 +548,8 @@ Item {
     readonly property matrix4x4 bowA: Norse.columns(Qt.matrix4x4(), bows, 0)
     readonly property matrix4x4 bowB: Norse.columns(Qt.matrix4x4(), bows, 3)
 /*v*/    component Lit: CustomMaterial {
-/*V*/        property TextureInput dice: TextureInput { texture: thrown }
-        property matrix4x4 bowA: scene.bowA
+/*D*/        property TextureInput dice: TextureInput { texture: thrown }
+/*d*//*V*/        property matrix4x4 bowA: scene.bowA
         property matrix4x4 bowB: scene.bowB
 /*v*/        shadingMode: CustomMaterial.Shaded
         property real time: scene.time
@@ -530,8 +617,27 @@ Item {
         property TextureInput runes: TextureInput { texture: carving }
         property TextureInput outline: TextureInput { texture: sdf }
     }
-/*v*/    component Asphalt: Lit {
-/*V*/        property TextureInput runes: TextureInput { texture: carving }
+/*v*//*T*/    // What stands by the road, and who drives on it.
+    component Town: Lit {
+        shadingMode: CustomMaterial.Unshaded
+        cullMode: Material.NoCulling
+        property TextureInput words: TextureInput { texture: writing }
+        property TextureInput exits: TextureInput { texture: ways }
+        property TextureInput outline: TextureInput { texture: sdf }
+        property real rail: scene.rail
+    }
+    component Racer: Lit {
+        shadingMode: CustomMaterial.Unshaded
+        cullMode: Material.NoCulling
+        property real game: scene.game
+        property matrix4x4 castA: scene.cast[0]
+        property matrix4x4 castA2: scene.cast[1]
+        property matrix4x4 castB: scene.cast[2]
+        property matrix4x4 castB2: scene.cast[3]
+    }
+/*t*/    component Asphalt: Lit {
+/*T*/        property TextureInput words: TextureInput { texture: writing }
+/*t*//*V*/        property TextureInput runes: TextureInput { texture: carving }
 /*v*/        sourceBlend: CustomMaterial.SrcAlpha
         destinationBlend: CustomMaterial.OneMinusSrcAlpha
         depthDrawMode: Material.AlwaysDepthDraw
@@ -599,7 +705,7 @@ Item {
             }
         }
 
-/*V*/        LogoSdf { id: sdf }
+/*D*/        LogoSdf { id: sdf }
         // Numbers at random for the noise in the shaders: each place holds its own and
         // those of the next ones, across, up and both.
         Texture {
@@ -611,10 +717,10 @@ Item {
                 format: ProceduralTextureData.RGBA8
                 width: 64
                 height: 64
-                textureData: Norse.dice(64)
+                textureData: Track.dice(64)
             }
         }
-        // The runes, cut once: 35 of them in a row that has no end.
+/*d*//*V*/        // The runes, cut once: 35 of them in a row that has no end.
         Texture {
             id: carving
             tilingModeHorizontal: Texture.Repeat
@@ -643,7 +749,12 @@ Item {
             }
         }
 
-/*v*/        PerspectiveCamera {
+/*v*//*T*/        // What the signs say, sixteen words from top to bottom, and the ways off the expressway:
+        // see letters.sh.
+        Texture { id: writing; source: "words.png"; generateMipmaps: true; mipFilter: Texture.Linear; tilingModeHorizontal: Texture.ClampToEdge; tilingModeVertical: Texture.ClampToEdge }
+        Texture { id: ways; source: "exits.png"; generateMipmaps: true; mipFilter: Texture.Linear; tilingModeHorizontal: Texture.ClampToEdge; tilingModeVertical: Texture.ClampToEdge }
+
+/*t*/        PerspectiveCamera {
             id: camera
             fieldOfView: scene.field
             clipNear: 0.1
@@ -691,7 +802,21 @@ Item {
         Model { geometry: Shape { shape: ambient.kept("slabs", () => Norse.slab()) } castsShadows: false; instancing: Copies { instanceCount: 12 } materials: Norse_ { vertexShader: "slab.vert"; fragmentShader: "slab.frag" } }
         Model { geometry: Shape { shape: ambient.kept("stays", () => Norse.stays()) } castsShadows: false; instancing: Copies { instanceCount: 14 } materials: Glow { vertexShader: "cable.vert"; fragmentShader: "cable.frag" } }
 
-/*v*/        // The marks to pick up, and what the wet shows of them.
+/*v*//*T*/        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 72 } materials: Town { vertexShader: "city.vert"; fragmentShader: "city.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 92 } materials: Town { vertexShader: "sign.vert"; fragmentShader: "sign.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("house", () => Tokyo.house()) } castsShadows: false; instancing: Copies { instanceCount: 22 } materials: Town { vertexShader: "post.vert"; fragmentShader: "beam.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("beam", () => Track.wide(Track.strips([[-13.6, 4.5], [-13.6, 5.2], [-11.6, 5.2], [-11.6, 4.5], [-13.6, 4.5]], Track.steps()))) } castsShadows: false; materials: Town { vertexShader: "road.vert"; fragmentShader: "beam.frag" } }
+        Model { visible: Math.abs(scene.rail) < 330; geometry: Shape { shape: ambient.kept("train", () => Tokyo.train()) } castsShadows: false; materials: Town { vertexShader: "train.vert"; fragmentShader: "train.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("torii", () => Tokyo.torii()) } castsShadows: false; instancing: Copies { instanceCount: 3 } materials: Town { vertexShader: "torii.vert"; fragmentShader: "torii.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("gantry", () => Tokyo.gantry()) } castsShadows: false; instancing: Copies { instanceCount: 2 } materials: Town { vertexShader: "gantry.vert"; fragmentShader: "gantry.frag" } }
+        Model { geometry: Shape { shape: ambient.kept("tower", () => Tokyo.tower()) } castsShadows: false; materials: Glow { vertexShader: "tower.vert"; fragmentShader: "tower.frag" } }
+
+        // The others and the line, only while someone plays.
+        Model { visible: scene.game > 0; geometry: Shape { shape: ambient.kept("rival", () => Tokyo.rival()) } castsShadows: false; instancing: Copies { instanceCount: 14 } materials: Racer { vertexShader: "rival.vert"; fragmentShader: "rival.frag" } }
+        Model { visible: scene.game > 0; geometry: Shape { shape: ambient.kept("under", () => Tokyo.flat()) } castsShadows: false; instancing: Copies { instanceCount: 7 } materials: Racer { sourceBlend: CustomMaterial.One; destinationBlend: CustomMaterial.OneMinusSrcAlpha; depthDrawMode: Material.NeverDepthDraw; vertexShader: "under.vert"; fragmentShader: "under.frag" } }
+        Model { visible: scene.game > 0 && scene.finish - scene.driven < 300; geometry: Shape { shape: ambient.kept("line", () => Tokyo.line()) } castsShadows: false; materials: Glow { property real goal: scene.finish - scene.driven; vertexShader: "line.vert"; fragmentShader: "line.frag" } }
+
+/*t*/        // The marks to pick up, and what the wet shows of them.
         Model {
             visible: scene.game > 0
             geometry: LogoGeometry { plain: true; depth: 2.2 }
@@ -797,4 +922,20 @@ Item {
         hint: reminder.running ? 0.9 : 0
         Behavior on hint { NumberAnimation { duration: 500 } }
     }
-}
+/*T*/    Board {
+        id: board
+        anchors.fill: parent
+        colors: themed
+        shown: scene.game
+        place: scene.position
+        lap: scene.lap
+        wins: scene.wins
+        remaining: Math.max(0, scene.finish - scene.driven)
+        length_: Race.LAP
+        tank: scene.tank
+        shot: Race.SHOT
+        wake: scene.wake
+        nitro: scene.surge
+        time: scene.time
+    }
+/*t*/}

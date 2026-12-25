@@ -106,3 +106,19 @@ function trails() {
     [[.604, .724], [.490, .742]].forEach(function (l) { grid(m, 40, 2, l[0], l[1]); grid(m, 40, 2, l[0], -l[1]); });
     return wide(m);
 }
+// n by n places at random, each with the ones after it: across, up and both.
+function dice(n) {
+    const one = new Uint8Array(n * n), all = new Uint8Array(n * n * 4);
+    let seed = 0x2f6e2b1;
+    for (let i = 0; i < one.length; ++i) {
+        seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+        one[i] = seed >>> 11;
+    }
+    for (let y = 0, k = 0; y < n; ++y)
+        for (let x = 0; x < n; ++x) {
+            const u = (x + 1) % n, v = (y + 1) % n * n;
+            all[k++] = one[y * n + x]; all[k++] = one[y * n + u];
+            all[k++] = one[v + x]; all[k++] = one[v + u];
+        }
+    return all.buffer;
+}

@@ -570,6 +570,7 @@ move, for every material that reads it.
 [`omarchy-cinque`](../sources/omarchy-cinque),
 [`omarchy-zonda-hh`](../sources/omarchy-zonda-hh),
 [`omarchy-zonda-bifrost`](../sources/omarchy-zonda-bifrost),
+[`omarchy-zonda-tokyo`](../sources/omarchy-zonda-tokyo),
 [`omarchy-yggdrasil`](../sources/omarchy-yggdrasil),
 [`omarchy-lucid`](../sources/omarchy-lucid),
 [`omarchy-mirror`](../sources/omarchy-mirror),
@@ -582,10 +583,10 @@ move, for every material that reads it.
 [`omarchy-calabi`](../sources/omarchy-calabi),
 [`omarchy-strata`](../sources/omarchy-strata) and
 [`omarchy-worldline`](../sources/omarchy-worldline) are built on it.
-`omarchy-zonda-hh` and `omarchy-zonda-bifrost` are one car on two roads, and both
-are generated: edit the files in `omarchy-zonda-hh/src` (`src/bifrost` has those of
-the bridge alone) and run `python3 src/generate.py` there. `make install` leaves
-`src` out.
+`omarchy-zonda-hh`, `omarchy-zonda-bifrost` and `omarchy-zonda-tokyo` are one car on
+three roads, and all three are generated: edit the files in `omarchy-zonda-hh/src`
+(`src/bifrost` and `src/tokyo` have those of one road alone) and run
+`python3 src/generate.py` there. `make install` leaves `src` out.
 
 ### Posters and clips
 

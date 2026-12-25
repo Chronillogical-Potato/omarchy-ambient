@@ -10,10 +10,10 @@ vec4 corners(vec2 i)
     h ^= h >> 15; h *= 0x7feb352du; h ^= h >> 14;
     return vec4(h >> 8) / 16777216.0;
 }
-/*r*//*V*/// The corners of a cell of noise, from (0,0) by (1,0) and (0,1) to (1,1): thrown once
+/*r*//*D*/// The corners of a cell of noise, from (0,0) by (1,0) and (0,1) to (1,1): thrown once
 // for 64 by 64 cells and read from there, which costs far less than working them out.
 vec4 corners(vec2 i) { return texture(dice, (mod(i, 64.0) + 0.5) / 64.0); }
-/*v*/float noise(vec2 p)
+/*d*/float noise(vec2 p)
 {
     vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
@@ -24,8 +24,8 @@ vec4 corners(vec2 i) { return texture(dice, (mod(i, 64.0) + 0.5) / 64.0); }
 // The same along the lap, which ends where it began: `cells` of it make one.
 float lapnoise(vec2 p, float cells)
 {
-/*V*/    if (mod(cells, 64.0) == 0.0) return noise(p);
-/*v*/    vec2 i = floor(p), f = fract(p);
+/*D*/    if (mod(cells, 64.0) == 0.0) return noise(p);
+/*d*/    vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
     vec4 a = corners(vec2(mod(i.x, cells), i.y)), b = corners(vec2(mod(i.x + 1.0, cells), i.y));
     return mix(mix(a.x, b.x, f.x), mix(a.z, b.z, f.x), f.y);
@@ -119,7 +119,9 @@ bool tunnel(float k) { return hash(floor(mod(k, LAP / GATE) / 12.0) + 3.0) < 0.4
 float stands(float k) { return tunnel(k) ? 1.0 : step(mod(k, 3.0), 0.5); }
 /*r*//*V*/// The marks stand every 96 m: between them are the blades that carry the bridge.
 float stands(float k) { return step(mod(k, 6.0), 0.5); }
-/*v*/vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
+/*v*//*T*/// The marks stand every 192 m, by turns with the torii.
+float stands(float k) { return step(mod(k, 12.0), 0.5); }
+/*t*/vec3 tint(float k) { float b = mod(k, LAP / GATE) / 12.0; return gas(mix(pick(floor(b)), pick(floor(b) + 1.0), smoothstep(0.90, 1.0, fract(b)))); }
 // The marks the road goes through turn about a hub above it, each a little ahead of
 // the one before: a tunnel of them is a spiral. They swing around as the car passes.
 // At any turn their strokes stay outside the walls: the road is never crossed.
@@ -153,8 +155,8 @@ vec3 neon(vec3 p, vec3 n)
         float d2 = dot(way, way);
         sum += tint(k) * burning(k, x) * (0.25 + 0.75 * max(dot(n, way / sqrt(d2)), 0.0)) / (1.0 + d2 * 0.030);
     }
-/*R*/    vec3 side = tint((here.x + p.x) / GATE) * (0.10 + 0.22 * abs(n.z)) * (0.8 + 0.8 * bass + 1.2 * wave(p.x));
-/*r*//*V*/    // Most of it comes from the bridge itself.
+/*U*/    vec3 side = tint((here.x + p.x) / GATE) * (0.10 + 0.22 * abs(n.z)) * (0.8 + 0.8 * bass + 1.2 * wave(p.x));
+/*u*//*V*/    // Most of it comes from the bridge itself.
     vec3 side = bow(shimmer(here.x + p.x, p.z)) * (0.12 + 0.20 * abs(n.z) + 0.40 * max(-n.y, 0.0)) * (0.8 + 0.8 * bass + 1.2 * wave(p.x));
 /*v*/    return (sum * 0.62 + side) * power();
 }

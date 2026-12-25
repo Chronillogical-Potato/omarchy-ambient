@@ -69,7 +69,7 @@ function hash(n) {
     return ((x >>> 0) >>> 8) / 16777216;
 }
 function mod(a, b) { return a - b * Math.floor(a / b); }
-/*R*/function stands(k) { return hash(Math.floor(mod(k, LAP / GATE) / 12) + 3) < .42 || mod(k, 3) < .5; }/*r*//*V*/function stands(k) { return mod(k, 6) < .5; }/*v*/
+/*R*/function stands(k) { return hash(Math.floor(mod(k, LAP / GATE) / 12) + 3) < .42 || mod(k, 3) < .5; }/*r*//*V*/function stands(k) { return mod(k, 6) < .5; }/*v*//*T*/function stands(k) { return mod(k, 12) < .5; }/*t*/
 // The marks to pick up, as the shaders know them: how far aside each is, 99 for none.
 var COIN = 12;
 function coin(k) {
@@ -106,3 +106,20 @@ function trails() {
     [[.604, .724], [.490, .742]].forEach(function (l) { grid(m, 40, 2, l[0], l[1]); grid(m, 40, 2, l[0], -l[1]); });
     return wide(m);
 }
+/*D*/// n by n places at random, each with the ones after it: across, up and both.
+function dice(n) {
+    const one = new Uint8Array(n * n), all = new Uint8Array(n * n * 4);
+    let seed = 0x2f6e2b1;
+    for (let i = 0; i < one.length; ++i) {
+        seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+        one[i] = seed >>> 11;
+    }
+    for (let y = 0, k = 0; y < n; ++y)
+        for (let x = 0; x < n; ++x) {
+            const u = (x + 1) % n, v = (y + 1) % n * n;
+            all[k++] = one[y * n + x]; all[k++] = one[y * n + u];
+            all[k++] = one[v + x]; all[k++] = one[v + u];
+        }
+    return all.buffer;
+}
+/*d*/

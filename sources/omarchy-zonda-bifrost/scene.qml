@@ -603,7 +603,7 @@ Item {
                 format: ProceduralTextureData.RGBA8
                 width: 64
                 height: 64
-                textureData: Norse.dice(64)
+                textureData: Track.dice(64)
             }
         }
         // The runes, cut once: 35 of them in a row that has no end.
